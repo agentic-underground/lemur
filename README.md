@@ -133,11 +133,19 @@ placement on this card in each race:
 | lemur (`e0a1f59`) | `--vram 48 --vram-experts 20` | 20997 MiB | **83.8** |
 | lemur (`e0a1f59`) | `--vram 48 --vram-experts 16` | 17989 MiB | **80.9** |
 | llama.cpp (build `aa16847`) | no placement flags (its own `--fit`) | 22772 MiB | 54.6 · 54.2 |
+| lemur (`c32f267`), counts learned from other prompts | `--vram 48 --vram-experts 20` | 22085 MiB | **67.2** |
+| llama.cpp (build `aa16847`), same race | `-ngl 999 --n-cpu-moe 13` | 23398 MiB | 55.4 |
 
-llama.cpp's two figures are its medians in the race beside each lemur row. Its no-flags placement
+In the first three rows, llama.cpp's two figures are its medians in the race beside each lemur row. Its no-flags placement
 and `-ngl 999 --n-cpu-moe 14` tied on shorter runs (53.9 each); 16, 17, 18 and 20 gave 49.6, 49.1,
 46.0 and 41.7, and 12 does not fit. Each runtime's five runs are identical, and the two texts
 are the same for their first 615 characters.
+
+The first two lemur rows preloaded expert counts that included the race prompt's own, lemur's best
+case. The last two rows are a later race, on 2026-12-09, in which lemur's counts came from other
+prompts: that is what a new kind of request gets, and it was no faster than a first run (68.8).
+[bench](docs/bench.md) has that race, and also has lemur falling behind llama.cpp after longer
+prompts.
 
 20 GiB of experts is also what `lemur tune` picks on this card by itself. At `ed1d3b1`, with the
 whole card free, on tune's own 20-token prompt and 256 tokens, three scored rounds, it ranked
