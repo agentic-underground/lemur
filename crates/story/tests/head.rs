@@ -47,19 +47,32 @@ fn a_person_puts_the_output_head_in_vram_beside_some_of_the_layers() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
     let (_, cpu_text) = traced(&["--vram", "0"], "cpu");
-    let (part, part_text) = traced(&["--vram", "14"], "part");
-    let (head, head_text) = traced(&["--vram", "14", "--vram-head"], "head");
+    // Three ALTERNATED pairs, compared by median: the card is shared, and one run slowed by
+    // another process read the head at 1.00x once while its neighbours read 1.12-1.20x.
+    let (mut parts, mut heads) = (Vec::new(), Vec::new());
+    for i in 0..3 {
+        let (part, part_text) = traced(&["--vram", "14"], &format!("part{i}"));
+        let (head, head_text) = traced(&["--vram", "14", "--vram-head"], &format!("head{i}"));
+        assert_eq!(part_text, cpu_text, "14 layers in VRAM wrote different text from the CPU");
+        assert_eq!(head_text, cpu_text, "14 layers and the head in VRAM wrote different text from the CPU");
+        parts.push(part);
+        heads.push(head);
+    }
     let (only, only_text) = traced(&["--vram", "0", "--vram-head"], "only");
-    assert_eq!(part_text, cpu_text, "14 layers in VRAM wrote different text from the CPU");
-    assert_eq!(head_text, cpu_text, "14 layers and the head in VRAM wrote different text from the CPU");
     assert_eq!(only_text, cpu_text, "the head alone in VRAM wrote different text from the CPU");
+    let (part, head) = (&parts[0], &heads[0]);
 
     // The head is the 151936 x 1024 token embedding at Q8_0: 158 MiB more on the card.
-    let grew = vram_mib(&head) - vram_mib(&part);
+    let grew = vram_mib(head) - vram_mib(part);
     assert!((120.0..300.0).contains(&grew), "NVML saw {grew} MiB more with the head");
 
-    let (rp, rh, ro) = (rate(&part), rate(&head), rate(&only));
-    println!("decode tok/s — 14 layers in VRAM {rp:.1} · and the head {rh:.1} · the head alone {ro:.1} · VRAM +{grew:.0} MiB");
+    let median = |runs: &[serde_json::Value]| {
+        let mut r: Vec<f64> = runs.iter().map(rate).collect();
+        r.sort_by(f64::total_cmp);
+        r[r.len() / 2]
+    };
+    let (rp, rh, ro) = (median(&parts), median(&heads), rate(&only));
+    println!("decode tok/s, median of 3 alternated — 14 layers in VRAM {rp:.1} · and the head {rh:.1} · the head alone {ro:.1} · VRAM +{grew:.0} MiB");
     // Measured, three runs: 14 layers 68.1-80.6 tok/s, with the head 89.4-91.9 — 1.14x to 1.31x.
     assert!(rh >= 1.08 * rp, "the head in VRAM decoded at {rh} tok/s, without it {rp}");
 }

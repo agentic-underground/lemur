@@ -16,14 +16,32 @@ compare numbers only within a table.
 ## Head to head — `bench/headtohead.py`
 
 Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, greedy decoding,
-256 tokens, decode tok/s as the median of five runs. On the desktop, all three runtimes in the
-same window, with load average about 10. Each runtime's spread was under 5%. 2026-12-08.
+256 tokens, decode tok/s as the median of five runs. On the desktop, all three runtimes in one
+session, load average between 5 and 10 from the desktop's own apps. 2026-12-08.
 
 | | all layers on the GPU | CPU only |
 |---|---|---|
-| llama.cpp (`llama-server`, build `aa16847`) | **282.4** | 60.5 |
+| lemur (`baa56b8`) | **320.5** (323.3 · 315.8 · 321.9 · 316.8 · 320.5) | 51.6 (51.0 · 51.6 · 51.5 · 52.8 · 53.1) |
+| llama.cpp (`llama-server`, build `aa16847`) | 299.0 (299.0 · 299.0 · 294.6 · 292.7 · 299.5) | 64.0 (61.1 · 64.0 · 64.0 · 64.0 · 61.8) |
+| Ollama 0.18.2 | 270.1 (270.1 · 271.8 · 269.6 · 270.4 · 264.7) | **71.1** (70.0 · 71.1 · 71.5 · 70.5 · 72.3) |
+
+Every runtime produced 256 tokens, and each runtime's five texts were byte-identical. The three
+agree for their first 80 characters. VRAM with every layer on the GPU: lemur's rise about 790 MiB,
+llama.cpp 874 MiB, Ollama 912 MiB.
+
+The same day, earlier, with lemur at `407fed4`:
+
+| | all layers on the GPU | CPU only |
+|---|---|---|
+| llama.cpp (`aa16847`) | **282.4** | 60.5 |
 | Ollama 0.18.2 | 256.1 | **69.4** |
 | lemur (`407fed4`) | 178.2 | 50.4 |
+
+Two things changed between the tables, besides lemur's GPU code (a faster Q8_0 matvec, the forward
+pass as one CUDA graph, attention in runs of 16 positions). From `f64f7b9`, lemur gets one untimed
+run before its five, as llama.cpp and Ollama always did. And llama.cpp, the same build on the same
+card, read 299.0 on the GPU against 282.4 before, so the room's conditions moved too: compare
+within a table, not across.
 
 ```sh
 python3 bench/headtohead.py --model Qwen3-0.6B-Q8_0.gguf --lemur target/release/lemur \
@@ -32,6 +50,40 @@ python3 bench/headtohead.py --model Qwen3-0.6B-Q8_0.gguf --lemur target/release/
 ```
 
 `bench/compare_text.py` shows where each runtime's text first diverges from lemur's.
+
+## Head to head, bigger than the card — Qwen3-30B-A3B, the desktop, 2026-12-08
+
+Qwen3-30B-A3B Q8_0 (31 GB) on the 12 GB card. The same harness and prompt, 256 tokens, five runs
+each after one untimed run. The untimed run loads llama.cpp's server, and gives lemur the expert
+use counts it preloads.
+
+| runtime | placement | VRAM | decode tok/s, median of 5 | runs |
+|---|---|---|---|---|
+| lemur (`f621b16`) | `--vram 48 --vram-experts 8` | 9672 MiB | **31.6** | 30.6 · 31.5 · 31.6 · 31.8 · 31.6 |
+| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.5 | 26.4 · 26.1 · 26.5 · 27.1 · 26.7 |
+
+lemur's VRAM is the rise in the card's used memory during a run. llama.cpp's is its server
+process's own, from NVML.
+
+Each runtime ran at the best placement measured for it here. llama.cpp, 128 tokens, two runs each:
+
+| llama.cpp placement | decode tok/s |
+|---|---|
+| `-ngl 999 --n-cpu-moe 40` | 23.8 |
+| `-ngl 999 --n-cpu-moe 36` | 25.1 |
+| `-ngl 999 --n-cpu-moe 35` | 25.5 |
+| `-ngl 999 --n-cpu-moe 34` | **26.4** |
+| `-ngl 999 --n-cpu-moe 33` | does not fit (`cudaMalloc` out of memory) |
+| no placement flags: its default `--fit` | 25.5 |
+
+lemur with 9 or 10 GiB of experts does not fit. Each runtime's five texts are byte-identical, and
+both generated 256 tokens. The two texts agree for their first 630 characters.
+
+```sh
+python3 bench/headtohead.py --model Qwen3-30B-A3B-Q8_0.gguf --lemur target/release/lemur \
+    --lemur-args '--vram 48 --vram-experts 8' \
+    --llama-server path/to/llama-server --llama-args '-ngl 999 --n-cpu-moe 34' --reps 5 --tokens 256
+```
 
 ## Qwen3-0.6B placements — story tests, `962bae4`, the desktop, 2026-12-08
 

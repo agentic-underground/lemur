@@ -81,6 +81,9 @@ pub struct Process {
     /// RssAnon between the first and last token frame, per token: what a token of context costs
     /// in RAM — the KV cache, when it lives there.
     pub anon_growth_per_token_bytes: Option<f64>,
+    /// AnonHugePages at the last of those readings. A buffer the kernel backs with a 2 MiB page is
+    /// faulted whole at its first touch, so its growth lands before the slope's first reading.
+    pub anon_huge_bytes: Option<u64>,
 }
 
 /// From two (read_bytes, tokens seen) readings: the bytes read per token between them.
@@ -103,11 +106,10 @@ fn io_now(pid: u32) -> Option<u64> {
     io_read_bytes(&std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?)
 }
 
-/// Anonymous memory from a page-table walk. `status`'s RssAnon is a per-CPU counter read without
-/// summing the CPUs' pending batches, so it lags by up to a batch per CPU: on 32 threads that read a
-/// 224 KiB/token cache at 0.75 of itself over 500 tokens. The walk is exact, and costs a few ms.
-fn anon_now(pid: u32) -> Option<u64> {
-    status_field(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?, "Anonymous")
+/// (anonymous, of which in transparent huge pages) from a page-table walk: exact, a few ms.
+fn anon_now(pid: u32) -> Option<(u64, u64)> {
+    let rollup = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    Some((status_field(&rollup, "Anonymous")?, status_field(&rollup, "AnonHugePages").unwrap_or(0)))
 }
 
 /// A reading taken at the first, and at the latest, stream chunk carrying a token frame.
@@ -284,6 +286,18 @@ fn take_sample(pid: u32, s: &mut Sample) {
     }
 }
 
+/// After the eviction, is the file cold enough for a cold start? Under 1% still cached is; more means
+/// another process holds it mapped, and a run then would measure the cache, not the SSD.
+pub fn cold_enough(cached: u64, file_bytes: u64) -> Result<(), String> {
+    if cached * 100 < file_bytes {
+        return Ok(());
+    }
+    Err(format!(
+        "cold start FAILED: {} of the model file is still in the page cache after eviction — another process maps it. Stop it, or run without --cold",
+        pct(cached, file_bytes)
+    ))
+}
+
 /// Ask the kernel to drop `path` from the page cache. Pages another process holds mapped, or dirty
 /// ones, may stay — which is why the caller reads the page cache afterwards rather than assuming.
 pub fn evict_from_page_cache(path: &Path) -> std::io::Result<()> {
@@ -360,6 +374,9 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
         evict_from_page_cache(p)?;
     }
     let cache_before = opts.model_file.as_ref().and_then(|p| page_cache_bytes(p).ok());
+    if let (true, Some(p), Some(c)) = (opts.cold, &opts.model_file, cache_before) {
+        cold_enough(c, std::fs::metadata(p)?.len()).map_err(std::io::Error::other)?;
+    }
     // Opened before the clock starts: NVML's own start-up is not the run's.
     let nvml = Arc::new(NvmlProbe::open());
     let t0 = Instant::now();
@@ -397,6 +414,7 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
     let mut tokens = Vec::new();
     // (reading, tokens seen) at the first and the latest chunk that carried a token frame
     let (mut io, mut anon, mut vram_tok) = (FirstLast::default(), FirstLast::default(), FirstLast::default());
+    let mut anon_huge = None;
     // NVML costs about a millisecond a call; at most one per 20 ms keeps the reader ahead of the pipe.
     let mut nvml_at = Instant::now() - Duration::from_secs(1);
     let mut buf = [0u8; 4096];
@@ -418,7 +436,11 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
         if tokens.len() > had {
             io.note(io_now(pid), tokens.len());
             if tokens.len() % 8 == 1 {
-                anon.note(anon_now(pid), tokens.len());
+                let now = anon_now(pid);
+                anon.note(now.map(|(a, _)| a), tokens.len());
+                if let Some((_, h)) = now {
+                    anon_huge = Some(h);
+                }
             }
             if let Some(probe) = nvml.as_ref() {
                 if nvml_at.elapsed() >= Duration::from_millis(20) {
@@ -469,11 +491,12 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             block_read_bytes: io_read_bytes(&s.io).unwrap_or(0),
             ssd_read_per_token_bytes: per_token(io.first, io.last),
             anon_growth_per_token_bytes: slope(anon.first, anon.last),
+            anon_huge_bytes: anon_huge,
         },
         vram: vram_reading.map(|v| Vram { growth_per_token_bytes: slope(vram_tok.first, vram_tok.last), ..v }),
         // Only a cold start can tell: with the file already cached, residency says nothing about the run.
         experts: match (&opts.experts, &opts.model_file) {
-            (Some(map), Some(p)) if opts.cold && cache_before.is_some_and(|c| c * 100 < std::fs::metadata(p).map_or(0, |m| m.len())) => {
+            (Some(map), Some(p)) if opts.cold && cache_before.is_some_and(|c| cold_enough(c, std::fs::metadata(p).map_or(0, |m| m.len())).is_ok()) => {
                 resident_pages(p).ok().map(|(v, page, _)| experts_read(map, &v, page))
             }
             _ => None,
@@ -583,6 +606,14 @@ pub fn render(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cold_start_that_left_the_file_cached_is_refused_and_says_why() {
+        let file = 30_960_000_000;
+        assert!(cold_enough(file / 1000, file).is_ok(), "0.1% cached is cold");
+        let e = cold_enough(file * 669 / 1000, file).expect_err("66.9% cached is not a cold start");
+        assert!(e.contains("66.9%") && e.contains("another process"), "{e}");
+    }
 
     #[test]
     fn decode_rate_excludes_the_first_token() {

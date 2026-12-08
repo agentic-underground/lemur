@@ -12,6 +12,12 @@ from html import escape
 TIER = {"vram": "#ff3f7a", "ram": "#b02a7c", "ssd": "#5e2a8c"}
 VERDICT = {"winner": "#ffb21a", "ok": "#b9a7e8", "over_budget": "#6b5f8f", "wrong_answer": "#6b5f8f"}
 FONT = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
+FIRST = "#5fd3ff"
+
+
+def first_run(c):
+    """A MoE candidate's tok/s on the run that started with no expert use counts; None otherwise."""
+    return (c.get("experts") or {}).get("first_run_tok_s")
 
 
 def gpu_line(machine, cands):
@@ -32,7 +38,8 @@ def main(path):
     d = json.load(open(path, encoding="utf-8"))
     cands = sorted(d["candidates"], key=lambda c: -c["decode_tok_s"]["median"])
     n_layers = max(len(c["layers"]) for c in cands)
-    top = max(max(c["decode_tok_s"]["runs"]) for c in cands)
+    top = max(max(c["decode_tok_s"]["runs"] + [first_run(c) or 0]) for c in cands)
+    moe = any(first_run(c) is not None for c in cands)
 
     cell, gap = 9, 2
     strip_w = n_layers * (cell + gap) + 6 + 18
@@ -74,16 +81,25 @@ def main(path):
         o.append(f'<line x1="{lo:.1f}" y1="{y + 11}" x2="{hi:.1f}" y2="{y + 11}" stroke="#fff" stroke-width="1.5"/>')
         o.append(f'<text x="{x_bar + w + 6:.1f}" y="{y + 15}" font-size="11" fill="{colour}"'
                  f'{" font-weight=\"700\"" if win else ""}>{med:.1f}</text>')
+        first = first_run(c)
+        if first is not None:
+            fx = x_bar + bar_w * first / top
+            o.append(f'<path d="M{fx:.1f} {y + 1} l-4 -4 h8 z" fill="{FIRST}"><title>first run, no counts yet: '
+                     f'{first:.1f} tok/s</title></path>')
         vram = f'{c["peak_vram_mib"]:.0f} MiB' if c["peak_vram_mib"] else "—"
         ssd = f'{c["ssd_mib_per_token"]:.0f} MiB' if c["ssd_mib_per_token"] else "—"
-        mark = "  ★ kept" if win else ("" if c["verdict"] == "ok" else f'  ✗ {c["verdict"]}')
+        mark = "★ kept" if win else ("" if c["verdict"] == "ok" else f'✗ {c["verdict"]}')
         o.append(f'<text x="{x_txt}" y="{y + 15}" font-size="11" fill="#b9a7e8">{vram:>8} · {ssd:>7} · '
-                 f'{escape(c["flags"])}<tspan fill="#ffb21a">{mark}</tspan></text>')
+                 f'{escape(c["flags"])}<tspan dx="12" fill="#ffb21a">{mark}</tspan></text>')
 
     ly = H - 30
     for k, (t, label) in enumerate([("vram", "VRAM"), ("ram", "RAM"), ("ssd", "SSD")]):
         o.append(f'<rect x="{24 + k * 90}" y="{ly}" width="12" height="12" rx="2" fill="{TIER[t]}"/>'
                  f'<text x="{42 + k * 90}" y="{ly + 10}" font-size="11" fill="#b9a7e8">{label}</text>')
+    if moe:
+        o.append(f'<path d="M{x_bar + 4} {ly - 8} l-4 -4 h8 z" fill="{FIRST}"/>'
+                 f'<text x="{x_bar + 12}" y="{ly - 8}" font-size="11" fill="#8f7fc4">first run, no expert use counts '
+                 f'yet · the bar: later runs, most-used experts preloaded</text>')
     o.append(f'<text x="300" y="{ly + 10}" font-size="11" fill="#8f7fc4">every candidate gave the reference answer '
              f'unless marked ✗ · peak VRAM from NVML · SSD from /proc/&lt;pid&gt;/io</text>'
              if all(c["answer_matches_reference"] for c in cands) else

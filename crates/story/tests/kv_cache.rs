@@ -53,11 +53,20 @@ fn a_person_reads_what_each_token_of_context_costs_and_where() {
     };
     let per_tok = kv_bytes_per_token(&path);
 
-    // CPU: the cache is in RAM, so anonymous memory grows by it, a page per layer per token. The
-    // trace reads it from a page-table walk, so the CPU count does not move it.
-    let cpu = traced(&["--vram", "0"], 500, "cpu");
+    // CPU: the cache is in RAM, so anonymous memory grows by it, a page per layer per token. Where
+    // transparent huge pages are `always`, a buffer the kernel backs with 2 MiB pages is faulted
+    // 512 tokens at a time, the first block before the window opens: on a 32-thread server 12 of
+    // the 56 K/V buffers did, and the window read 0.751 of the arithmetic with 52 MiB in huge
+    // pages, against 0.957 with 28 MiB. So memory in huge pages is credited to the window, and
+    // only to its lower bound: without huge pages the credit is zero and the check is unchanged.
+    let tokens = 500;
+    let cpu = traced(&["--vram", "0"], tokens, "cpu");
     let ram = n(&cpu, "/process/anon_growth_per_token_bytes");
-    assert!(ram >= 0.85 * per_tok && ram <= 1.15 * per_tok, "CPU: RSS grew {ram} per token, the cache is {per_tok}: {cpu}");
+    let huge = cpu.pointer("/process/anon_huge_bytes").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let credit = huge / tokens as f64;
+    println!("CPU cache — RSS grew {:.3} of the arithmetic per token · {:.0} MiB of anonymous memory in huge pages", ram / per_tok, huge / f64::from(1 << 20));
+    assert!(ram + credit >= 0.85 * per_tok, "CPU: RSS grew {ram} per token (+{credit:.0} in huge pages), the cache is {per_tok}: {cpu}");
+    assert!(ram <= 1.15 * per_tok, "CPU: RSS grew {ram} per token, the cache is {per_tok}: {cpu}");
 
     let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
     if !gpu_present {

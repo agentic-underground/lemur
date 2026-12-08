@@ -57,8 +57,19 @@ Each candidate records:
 Qwen3-0.6B Q8_0, `d0627f2`, one RTX 3090 24 GB of a two-card machine with 32 CPU threads,
 2026-12-08. All seven candidates gave the CPU's answer.
 
-## Not yet
+## A mixture of experts
 
-`lemur tune` does not yet sweep `--vram-experts`, so a mixture of experts is tuned for its layers
-only, and its expert budget is still chosen by hand. That sweep is being built: see
-[status](status.md).
+On a model with experts, the candidates are different. After the CPU reference, every layer goes
+on the card, with each expert budget in turn: 0, 2 and 4 GiB, then every 4 GiB, up to whichever is
+smallest of the VRAM budget, the card and the experts' own size. On one 24 GB card, the 30B's
+budgets run from 0 to 20 GiB.
+
+A budget that caches experts runs once from no use counts first, and that rate is kept as its
+`first_run_tok_s`. The runs after it start with the most-used experts preloaded, from the counts the
+first run left, and those runs are the ones scored. Tune keeps those counts in a file of its own and
+never writes your `<model>.experts.json`.
+
+Each candidate in the placement file then carries `experts`: `vram_gib` and `first_run_tok_s`. A
+`lemur run` with no placement flags takes the winner's expert budget as well as its layers, and an
+explicit `--vram-experts` still wins. `bench/placement_svg.py` marks each candidate's first run
+beside its bar.

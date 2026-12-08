@@ -58,7 +58,10 @@ fn a_person_starts_qwen3_from_the_ssd_and_reads_what_it_cost() {
     assert!(n(&warm, "/weights/page_cache_before_bytes") >= 0.95 * size, "{warm}");
     assert!(n(&warm, "/process/block_read_bytes") < 0.05 * size, "{warm}");
 
+    // The bytes above are what makes this a cold start, on any disk. The first-token times are
+    // reported beside them, never compared: on a fast NVMe the 610 MiB costs less than the jitter
+    // of start-up, so cold is not reliably slower there.
     let (fc, fw) = (n(&cold, "/timing/first_token_s"), n(&warm, "/timing/first_token_s"));
     println!("first token — cold {fc:.2} s ({:.0} MiB off the SSD) · warm {fw:.2} s", read / 1048576.0);
-    assert!(fc > fw, "a cold start was not slower to its first token: cold {fc} warm {fw}");
+    assert!(fc > 0.0 && fw > 0.0, "a first-token time is missing: cold {fc} warm {fw}");
 }

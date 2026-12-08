@@ -26,7 +26,6 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     // The last card, in the driver's (PCI) order: on a two-card machine a file that always said
     // "GPU 0" would be caught here.
     let card = (gpus - 1).to_string();
-    let _lock = model_lock(MODEL_FILE);
     let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let placement = dir.0.join("placement.json");
@@ -41,6 +40,8 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
             .arg(&placement),
     )
     .wait();
+    // Tune held the model to itself; the run below takes it in turn.
+    let _lock = model_lock(MODEL_FILE);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "lemur tune exited {:?}\n{stdout}\n{stderr}", out.status);
@@ -106,6 +107,115 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
     println!("tune winner {} · run with no flags held {held:.0} MiB", w["flags"]);
     assert!(held > 0.0 && held <= BUDGET_MIB, "a run from the placement file held {held} MiB: {r}");
+}
+
+/// Another run holds the model (a story, `just ab`, a tune in another lane): tune waits for it, says
+/// so, and measures only once it is alone with the file, so neither run's numbers are the other's.
+#[test]
+fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    const HOLD: std::time::Duration = std::time::Duration::from_secs(15);
+    let held = model_lock(MODEL_FILE);
+    let start = std::time::Instant::now();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(HOLD);
+        drop(held);
+    });
+    let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-wait-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "4", "--reps", "1"])
+            .arg("--out")
+            .arg(dir.0.join("placement.json")),
+    )
+    .wait();
+    let took = start.elapsed();
+    holder.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "lemur tune exited {:?}\n{stderr}", out.status);
+    assert!(took > HOLD, "tune finished in {took:?} while another run held {MODEL_FILE} for {HOLD:?}:\n{stderr}");
+    assert!(stderr.contains("waiting"), "tune waited without saying so:\n{stderr}");
+}
+
+const MOE_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
+/// Attention, router and head hold ~1570 MiB; this budget leaves room for 0, 2 and 4 GiB of experts.
+const MOE_BUDGET_MIB: f64 = 6000.0;
+
+#[test]
+fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastest() {
+    if let Err(skip) = model(MOE_FILE) {
+        return println!("{skip}");
+    }
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    // The person's own use counts, beside the model: tune measures with counts of its own and leaves
+    // these alone. Removed under the lock, so no story using them is mid-run.
+    let theirs = model(MOE_FILE).unwrap().with_extension("experts.json");
+    {
+        let _lock = model_lock(MOE_FILE);
+        let _ = std::fs::remove_file(&theirs);
+    }
+    let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-moe-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let placement = dir.0.join("placement.json");
+
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["tune", "--model", "qwen3-30b-a3b", "--max-tokens", "16", "--reps", "1"])
+            .args(["--vram-budget", &MOE_BUDGET_MIB.to_string()])
+            .arg("--out")
+            .arg(&placement),
+    )
+    .wait();
+    // Tune held the model to itself; the checks and the run below take it in turn.
+    let _lock = model_lock(MOE_FILE);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "lemur tune exited {:?}\n{stdout}\n{stderr}", out.status);
+    assert!(!theirs.exists(), "tune wrote the person's expert counts beside the model");
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&placement).expect("placement file")).unwrap();
+    let cands = v["candidates"].as_array().expect("candidates");
+    // Every GPU candidate holds the whole split and some budget of experts; each budget is a candidate.
+    let budgets: Vec<f64> = cands.iter().filter_map(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64())).collect();
+    assert!(budgets.contains(&0.0) && budgets.iter().filter(|b| **b > 0.0).count() >= 2, "expert budgets measured: {budgets:?}\n{v}");
+    for c in cands.iter().filter(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64()).is_some_and(|b| b > 0.0)) {
+        // A first run fills the cache as tokens choose experts; the runs after it start preloaded.
+        assert!(n(c, "/experts/first_run_tok_s") > 0.0, "no first run kept: {c}");
+    }
+
+    let w = &cands[v["winner"].as_u64().expect("winner") as usize];
+    assert_eq!(w["answer_matches_reference"], true, "{w}");
+    assert!(n(w, "/peak_vram_mib") <= MOE_BUDGET_MIB, "the winner is over budget: {w}");
+    assert!(n(w, "/experts/vram_gib") > 0.0, "the winner keeps no experts in VRAM though they fit: {w}");
+    for c in cands.iter().filter(|c| c["verdict"] == "ok") {
+        assert!(n(w, "/decode_tok_s/median") >= n(c, "/decode_tok_s/median"), "{c} beat the winner {w}");
+    }
+    assert!(stdout.contains(w["flags"].as_str().unwrap()), "the table does not show the winner:\n{stdout}");
+
+    // Run it with no placement flags: the experts come back into VRAM at the winner's budget.
+    let no_experts = cands.iter().find(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64()) == Some(0.0)).unwrap();
+    let trace = dir.0.join("run.json");
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-30b-a3b", "--max-tokens", "64", "--ignore-eos", "--trace", "--experts-file", "none"])
+            .args(["--prompt", "Explain how a CPU cache works."])
+            .arg("--placement")
+            .arg(&placement)
+            .arg("--trace-out")
+            .arg(&trace),
+    )
+    .wait();
+    assert!(out.status.success(), "lemur run --placement exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&std::fs::read(&trace).expect("trace")).unwrap();
+    let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
+    println!("tune winner {} · run with no flags held {held:.0} MiB", w["flags"]);
+    assert!(held > n(no_experts, "/peak_vram_mib") + 1024.0, "a run from the placement file cached no experts: {held} MiB");
+    assert!(held <= MOE_BUDGET_MIB, "a run from the placement file held {held} MiB");
 }
 
 /// The story's temp directory, removed when the story ends, red or green.

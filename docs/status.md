@@ -23,11 +23,13 @@ file or the GPU is absent.
 | run a mixture of experts twice, and find the hot experts already on the card | `moe.rs` |
 | keep the experts' use counts where they choose, or nowhere | `moe.rs` |
 | tune Qwen3 under a VRAM budget, then run the winner without flags | `tune.rs` |
+| tune a mixture of experts and run it at the expert budget where it is fastest | `tune.rs` |
+| tune while another run holds the model, and have tune wait its turn | `tune.rs` |
+| put the output head in VRAM beside some of the layers (`--vram-head`) | `head.rs` |
 
 ## Being built
 
-- **`lemur tune` for a mixture of experts:** a sweep over `--vram-experts`, so the expert budget is
-  measured and not chosen by hand.
+- **A picture of the 30B tune result**, drawn from its placement file, for the [tune](tune.md) page.
 
 ## Next
 
@@ -35,8 +37,8 @@ file or the GPU is absent.
    SSD, seeded from the trace of which experts real prompts used.
 2. **Kernels as candidates:** matvec tile shapes and attention run lengths, compiled by NVRTC and
    timed on your card, with the fastest saved alongside the placement.
-3. **Closing the gap to llama.cpp:** faster CPU and GPU matvecs, measured with the same harness as
-   the [head-to-head](bench.md#head-to-head--benchheadtoheadpy). On the GPU, lemur's matvec reads
-   about a third of the card's bandwidth.
+3. **Closing the gap to llama.cpp on the CPU:** on the GPU lemur is ahead in the
+   [head-to-head](bench.md#head-to-head--benchheadtoheadpy); on the CPU alone it is at four fifths of
+   llama.cpp's speed, and a faster CPU matvec is measured with the same harness.
 
 What runs today, and what is refused, is in [models](models.md).

@@ -12,7 +12,7 @@
 
 use crate::gguf::DType;
 use crate::qwen3::{Config, Mat, Qwen3};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -54,22 +54,31 @@ __device__ float block_max(float v, float* red) {
     return r;
 }
 
-// One warp per row. Eight lanes share each 32-element Q8_0 block, four bytes apiece, so a warp
-// reads four neighbouring blocks per step and its loads coalesce.
+// A Q8_0 matrix as `dev_mat` lays it out: every row's quants, rows*cols signed bytes, then every
+// block's f16 scale, rows*cols/32 of them. One warp per row; each lane takes sixteen quants in one
+// 16-byte load, so a warp reads 512 neighbouring bytes per step.
 extern "C" __global__ void q8_0_matvec(const unsigned char* w, const float* x, float* y, int rows, int cols) {
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
-    int nb = cols / 32;
-    int sub = lane >> 3, j = lane & 7;
-    const unsigned char* r = w + (size_t)row * nb * 34;
+    const signed char* q = (const signed char*)w + (size_t)row * cols;
+    const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols) + (size_t)row * (cols / 32);
     float acc = 0.0f;
-    for (int b = sub; b < nb; b += 4) {
-        const unsigned char* blk = r + b * 34;
-        float d = h2f((unsigned int)blk[0] | ((unsigned int)blk[1] << 8));
-        const signed char* q = (const signed char*)(blk + 2 + 4 * j);
-        const float* xs = x + b * 32 + 4 * j;
-        acc += d * ((float)q[0] * xs[0] + (float)q[1] * xs[1] + (float)q[2] * xs[2] + (float)q[3] * xs[3]);
+    for (int c = 16 * lane; c < cols; c += 512) {
+        int4 p = *(const int4*)(q + c);
+        const float4* xv = (const float4*)(x + c);
+        int ws[4] = {p.x, p.y, p.z, p.w};
+        float s = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            float4 a = xv[k];
+            int v = ws[k];
+            s += (float)(signed char)v * a.x + (float)(signed char)(v >> 8) * a.y
+               + (float)(signed char)(v >> 16) * a.z + (float)(signed char)(v >> 24) * a.w;
+        }
+        float sc;
+        asm("cvt.f32.f16 %0, %1;" : "=f"(sc) : "h"(d[c >> 5]));
+        acc += sc * s;
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
     if (lane == 0) y[row] = acc;
@@ -97,12 +106,15 @@ extern "C" __global__ void rmsnorm(float* out, const float* x, const float* w, i
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * r * w[i];
 }
 
-// Per head (one block each, hd threads): RMSNorm with w, then NeoX RoPE at pos.
-extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, int pos, float theta, float eps) {
+// The position is read from device memory, here and below, so a captured graph replays every token.
+
+// Per head (one block each, hd threads): RMSNorm with w, then NeoX RoPE at *posp.
+extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, const int* posp, float theta, float eps) {
     __shared__ float red[32];
     __shared__ float buf[256];
     float* h = v + blockIdx.x * hd;
     int i = threadIdx.x;
+    int pos = *posp;
     float a = h[i];
     float s = block_sum(a * a, red);
     float r = 1.0f / sqrtf(s / (float)hd + eps);
@@ -124,14 +136,24 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, int po
 // positions and its lanes neighbouring dimensions, so every read of the cache coalesces. It writes,
 // per (query head, split): the run's max score m, its sum of exp l, and its unnormalised V sum.
 // attn_combine rescales the runs to one softmax.
-#define ATT_SPLIT 64
+#define ATT_SPLIT 16
+// The cache at *posp gets this token's k and v.
+extern "C" __global__ void kv_store(float* kc, float* vc, const float* k, const float* v, int kvd, const int* posp) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t at = (size_t)*posp * kvd;
+    if (i < kvd) { kc[at + i] = k[i]; vc[at + i] = v[i]; }
+}
+
+// S runs are launched, enough for the whole cache; a run starting past *posp has nothing to do.
 extern "C" __global__ void attn_partial(float* part, const float* q, const float* kc, const float* vc,
-                                        int nh, int nkv, int hd, int pos, float scale, int S) {
+                                        int nh, int nkv, int hd, const int* posp, float scale, int S) {
     __shared__ float qs[8 * 256];
     __shared__ float sc[8][ATT_SPLIT];
     __shared__ float ml[8][2];
-    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = pos + 1;
-    int t0 = s * ATT_SPLIT, L = min(n, t0 + ATT_SPLIT) - t0;
+    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = *posp + 1;
+    int t0 = s * ATT_SPLIT;
+    if (t0 >= n) return;
+    int L = min(n, t0 + ATT_SPLIT) - t0;
     int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     for (int i = threadIdx.x; i < G * hd; i += blockDim.x) qs[i] = q[kvh * G * hd + i];
     __syncthreads();
@@ -167,13 +189,15 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
 }
 
 // One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
-extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S) {
+// part holds S runs per head; the first (*posp + 1) / ATT_SPLIT, rounded up, were written.
+extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S, const int* posp) {
     int h = blockIdx.x, d = threadIdx.x;
     const float* p = part + (size_t)h * S * (hd + 2);
+    int used = (*posp + ATT_SPLIT) / ATT_SPLIT;
     float M = -3.0e38f;
-    for (int s = 0; s < S; s++) M = fmaxf(M, p[s * (hd + 2)]);
+    for (int s = 0; s < used; s++) M = fmaxf(M, p[s * (hd + 2)]);
     float num = 0.0f, den = 0.0f;
-    for (int s = 0; s < S; s++) {
+    for (int s = 0; s < used; s++) {
         const float* ps = p + s * (hd + 2);
         float c = expf(ps[0] - M);
         num += c * ps[2 + d];
@@ -202,8 +226,28 @@ fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, Stri
     if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
         return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
     }
-    let w = stream.clone_htod(&file[m.offset..m.offset + m.bytes()]).map_err(e("copy weights"))?;
+    let raw = &file[m.offset..m.offset + m.bytes()];
+    let w = if m.dtype == DType::Q8_0 {
+        stream.clone_htod(&split_q8_0(raw, m.cols)).map_err(e("copy weights"))?
+    } else {
+        stream.clone_htod(raw).map_err(e("copy weights"))?
+    };
     Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32 })
+}
+
+/// A Q8_0 matrix's GGUF blocks (an f16 scale then 32 quants, 34 bytes) split into the layout the
+/// kernel reads: all the quants, row-major, then all the scales in the same order. Same size, and
+/// every row of quants starts 16-byte aligned.
+fn split_q8_0(raw: &[u8], cols: usize) -> Vec<u8> {
+    debug_assert!(cols % 32 == 0 && raw.len() % 34 == 0);
+    let blocks = raw.len() / 34;
+    let mut out = vec![0u8; raw.len()];
+    let (quants, scales) = out.split_at_mut(blocks * 32);
+    for (b, blk) in raw.chunks_exact(34).enumerate() {
+        scales[2 * b..2 * b + 2].copy_from_slice(&blk[..2]);
+        quants[32 * b..32 * b + 32].copy_from_slice(&blk[2..]);
+    }
+    out
 }
 
 fn e(what: &'static str) -> impl Fn(cudarc::driver::DriverError) -> String {
@@ -246,6 +290,7 @@ struct Kernels {
     f32_matvec: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
+    kv_store: CudaFunction,
     attn_partial: CudaFunction,
     attn_combine: CudaFunction,
     swiglu: CudaFunction,
@@ -320,10 +365,18 @@ struct State {
     part: CudaSlice<f32>,
     kc: Vec<CudaSlice<f32>>,
     vc: Vec<CudaSlice<f32>>,
+    /// The position being computed, for the kernels to read.
+    pos: CudaSlice<i32>,
+    /// A dense forward captured once and replayed each token; dropped when the caches move.
+    graph: Option<Graph>,
     /// Positions the caches hold room for now; grown a chunk at a time, never past `cap`.
     held: usize,
     cap: usize,
 }
+
+struct Graph(CudaGraph);
+// SAFETY: the graph is only launched or dropped with the state's mutex held.
+unsafe impl Send for Graph {}
 
 /// The KV cache grows in chunks of this many positions — for Qwen3-0.6B, 2 MiB per layer for K
 /// and the same for V, the driver's allocation granule — so VRAM tracks the context rather than
@@ -331,7 +384,7 @@ struct State {
 const KV_CHUNK: usize = 512;
 
 /// Positions per attention run; must match `ATT_SPLIT` in the kernel source.
-const ATT_SPLIT: usize = 64;
+const ATT_SPLIT: usize = 16;
 
 pub struct Gpu {
     stream: Arc<CudaStream>,
@@ -359,7 +412,11 @@ impl Gpu {
             return Err(format!("GPU: {} query heads over {} KV heads is not supported (at most 8 per KV head)", cfg.n_head, cfg.n_kv));
         }
         let ctx = CudaContext::new(0).map_err(e("cannot open device 0"))?;
-        let stream = ctx.default_stream();
+        // SAFETY: everything runs on the one stream made below, so no buffer needs cross-stream
+        // events — and a capture may not wait on an event recorded outside it.
+        unsafe { ctx.disable_event_tracking() };
+        // A graph cannot be captured on the legacy default stream.
+        let stream = ctx.new_stream().map_err(e("create stream"))?;
         let ptx = cudarc::nvrtc::compile_ptx(KERNELS).map_err(|err| format!("GPU: kernel compile: {err}"))?;
         let module = ctx.load_module(ptx).map_err(e("load kernels"))?;
         let k = |name: &str| module.load_function(name).map_err(|err| format!("GPU: kernel {name}: {err}"));
@@ -368,6 +425,7 @@ impl Gpu {
             f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
             qk_norm_rope: k("qk_norm_rope")?,
+            kv_store: k("kv_store")?,
             attn_partial: k("attn_partial")?,
             attn_combine: k("attn_combine")?,
             swiglu: k("swiglu")?,
@@ -493,6 +551,8 @@ impl Gpu {
             part: z(c.n_head * cap.div_ceil(ATT_SPLIT) * (c.head_dim + 2))?,
             kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
+            pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
+            graph: None,
             held: KV_CHUNK.min(cap),
             cap,
         };
@@ -530,7 +590,6 @@ impl Gpu {
     /// here when cached in VRAM, and on the CPU from `file` otherwise.
     pub fn forward(&self, x: &mut [f32], pos: usize, net: &Qwen3, file: &[u8]) -> Result<Option<Vec<f32>>, String> {
         let c = &self.cfg;
-        let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let kvd = c.n_kv * c.head_dim;
         let mut guard = self.state.lock().unwrap();
         let st = guard.as_mut().ok_or("GPU: forward before begin")?;
@@ -547,14 +606,50 @@ impl Gpu {
                 }
             }
             st.held = grown;
+            // The captured graph points at the caches just replaced.
+            st.graph = None;
         }
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, .. } = st;
+        self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
+        self.stream.memcpy_htod(&[pos as i32], &mut st.pos).map_err(e("upload position"))?;
+        let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
+        if self.experts == 0 {
+            // A dense forward has no host step inside it: capture it once, then replay it each token,
+            // one launch for every kernel of every layer.
+            if st.graph.is_none() {
+                let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
+                self.stream.begin_capture(mode).map_err(e("begin capture"))?;
+                let body = self.layers_on(st, net, file);
+                let graph = self.stream.end_capture(sys::CUgraphInstantiate_flags(0)).map_err(e("end capture"));
+                body?;
+                st.graph = Some(Graph(graph?.ok_or("GPU: the captured forward was empty")?));
+            }
+            st.graph.as_ref().expect("captured above").0.launch().map_err(e("launch forward"))?;
+        } else {
+            self.layers_on(st, net, file)?;
+        }
+        let out = match head {
+            Some(_) => Some(self.stream.clone_dtoh(&st.logits).map_err(e("download logits"))?),
+            None => {
+                self.stream.memcpy_dtoh(&st.x, x).map_err(e("download x"))?;
+                None
+            }
+        };
+        self.stream.synchronize().map_err(e("sync"))?;
+        Ok(out)
+    }
+
+    /// Queue every placed layer, and the head when it is placed with every layer, on the stream. The
+    /// position is read from `st.pos` on the device; nothing here depends on it.
+    fn layers_on(&self, st: &mut State, net: &Qwen3, file: &[u8]) -> Result<(), String> {
+        let c = &self.cfg;
+        let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
+        let kvd = (c.n_kv * c.head_dim) as i32;
+        let runs = st.held.div_ceil(ATT_SPLIT) as i32;
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, .. } = st;
         let (mut hv, mut sv, mut ev, mut yv) =
             (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model], vec![0.0f32; c.d_model]);
         let mut cache = self.cache.lock().unwrap();
-        self.stream.memcpy_htod(x, dx).map_err(e("upload x"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
-        let p = pos as i32;
         for (li, l) in self.layers.iter().enumerate() {
             self.rmsnorm(h, dx, &l.attn_norm, d)?;
             self.matvec(&l.q, h, q)?;
@@ -563,25 +658,29 @@ impl Gpu {
             for (vec, w, heads) in [(&mut *q, &l.q_norm, nh), (&mut *k, &l.k_norm, nkv)] {
                 let cfg = LaunchConfig { grid_dim: (heads as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.qk_norm_rope);
-                b.arg(vec).arg(w).arg(&hd).arg(&p).arg(&c.rope_theta).arg(&c.eps);
+                b.arg(vec).arg(w).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
                 // SAFETY: vec holds heads*hd floats, w holds hd; hd ≤ 256 was checked at placement.
                 unsafe { b.launch(cfg) }.map_err(e("qk_norm_rope"))?;
             }
-            let at = pos * kvd..(pos + 1) * kvd;
-            self.stream.memcpy_dtod(&*k, &mut kc[li].slice_mut(at.clone())).map_err(e("store k"))?;
-            self.stream.memcpy_dtod(&*v, &mut vc[li].slice_mut(at)).map_err(e("store v"))?;
             {
-                let splits = (pos + 1).div_ceil(ATT_SPLIT) as i32;
-                let cfg = LaunchConfig { grid_dim: (nkv as u32, splits as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let cfg = LaunchConfig { grid_dim: ((kvd as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let (kcl, vcl) = (&mut kc[li], &mut vc[li]);
+                let mut b = self.stream.launch_builder(&self.f.kv_store);
+                b.arg(kcl).arg(vcl).arg(&*k).arg(&*v).arg(&kvd).arg(&*p);
+                // SAFETY: the caches hold held*kvd floats and the position is below held; k and v hold kvd.
+                unsafe { b.launch(cfg) }.map_err(e("kv_store"))?;
+            }
+            {
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.attn_partial);
-                b.arg(&mut *part).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&p).arg(&scale).arg(&splits);
-                // SAFETY: the caches hold held*kvd floats and pos < held; part holds nh*cap/ATT_SPLIT
-                // runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                b.arg(&mut *part).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                // SAFETY: the caches hold held*kvd floats and the position is below held; part holds
+                // nh*cap/ATT_SPLIT ≥ nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
                 unsafe { b.launch(cfg) }.map_err(e("attn_partial"))?;
                 let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.attn_combine);
-                b.arg(&mut *att).arg(&*part).arg(&hd).arg(&splits);
-                // SAFETY: part holds nh*splits runs written above; att holds nh*hd floats.
+                b.arg(&mut *att).arg(&*part).arg(&hd).arg(&runs).arg(&*p);
+                // SAFETY: part holds nh*runs runs, those up to the position written above; att holds nh*hd floats.
                 unsafe { b.launch(cfg) }.map_err(e("attn_combine"))?;
             }
             self.matvec(&l.o, att, h)?;
@@ -635,18 +734,34 @@ impl Gpu {
             }
             self.elementwise(&self.f.add, dx, h, d)?;
         }
-        let out = match self.head.as_ref().filter(|_| self.layers.len() == c.n_layer) {
-            Some(hd_) => {
-                self.rmsnorm(h, dx, &hd_.norm, d)?;
-                self.matvec(&hd_.w, h, logits)?;
-                Some(self.stream.clone_dtoh(&*logits).map_err(e("download logits"))?)
+        if let Some(hd_) = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer) {
+            self.rmsnorm(h, dx, &hd_.norm, d)?;
+            self.matvec(&hd_.w, h, logits)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_q8_0;
+
+    #[test]
+    fn a_q8_0_matrix_splits_into_all_its_quants_then_all_its_scales_in_the_same_order() {
+        // Two rows of 64 columns: four blocks, scale bytes [10+b, 20+b], quants 100*b+i (wrapping).
+        let (rows, cols) = (2usize, 64usize);
+        let mut raw = Vec::new();
+        for b in 0..rows * cols / 32 {
+            raw.extend([10 + b as u8, 20 + b as u8]);
+            raw.extend((0..32).map(|i| (100 * b + i) as u8));
+        }
+        let s = split_q8_0(&raw, cols);
+        assert_eq!(s.len(), raw.len(), "the split keeps the size, so VRAM accounting is unchanged");
+        for b in 0..4 {
+            for i in 0..32 {
+                assert_eq!(s[b * 32 + i], (100 * b + i) as u8, "quant {i} of block {b}");
             }
-            None => {
-                self.stream.memcpy_dtoh(&*dx, x).map_err(e("download x"))?;
-                None
-            }
-        };
-        self.stream.synchronize().map_err(e("sync"))?;
-        Ok(out)
+            assert_eq!(&s[rows * cols + 2 * b..rows * cols + 2 * b + 2], &[10 + b as u8, 20 + b as u8], "scale of block {b}");
+        }
     }
 }

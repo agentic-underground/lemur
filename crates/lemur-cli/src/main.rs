@@ -67,8 +67,9 @@ struct RunArgs {
     #[arg(long, value_name = "N")]
     vram: Option<usize>,
     /// With a MoE model in VRAM, copy experts to VRAM as tokens first choose them, up to this many GiB.
-    #[arg(long, default_value_t = 0.0, value_name = "GIB")]
-    vram_experts: f64,
+    /// Default: the placement file's budget, when the placement comes from one; else 0.
+    #[arg(long, value_name = "GIB")]
+    vram_experts: Option<f64>,
     /// Put the output norm and head in VRAM as well, whatever --vram is (every layer implies it).
     #[arg(long)]
     vram_head: bool,
@@ -126,16 +127,22 @@ fn main() -> ExitCode {
 /// The placement a run uses: its flags; else the placement file named, or the one beside the model;
 /// else CPU only.
 fn placement(a: &RunArgs) -> Result<tune::Placement, String> {
-    if a.vram.is_some() || a.ssd.is_some() {
-        return Ok(tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0) });
-    }
-    if let Some(p) = &a.placement {
-        return tune::read_winner(p);
-    }
-    match resolve(&a.model).map(|m| tune::default_path(&m)) {
-        Ok(p) if p.is_file() => tune::read_winner(&p),
-        _ => Ok(tune::Placement { vram: 0, ssd: 0 }),
-    }
+    let place = if a.vram.is_some() || a.ssd.is_some() {
+        tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), experts_gib: 0 }
+    } else if let Some(p) = &a.placement {
+        tune::read_winner(p)?
+    } else {
+        match resolve(&a.model).map(|m| tune::default_path(&m)) {
+            Ok(p) if p.is_file() => tune::read_winner(&p)?,
+            _ => tune::Placement { vram: 0, ssd: 0, experts_gib: 0 },
+        }
+    };
+    Ok(place)
+}
+
+/// The expert budget a run uses, in GiB: the flag's, else its placement's.
+fn experts_gib(a: &RunArgs, place: tune::Placement) -> f64 {
+    a.vram_experts.unwrap_or(f64::from(place.experts_gib))
 }
 
 fn tune_cmd(a: &TuneArgs) -> ExitCode {
@@ -146,8 +153,22 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
             return ExitCode::from(EXIT_NO_MODEL);
         }
     };
-    let (n_layer, prompt_tokens) = match lemur::Model::open(&path) {
-        Ok(m) => (m.net.cfg.n_layer, m.tok.encode(&lemur::chat_prompt(&a.prompt)).len()),
+    let _alone = match tune::model_lock(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    // A MoE model's experts, in GiB, from the file's tensor table; None for a dense model.
+    let (n_layer, prompt_tokens, experts) = match lemur::Model::open(&path) {
+        Ok(m) => {
+            let experts = m.expert_ranges().map(|(_, layers)| {
+                let bytes: u64 = layers.iter().flatten().flatten().map(|(a, b)| b - a).sum();
+                bytes as f64 / f64::from(1u32 << 30)
+            });
+            (m.net.cfg.n_layer, m.tok.encode(&lemur::chat_prompt(&a.prompt)).len(), experts)
+        }
         Err(e) => {
             eprintln!("lemur: {e}");
             return ExitCode::from(EXIT_BAD_MODEL);
@@ -160,16 +181,27 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
+    let budget_mib = a.vram_budget.unwrap_or(f64::INFINITY);
+    let candidates = match experts {
+        None => tune::candidates(n_layer),
+        Some(gib) => {
+            // No expert budget past the VRAM budget or the largest card.
+            let card_mib = tune::machine()["gpus"].as_array().into_iter().flatten().filter_map(|g| g["vram_mib"].as_f64()).fold(0.0, f64::max);
+            tune::moe_candidates(n_layer, budget_mib.min(card_mib) / 1024.0, gib)
+        }
+    };
     let args = tune::Args {
         exe: &exe,
         model: &path,
         prompt: &a.prompt,
         max_tokens: a.max_tokens,
         reps: a.reps,
-        budget_mib: a.vram_budget.unwrap_or(f64::INFINITY),
+        budget_mib,
+        candidates,
+        moe: experts.is_some(),
     };
-    eprintln!("lemur tune: {} placements × {} runs of {} tokens", tune::candidates(n_layer).len(), a.reps.max(1), a.max_tokens);
-    let ms = tune::measure(&args, n_layer, &mut |l| eprintln!("{l}"));
+    eprintln!("lemur tune: {} placements × {} runs of {} tokens", args.candidates.len(), a.reps.max(1), a.max_tokens);
+    let ms = tune::measure(&args, &mut |l| eprintln!("{l}"));
     let (doc, winner) = tune::document(&args, prompt_tokens, n_layer, &ms);
     print!("{}", tune::table(&doc));
     let out = a.out.clone().unwrap_or_else(|| tune::default_path(&path));
@@ -252,7 +284,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
         None => {}
     }
-    if let Err(e) = model.cache_experts_in_vram((a.vram_experts * f64::from(1u32 << 30)) as u64) {
+    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
@@ -307,7 +339,7 @@ fn traced(a: &RunArgs, place: tune::Placement) -> ExitCode {
         .arg(&model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
         .args(["--vram", &place.vram.to_string()])
-        .args(["--vram-experts", &a.vram_experts.to_string()])
+        .args(["--vram-experts", &experts_gib(a, place).to_string()])
         .args(["--ssd", &place.ssd.to_string()]);
     if a.raw {
         cmd.arg("--raw");

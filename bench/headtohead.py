@@ -6,17 +6,33 @@ script's: it timestamps the first and last chunk each runtime streams back, so n
 account of its speed is used. Peak VRAM is the rise in the card's used memory over the run, from
 nvidia-smi polled every 50 ms; it is only meaningful with nothing else starting on the GPU.
 
+Each runtime gets one untimed run before the timed ones: llama.cpp and Ollama load the model into
+their server, and lemur, which starts a process per run, warms the page cache and, with
+--vram-experts, writes the expert use counts that the timed runs preload. --lemur-args and
+--llama-args replace the placement --where picks, for a model larger than the card:
+
+    python3 -I bench/headtohead.py --model Qwen3-30B-A3B-Q8_0.gguf --lemur target/release/lemur \
+        --lemur-args '--vram 48 --vram-experts 8' --llama-server llama-server --llama-args '-ngl 999 --n-cpu-moe 34'
+
     python3 -I bench/headtohead.py --model Qwen3-0.6B-Q8_0.gguf --lemur target/release/lemur \
         --llama-server llama.cpp/build/bin/llama-server --ollama-model qwen3-0.6b-q8 --where gpu
 
 Standard library only. Prints a markdown table and writes the raw runs as JSON with --out.
 """
-import argparse, json, statistics, subprocess, threading, time, urllib.request
+import argparse, fcntl, json, shlex, statistics, subprocess, tempfile, threading, time, urllib.request
 from pathlib import Path
 
 USER = "Write a long story about a lemur who learns to run a language model on an old computer."
 PROMPT = f"<|im_start|>user\n{USER}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 CTX = 1024
+
+
+def model_lock(model):
+    """The lock story::model_lock takes (a flock on <temp>/lemur-story-<file>.lock), held for the whole
+    bench so no story test runs this model between the timed runs. Repeated from tools/ab.py."""
+    f = open(Path(tempfile.gettempdir()) / f"lemur-story-{Path(model).name}.lock", "a")
+    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+    return f
 
 
 def gpu_used_mib():
@@ -52,10 +68,21 @@ def post_stream(url, body):
     return urllib.request.urlopen(req, timeout=600)
 
 
+def lemur_placement(a):
+    if a.lemur_args is not None:
+        return shlex.split(a.lemur_args)
+    return ["--vram", str(a.layers) if a.where == "gpu" else "0"]
+
+
+def llama_placement(a):
+    if a.llama_args is not None:
+        return shlex.split(a.llama_args)
+    return ["-ngl", "999" if a.where == "gpu" else "0"]
+
+
 def run_lemur(a, tokens):
-    vram = str(a.layers) if a.where == "gpu" else "0"
     cmd = [a.lemur, "run", "--model", a.model, "--raw", "--prompt", PROMPT, "--max-tokens", str(tokens),
-           "--ignore-eos", "--vram", vram]
+           "--ignore-eos", *lemur_placement(a)]
     t0 = time.monotonic()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     first = last = None
@@ -119,12 +146,13 @@ def ollama_unload(a):
 
 
 def start_llama_server(a, port):
-    ngl = "999" if a.where == "gpu" else "0"
     log = open(Path(a.out).with_suffix(".llama-server.log") if a.out else "/dev/null", "w")
-    p = subprocess.Popen([a.llama_server, "-m", a.model, "-ngl", ngl, "-c", str(CTX), "--port", str(port),
+    p = subprocess.Popen([a.llama_server, "-m", a.model, *llama_placement(a), "-c", str(CTX), "--port", str(port),
                           "--host", "127.0.0.1", "-np", "1"], stdout=log, stderr=subprocess.STDOUT)
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
+        if p.poll() is not None:
+            raise SystemExit(f"llama-server exited with {p.returncode} while loading (out of VRAM?)")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                 if r.status == 200:
@@ -144,10 +172,13 @@ def main():
     ap.add_argument("--ollama", default="http://127.0.0.1:11434")
     ap.add_argument("--where", choices=["gpu", "cpu"], default="gpu")
     ap.add_argument("--layers", type=int, default=28, help="the model's layer count: lemur's --vram for 'gpu'")
+    ap.add_argument("--lemur-args", help="lemur's placement flags, replacing the --vram that --where picks")
+    ap.add_argument("--llama-args", help="llama-server's placement flags, replacing the -ngl that --where picks")
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--out")
     a = ap.parse_args()
+    lock = model_lock(a.model)  # noqa: F841 — held until the process exits
 
     runs = {}
 
@@ -163,7 +194,7 @@ def main():
         runs[name] = rs
 
     if a.lemur:
-        measure("lemur", lambda: run_lemur(a, a.tokens))
+        measure("lemur", lambda: run_lemur(a, a.tokens), warm=lambda: run_lemur(a, a.tokens))
     if a.llama_server:
         port = 18080
         p = start_llama_server(a, port)
@@ -182,7 +213,8 @@ def main():
         finally:
             ollama_unload(a)
 
-    print(f"\nwhere={a.where}  tokens={a.tokens}  reps={a.reps}  ctx={CTX}\n")
+    print(f"\nwhere={a.where}  tokens={a.tokens}  reps={a.reps}  ctx={CTX}")
+    print(f"lemur: {' '.join(lemur_placement(a))}  ·  llama-server: {' '.join(llama_placement(a))}\n")
     print("| runtime | decode tok/s (median) | runs | tokens |")
     print("|---|---|---|---|")
     for name in ("lemur", "llama.cpp", "ollama"):

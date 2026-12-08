@@ -94,19 +94,32 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
     let _counts = Fresh::new();
-    let (split, split_text) = warm(&["--vram", "48"], 128, "split128");
-    let (cache, cache_text) = warm(&["--vram", "48", "--vram-experts", "8"], 128, "cache");
-    assert_eq!(cache_text, split_text, "with experts in VRAM the text changed");
+    // Three ALTERNATED pairs, compared by median: the CPU runs the experts the card does not hold, so
+    // a gate's other work slows one run and not its neighbour. One pair read 1.13x at load 9.
+    // Each cache run starts empty and records nothing (--experts-file none), so no run is warmed by
+    // the counts of the one before it.
+    let (mut splits, mut caches) = (Vec::new(), Vec::new());
+    for i in 0..3 {
+        let (split, split_text) = warm(&["--vram", "48"], 128, &format!("split{i}"));
+        let (cache, cache_text) = warm(&["--vram", "48", "--vram-experts", "8", "--experts-file", "none"], 128, &format!("cache{i}"));
+        assert_eq!(cache_text, split_text, "with experts in VRAM the text changed");
+        splits.push(split);
+        caches.push(cache);
+    }
 
     // The split holds ~1418 MiB; up to 8 GiB of experts join it as they are first used. A cache that
     // never filled reads like the split, and one past its budget reads over 1418 + 8192 + slack.
     let mib = |v: &serde_json::Value| v.pointer("/vram/peak_process_bytes").and_then(|x| x.as_f64()).expect("NVML") / f64::from(1 << 20);
-    let (vs, vc) = (mib(&split), mib(&cache));
+    let (vs, vc) = (mib(&splits[0]), mib(&caches[0]));
     assert!(vc >= vs + 2048.0 && vc <= vs + 8192.0 + 512.0, "NVML: split {vs} MiB, with the expert cache {vc} MiB");
 
-    let n = |v: &serde_json::Value| v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap();
-    let (rs, rc) = (n(&split), n(&cache));
-    println!("MoE expert cache — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts in VRAM {rc:.1} tok/s, {vc:.0} MiB");
+    let median = |runs: &[serde_json::Value]| {
+        let mut r: Vec<f64> = runs.iter().map(|v| v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap()).collect();
+        r.sort_by(f64::total_cmp);
+        r[r.len() / 2]
+    };
+    let (rs, rc) = (median(&splits), median(&caches));
+    println!("MoE expert cache, median of 3 alternated — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts in VRAM {rc:.1} tok/s, {vc:.0} MiB");
     assert!(rc >= 1.2 * rs, "the expert cache decoded at {rc} tok/s, the split at {rs}");
 }
 

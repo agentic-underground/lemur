@@ -13,3 +13,4 @@ lemur.workspace = true
 lemur-trace.workspace = true
 clap = { version = "4", features = ["derive"] }
 serde_json.workspace = true
+libc.workspace = true

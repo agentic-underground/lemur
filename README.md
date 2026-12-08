@@ -45,7 +45,9 @@ SSD.
 
 ## lemur next to llama.cpp, Ollama and LM Studio
 
-**Today lemur is slower, and the numbers below say so.** llama.cpp is the engine that Ollama is
+**On the GPU, lemur now decodes faster than llama.cpp and Ollama, both on a model that fits the card
+and on one three times bigger than it. On the CPU alone it is still the slowest of the three, and
+the numbers below say so.** llama.cpp is the engine that Ollama is
 built on (ggml), and LM Studio runs it on Windows and Linux. It has had years of kernel work, and
 it shows. Where lemur differs is in what it decides and what it tells you:
 
@@ -63,21 +65,41 @@ used. All three wrote the same opening sentence before their kernels' rounding s
 
 | decode tok/s, median of 5 | all layers on the GPU | CPU only |
 |---|---|---|
-| llama.cpp (`llama-server`, build `aa16847`) | **282.4** | 60.5 |
-| Ollama 0.18.2 | 256.1 | **69.4** |
-| lemur (`407fed4`) | 178.2 | 50.4 |
+| lemur (`baa56b8`) | **320.5** | 51.6 |
+| llama.cpp (`llama-server`, build `aa16847`) | 299.0 | 64.0 |
+| Ollama 0.18.2 | 270.1 | **71.1** |
 
-An RTX 3060 12 GB and a 16-thread desktop CPU. All three were measured in the same window, with
-other work on the machine (load average about 10). Each runtime's spread across its five runs was
-under 5%. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`, llama.cpp
-still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
+An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08. All three were measured in one session,
+with the desktop's own apps running (load average between 5 and 10). Each runtime's spread across its five
+runs was under 5%, and each runtime's five texts were byte-identical. Every runtime gets one untimed
+run before its five. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
+llama.cpp still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and
 `lemur-trace`'s clock, so their numbers differ a little from these.
 
-On the CPU, an AVX2 Q8_0 dot product took lemur from 18.3 to 50.4 tok/s in this table, from
-under a third of llama.cpp's speed to five sixths of it. On the GPU, lemur's matvec reads about a third of
-the card's 360 GB/s, and that is next on the list below. A placement that is measured is only as good as the kernels it
-chooses between, so kernel variants are part of what `lemur tune` will search.
+**Bigger than the card.** Qwen3-30B-A3B at Q8_0 is 31 GB; the card has 12. The same harness, prompt,
+256 tokens and five runs each, with each runtime at the best placement measured for it on this card:
+
+| runtime | placement | VRAM | decode tok/s, median of 5 |
+|---|---|---|---|
+| lemur (`f621b16`) | `--vram 48 --vram-experts 8` | 9672 MiB | **31.6** |
+| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.5 |
+
+lemur's VRAM is the rise in the card's used memory during a run; llama.cpp's is its server
+process's own, from the driver, since it holds its memory before the clock starts.
+
+llama.cpp's placement is the fastest of those we tried: the experts of 40, 36, 35 or 34 of the
+48 layers on the CPU gave 23.8, 25.1, 25.5 and 26.4 tok/s on shorter runs, 33 does not fit, and its
+default `--fit` gave 25.5. lemur's 8 GiB of experts is the most that fits. One untimed run before
+the five, for each runtime, loads llama.cpp's server and gives lemur the expert use counts it
+preloads. The two texts are the same for their first 630 characters, and each runtime's five runs
+are identical. Same machine, 2026-12-08; `bench/headtohead.py --lemur-args … --llama-args …`
+reproduces it.
+
+On the GPU, lemur went from 178.2 tok/s (`407fed4`) to 320.5 in this table through a faster Q8_0 matvec, the whole forward pass replayed every token
+as one CUDA graph, and attention split into shorter runs of the context. On the CPU it is at four
+fifths of llama.cpp's speed. A placement that is measured is only as good as the kernels it chooses
+between, so kernel variants are part of what `lemur tune` will search.
 
 ## lemur tune: measured, not estimated
 
@@ -99,6 +121,11 @@ picture below is drawn from that file by `bench/placement_svg.py`:
 Qwen3-0.6B Q8_0 on one RTX 3090, 128 tokens per run, at `d0627f2`. Every candidate gave the CPU's
 answer. Putting the last seven layers on the SSD costs 111 MiB of reads per token and drops decode
 from 52.5 to 16.5 tok/s, which is why the SSD tier is for models that do not otherwise fit.
+
+On a mixture of experts, `lemur tune` also measures the expert budget: every layer on the card,
+with 0, 2, 4, then every 4 GiB of experts cached by use, each scored on runs that start with the
+most-used experts preloaded. `lemur run` then takes the winner's budget with no flags.
+[tune](docs/tune.md) has the details.
 
 ## What it measures today
 
@@ -251,15 +278,12 @@ The weights are memory-mapped and read in place, so "where they live" is the ker
 
 ## Where it is going
 
-1. **`lemur tune` for a mixture of experts.** Today it sweeps `--vram` and `--ssd`; next it sweeps
-   `--vram-experts` too, so the 30B's budget is measured rather than chosen by hand.
-2. **Experts as the unit of placement.** Hot experts in VRAM, warm ones in RAM, cold ones on the
+1. **Experts as the unit of placement.** Hot experts in VRAM, warm ones in RAM, cold ones on the
    SSD, seeded from the trace of which experts real prompts used. Then the tuner learns from
    every traced run, so the placement improves while the model is in use.
-3. **Kernels as candidates.** Matvec tile shapes and attention run lengths, compiled at run time by
+2. **Kernels as candidates.** Matvec tile shapes and attention run lengths, compiled at run time by
    NVRTC and timed on your card. The fastest variant is saved alongside the placement.
-4. **Closing the gap in the table above.** Faster CPU and GPU matvecs, measured against the same
-   harness.
+3. **Closing the gap on the CPU.** A faster CPU matvec, measured against the same harness.
 
 ## Acknowledgements
 

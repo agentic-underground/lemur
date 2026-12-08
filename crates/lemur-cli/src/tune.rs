@@ -26,16 +26,22 @@ impl Tier {
     }
 }
 
-/// A placement the CLI can express: the first `vram` layers on the card, the last `ssd` on the SSD.
+/// A placement the CLI can express: the first `vram` layers on the card, the last `ssd` on the SSD,
+/// and, for a MoE model, up to `experts_gib` GiB of its experts cached on the card by use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub vram: usize,
     pub ssd: usize,
+    pub experts_gib: u32,
 }
 
 impl Placement {
     pub fn flags(self) -> String {
-        format!("--vram {} --ssd {}", self.vram, self.ssd)
+        let mut f = format!("--vram {} --ssd {}", self.vram, self.ssd);
+        if self.experts_gib > 0 {
+            f += &format!(" --vram-experts {}", self.experts_gib);
+        }
+        f
     }
 
     /// One tier per layer, in order. The diagram is drawn from this, so it cannot disagree with what ran.
@@ -57,7 +63,7 @@ impl Placement {
     pub fn from_layers(layers: &[&str]) -> Result<Placement, String> {
         let vram = layers.iter().take_while(|l| **l == "vram").count();
         let ssd = layers.iter().rev().take_while(|l| **l == "ssd").count();
-        let p = Placement { vram, ssd };
+        let p = Placement { vram, ssd, experts_gib: 0 };
         let back: Vec<&str> = p.layers(layers.len()).iter().map(|t| t.name()).collect();
         if back != layers {
             return Err(format!("layers {layers:?} is not a VRAM prefix, RAM middle and SSD suffix"));
@@ -71,18 +77,36 @@ impl Placement {
 pub fn candidates(n_layer: usize) -> Vec<Placement> {
     let mut out: Vec<Placement> = Vec::new();
     let q = n_layer / 4;
+    let at = |vram, ssd| Placement { vram, ssd, experts_gib: 0 };
     for v in [0, q, 2 * q, 3 * q, n_layer] {
-        out.push(Placement { vram: v, ssd: 0 });
+        out.push(at(v, 0));
     }
     if q > 0 {
-        out.push(Placement { vram: 0, ssd: q });
-        out.push(Placement { vram: 2 * q, ssd: q });
+        out.push(at(0, q));
+        out.push(at(2 * q, q));
     }
     let mut seen = Vec::new();
     out.retain(|p| p.vram + p.ssd <= n_layer && !seen.contains(p) && {
         seen.push(*p);
         true
     });
+    out
+}
+
+/// The expert budgets a MoE model is measured at, in GiB: none, 2 and 4, then every 4 GiB.
+pub const EXPERT_STEPS: [u32; 9] = [0, 2, 4, 8, 12, 16, 20, 24, 28];
+
+/// The candidates for a MoE model, CPU reference first: every layer's attention, router and head
+/// on the card, each with one budget of experts cached by use — every step below `cap_gib` (the
+/// VRAM budget, or the largest card) and below the experts' own size.
+pub fn moe_candidates(n_layer: usize, cap_gib: f64, experts_gib: f64) -> Vec<Placement> {
+    let mut out = vec![Placement { vram: 0, ssd: 0, experts_gib: 0 }];
+    for e in EXPERT_STEPS {
+        let g = f64::from(e);
+        if e == 0 || (g < cap_gib && g < experts_gib) {
+            out.push(Placement { vram: n_layer, ssd: 0, experts_gib: e });
+        }
+    }
     out
 }
 
@@ -112,6 +136,9 @@ pub struct Measured {
     pub answer_matches_reference: bool,
     /// The GPUs, by NVML index, the witness saw the runs hold memory on.
     pub gpus_used: Vec<u64>,
+    /// With experts cached by use: the decode rate of the first run, which starts with no counts
+    /// and fills the cache as tokens choose experts. `rates` are the runs after it, preloaded.
+    pub first_run_tok_s: Option<f64>,
 }
 
 /// The verdict on each candidate, and the winner: the fastest median decode among those that ran,
@@ -145,10 +172,15 @@ pub struct Args<'a> {
     pub max_tokens: usize,
     pub reps: usize,
     pub budget_mib: f64,
+    /// The candidates to measure, CPU reference first.
+    pub candidates: Vec<Placement>,
+    /// Is the model a mixture of experts? Its placement file then records an expert budget.
+    pub moe: bool,
 }
 
 /// One traced run of the real CLI: its text, and the witness's report.
-fn traced_run(a: &Args, p: Placement, out: &Path) -> Result<(String, Value), String> {
+/// `counts` is tune's own expert-use file, never the person's beside the model.
+fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(String, Value), String> {
     let _ = std::fs::remove_file(out);
     let o = Command::new(a.exe)
         .args(["run", "--trace", "--ignore-eos", "--prompt", a.prompt])
@@ -156,6 +188,9 @@ fn traced_run(a: &Args, p: Placement, out: &Path) -> Result<(String, Value), Str
         .arg(a.model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
         .args(["--vram", &p.vram.to_string(), "--ssd", &p.ssd.to_string()])
+        .args(["--vram-experts", &p.experts_gib.to_string()])
+        .arg("--experts-file")
+        .arg(counts)
         .arg("--trace-out")
         .arg(out)
         .output()
@@ -175,12 +210,15 @@ fn num(v: &Value, k: &str) -> f64 {
 
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// Measure every candidate. The first is the CPU reference every other answer must match.
-pub fn measure(a: &Args, n_layer: usize, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
+/// Measure every candidate. The first is the CPU reference every other answer must match. A
+/// candidate caching experts runs once more first, from no counts: that is its first-run rate, and
+/// the counts it leaves preload the runs that are scored.
+pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
     let tmp = std::env::temp_dir().join(format!("lemur-tune-{}.json", std::process::id()));
+    let counts = std::env::temp_dir().join(format!("lemur-tune-{}.experts.json", std::process::id()));
     let mut reference: Option<String> = None;
     let mut out = Vec::new();
-    for p in candidates(n_layer) {
+    for &p in &a.candidates {
         let mut m = Measured {
             placement: p,
             ran: true,
@@ -190,14 +228,22 @@ pub fn measure(a: &Args, n_layer: usize, log: &mut dyn FnMut(&str)) -> Vec<Measu
             ssd_mib_per_token: 0.0,
             answer_matches_reference: true,
             gpus_used: vec![],
+            first_run_tok_s: None,
         };
+        let _ = std::fs::remove_file(&counts);
+        let first = usize::from(p.experts_gib > 0);
         let mut firsts = vec![];
-        for _ in 0..a.reps.max(1) {
-            match traced_run(a, p, &tmp) {
+        for rep in 0..a.reps.max(1) + first {
+            match traced_run(a, p, &tmp, &counts) {
                 Ok((text, r)) => {
                     let reference = reference.get_or_insert_with(|| text.clone());
                     m.answer_matches_reference &= text == *reference;
-                    m.rates.push(num(&r, "/tokens/decode_tokens_per_s"));
+                    let rate = num(&r, "/tokens/decode_tokens_per_s");
+                    if rep < first {
+                        m.first_run_tok_s = Some(rate);
+                    } else {
+                        m.rates.push(rate);
+                    }
                     firsts.push(num(&r, "/timing/first_token_s"));
                     m.peak_vram_mib = m.peak_vram_mib.max(num(&r, "/vram/peak_process_bytes") / MIB);
                     m.ssd_mib_per_token = m.ssd_mib_per_token.max(num(&r, "/process/ssd_read_per_token_bytes") / MIB);
@@ -209,7 +255,7 @@ pub fn measure(a: &Args, n_layer: usize, log: &mut dyn FnMut(&str)) -> Vec<Measu
                     }
                 }
                 Err(e) => {
-                    log(&format!("  {:<18} {e}", p.flags()));
+                    log(&format!("  {:<36} {e}", p.flags()));
                     m.ran = false;
                     break;
                 }
@@ -217,16 +263,18 @@ pub fn measure(a: &Args, n_layer: usize, log: &mut dyn FnMut(&str)) -> Vec<Measu
         }
         m.first_token_s = median(&firsts);
         if m.ran {
-            log(&format!("  {:<18} {:>8.1} tok/s  {:>7.0} MiB VRAM", p.flags(), median(&m.rates), m.peak_vram_mib));
+            let first = m.first_run_tok_s.map_or(String::new(), |r| format!("  (first run {r:.1})"));
+            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}", p.flags(), median(&m.rates), m.peak_vram_mib));
         }
         out.push(m);
     }
     let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&counts);
     out
 }
 
 /// The machine, as far as a placement depends on it. No hostname.
-fn machine() -> Value {
+pub fn machine() -> Value {
     let gpus: Vec<Value> = Command::new("nvidia-smi")
         .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
         .output()
@@ -259,7 +307,7 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
                 "flags": m.placement.flags(),
                 "layers": layers,
                 "head": if m.placement.vram == n_layer { "vram" } else { "ram" },
-                "experts": null,
+                "experts": if a.moe { json!({"vram_gib": m.placement.experts_gib, "first_run_tok_s": m.first_run_tok_s}) } else { Value::Null },
                 "decode_tok_s": {"median": median(&m.rates), "runs": m.rates},
                 "first_token_s": m.first_token_s,
                 "peak_vram_mib": m.peak_vram_mib,
@@ -299,7 +347,7 @@ pub fn table(doc: &Value) -> String {
         rank(&cands[a]).cmp(&rank(&cands[b])).then(num(&cands[b], "/decode_tok_s/median").total_cmp(&num(&cands[a], "/decode_tok_s/median")))
     });
     let mut s = format!(
-        "── lemur tune ── {} ──\n {:<18} {:>11} {:>10} {:>11}  {:<7} {}\n",
+        "── lemur tune ── {} ──\n {:<36}{:>11} {:>10} {:>11}  {:<7} {}\n",
         doc["model"].as_str().unwrap_or(""),
         "placement",
         "decode",
@@ -311,7 +359,7 @@ pub fn table(doc: &Value) -> String {
     for i in order {
         let c = &cands[i];
         s += &format!(
-            " {:<18} {:>5.1} tok/s {:>6.0} MiB {:>7.1} MiB  {:<7} {}\n",
+            " {:<36} {:>5.1} tok/s {:>6.0} MiB {:>7.1} MiB  {:<7} {}\n",
             c["flags"].as_str().unwrap_or(""),
             num(c, "/decode_tok_s/median"),
             num(c, "/peak_vram_mib"),
@@ -321,6 +369,30 @@ pub fn table(doc: &Value) -> String {
         );
     }
     s
+}
+
+/// Have the model file to ourselves for as long as the returned file lives: an exclusive flock(2) on
+/// `<temp dir>/lemur-story-<file name>.lock`, the lock the stories and `just ab` take, so a tune never
+/// measures beside another run of the same model. Says so on stderr when it has to wait.
+pub fn model_lock(model: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    let name = model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let path = std::env::temp_dir().join(format!("lemur-story-{name}.lock"));
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    // SAFETY: flock on a descriptor we own; the lock goes when it is closed.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        eprintln!("lemur tune: waiting — another run holds {name} ({})", path.display());
+        // SAFETY: as above.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!("flock {}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+    }
+    Ok(f)
 }
 
 /// The placement file beside a model: `<stem>.placement.json`.
@@ -333,13 +405,15 @@ pub fn read_winner(path: &Path) -> Result<Placement, String> {
     let doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let w = doc["winner"].as_u64().ok_or_else(|| format!("{}: no placement won", path.display()))? as usize;
-    let layers: Vec<&str> = doc["candidates"][w]["layers"]
+    let c = &doc["candidates"][w];
+    let layers: Vec<&str> = c["layers"]
         .as_array()
         .ok_or_else(|| format!("{}: the winner has no layers", path.display()))?
         .iter()
         .map(|l| l.as_str().unwrap_or(""))
         .collect();
-    Placement::from_layers(&layers)
+    let experts_gib = c.pointer("/experts/vram_gib").and_then(Value::as_u64).unwrap_or(0) as u32;
+    Ok(Placement { experts_gib, ..Placement::from_layers(&layers)? })
 }
 
 #[cfg(test)]
@@ -349,13 +423,25 @@ mod tests {
     #[test]
     fn candidates_start_at_the_cpu_reference_and_cover_every_quarter() {
         let c = candidates(28);
-        assert_eq!(c[0], Placement { vram: 0, ssd: 0 });
+        let at = |vram, ssd| Placement { vram, ssd, experts_gib: 0 };
+        assert_eq!(c[0], at(0, 0));
         let vrams: Vec<usize> = c.iter().filter(|p| p.ssd == 0).map(|p| p.vram).collect();
         assert_eq!(vrams, [0, 7, 14, 21, 28]);
-        assert!(c.contains(&Placement { vram: 0, ssd: 7 }) && c.contains(&Placement { vram: 14, ssd: 7 }));
+        assert!(c.contains(&at(0, 7)) && c.contains(&at(14, 7)));
         assert!(c.iter().all(|p| p.vram + p.ssd <= 28));
         // A model too small to quarter has no duplicates.
-        assert_eq!(candidates(2), [Placement { vram: 0, ssd: 0 }, Placement { vram: 2, ssd: 0 }]);
+        assert_eq!(candidates(2), [at(0, 0), at(2, 0)]);
+    }
+
+    #[test]
+    fn a_moe_is_measured_at_each_expert_budget_that_fits() {
+        let gibs = |c: Vec<Placement>| c.iter().map(|p| (p.vram, p.experts_gib)).collect::<Vec<_>>();
+        // A 6000 MiB budget: 0, 2 and 4 GiB of experts, beside the CPU reference.
+        assert_eq!(gibs(moe_candidates(48, 6000.0 / 1024.0, 28.7)), [(0, 0), (48, 0), (48, 2), (48, 4)]);
+        // A 24 GiB card stops below the card; 5 GiB of experts stop below 5.
+        assert_eq!(moe_candidates(48, 24.0, 28.7).last().unwrap().experts_gib, 20);
+        assert_eq!(moe_candidates(48, 24.0, 5.0).last().unwrap().experts_gib, 4);
+        assert_eq!(Placement { vram: 48, ssd: 0, experts_gib: 8 }.flags(), "--vram 48 --ssd 0 --vram-experts 8");
     }
 
     #[test]
@@ -370,7 +456,7 @@ mod tests {
 
     fn m(vram: usize, rate: f64, mib: f64, same: bool) -> Measured {
         Measured {
-            placement: Placement { vram, ssd: 0 },
+            placement: Placement { vram, ssd: 0, experts_gib: 0 },
             ran: true,
             rates: vec![rate],
             first_token_s: 0.0,
@@ -378,6 +464,7 @@ mod tests {
             ssd_mib_per_token: 0.0,
             answer_matches_reference: same,
             gpus_used: vec![],
+            first_run_tok_s: None,
         }
     }
 
