@@ -42,6 +42,10 @@ struct RunArgs {
     /// With a MoE model in VRAM, copy experts to VRAM as tokens first choose them, up to this many GiB.
     #[arg(long, default_value_t = 0.0, value_name = "GIB")]
     vram_experts: f64,
+    /// With --vram-experts, where the experts' use counts are read before the run and saved after it:
+    /// a file, or `none` to keep none. Default: <model>.experts.json beside the model.
+    #[arg(long, value_name = "PATH|none")]
+    experts_file: Option<String>,
     /// Leave the last N layers' weights on the SSD: released from RAM after every token. 0 = none.
     #[arg(long, default_value_t = 0, value_name = "N")]
     ssd: usize,
@@ -131,6 +135,11 @@ fn run(a: &RunArgs) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
     }
+    match a.experts_file.as_deref() {
+        Some("none") => model.set_experts_file(None),
+        Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
+        None => {}
+    }
     if let Err(e) = model.cache_experts_in_vram((a.vram_experts * f64::from(1u32 << 30)) as u64) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
@@ -193,6 +202,9 @@ fn traced(a: &RunArgs) -> ExitCode {
     }
     if a.ignore_eos {
         cmd.arg("--ignore-eos");
+    }
+    if let Some(f) = &a.experts_file {
+        cmd.args(["--experts-file", f]);
     }
     // The expert map comes from the file's tensor table — a fact about the file, not about the run.
     let experts = lemur::Model::open(&model).ok().and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {

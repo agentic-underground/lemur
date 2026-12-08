@@ -25,6 +25,8 @@ pub struct Model {
     ssd_layers: usize,
     /// VRAM bytes given to a MoE's experts; 0 is none.
     expert_budget: u64,
+    /// Where the experts' use counts are read and written; None keeps none.
+    experts_file: Option<PathBuf>,
     /// Byte ranges of the file released after every token, page-aligned inward.
     ssd_ranges: Vec<(usize, usize)>,
 }
@@ -49,6 +51,7 @@ impl Model {
             vram_layers: 0,
             ssd_layers: 0,
             expert_budget: 0,
+            experts_file: Some(path.with_extension("experts.json")),
             ssd_ranges: Vec::new(),
         })
     }
@@ -84,32 +87,40 @@ impl Model {
             return Err("--vram-experts: this model has no experts".into());
         }
         let g = self.gpu.as_ref().ok_or("--vram-experts needs the MoE layers in VRAM: give --vram")?;
-        let f = self.experts_file();
-        let prior = match std::fs::read(&f) {
-            Ok(b) => Some(read_uses(&b).map_err(|e| format!("{}: {e}", f.display()))?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("{}: {e}", f.display())),
+        let prior = match &self.experts_file {
+            None => None,
+            Some(f) => match std::fs::read(f) {
+                Ok(b) => Some(read_uses(&b).map_err(|e| format!("{}: {e}", f.display()))?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", f.display())),
+            },
         };
         g.cache_experts(bytes, prior, &self.net, &self.map)?;
         self.expert_budget = bytes;
         Ok(())
     }
 
-    /// Where the experts' use counts are kept between runs: beside the model.
-    pub fn experts_file(&self) -> PathBuf {
-        self.path.with_extension("experts.json")
+    /// Where the experts' use counts are kept between runs: `<model>.experts.json` beside the model
+    /// unless `set_experts_file` chose another file, or none.
+    pub fn experts_file(&self) -> Option<&Path> {
+        self.experts_file.as_deref()
+    }
+
+    /// Keep the experts' use counts in `file`, or nowhere with None. Before `cache_experts_in_vram`.
+    pub fn set_experts_file(&mut self, file: Option<PathBuf>) {
+        self.experts_file = file;
     }
 
     /// Write every expert's use count, this run's added to the earlier runs', to `experts_file`.
     /// Does nothing without an expert budget.
     pub fn save_expert_uses(&self) -> Result<(), String> {
         let Some(g) = self.gpu.as_ref().filter(|_| self.expert_budget > 0) else { return Ok(()) };
+        let Some(f) = &self.experts_file else { return Ok(()) };
         let (per_layer, uses) = g.expert_uses();
         let layers: Vec<&[u32]> = uses.chunks(per_layer).collect();
         let json = serde_json::json!({ "layers": layers.len(), "experts": per_layer, "uses": layers });
-        let f = self.experts_file();
         let tmp = f.with_extension("json.tmp");
-        std::fs::write(&tmp, json.to_string()).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| format!("{}: {e}", f.display()))
+        std::fs::write(&tmp, json.to_string()).and_then(|_| std::fs::rename(&tmp, f)).map_err(|e| format!("{}: {e}", f.display()))
     }
 
     /// Where each expert lives in the file, from its tensor table: per MoE layer, per expert, the

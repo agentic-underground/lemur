@@ -142,6 +142,32 @@ fn a_person_runs_a_moe_twice_and_the_card_already_holds_the_hot_experts() {
 }
 
 #[test]
+fn a_person_keeps_the_expert_counts_where_they_choose_or_nowhere() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let beside = Fresh::new();
+    let beside = beside.0.clone().expect("model path");
+    let mine = std::env::temp_dir().join(format!("lemur-experts-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&mine);
+    let mine_s = mine.to_str().expect("a UTF-8 temp path").to_owned();
+
+    let (_, chosen_text) = warm(&["--vram", "48", "--vram-experts", "2", "--experts-file", &mine_s], 16, "mine");
+    assert!(mine.is_file(), "no counts at {}", mine.display());
+    assert!(!beside.exists(), "counts were written beside the model as well: {}", beside.display());
+    let _ = std::fs::remove_file(&mine);
+
+    let (_, none_text) = warm(&["--vram", "48", "--vram-experts", "2", "--experts-file", "none"], 16, "none");
+    assert!(!mine.exists() && !beside.exists(), "--experts-file none wrote counts");
+    assert_eq!(none_text, chosen_text, "the counts file changed the text");
+}
+
+#[test]
 fn a_person_runs_a_moe_qwen_and_reads_which_experts_it_needed() {
     let _file = exclusive();
     if let Err(skip) = model(MODEL_FILE) {
