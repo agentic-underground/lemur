@@ -17,10 +17,15 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
    layers in VRAM; then the last quarter on the SSD, once with the rest on the CPU and once with
    half the layers in VRAM. For a 28-layer model that is seven placements. A placement whose
    decode is mostly CPU work (every layer off the card, or a mixture of experts split with no
-   experts on it) is measured twice: at the runtime's own pool, and right after at half of it,
-   through `RAYON_NUM_THREADS`. For the 28-layer model, the CPU reference and the SSD-only
-   placement get a twin, which makes nine candidates. A twin is a candidate like any other, so on
-   the same VRAM the faster pool wins.
+   experts on it) is also measured two threads either side of the runtime's default pool, through
+   `RAYON_NUM_THREADS`: at 10 and 14 where the default is 12. A twin is never under one thread or
+   over the CPUs the process may use, and one that would equal the default is dropped. For the
+   28-layer model, the CPU reference and the SSD-only placement each get two twins, which makes
+   eleven candidates. A twin is a candidate like any other, so on the same VRAM the faster pool
+   wins, and the default stands unless a neighbour beats it on this machine. Half the pool is not
+   tried: on the server, CPU only, five runs each, 16, 14, 12 and 8 threads ran the 0.6B at 66.3,
+   66.7, 65.2 and 62.7 tok/s and the 30B at 13.8, 14.0, 13.9 and 13.0, and half was the slowest on
+   the desktop too.
 2. **Each is run for real.** Through the real `lemur` binary with [`lemur-trace`](trace.md)
    watching, `--max-tokens` tokens each (default 128), always the same prompt, in rounds. A warm-up
    round runs every placement once, the CPU reference first; it is kept as `warmup_tok_s` and never

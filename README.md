@@ -121,12 +121,17 @@ faster Q8_0 matvec whose every load is contiguous across the warp, the whole for
 every token as one CUDA graph, and attention split into shorter runs of the context. Fewer launches
 helped too: Q, K and V share one, as do gate and up; each residual add runs inside the norm after it.
 And the next token is picked on the card, so four bytes come back instead of the logits. On the CPU
-it went from 50.4 to 69.6, past llama.cpp's 63.6. It runs one thread per CPU of the performance
-cores, Q, K and V share one parallel region, as do gate and up, and when no GPU is in the run,
-decode's parallel regions run on a team of threads that spins between them instead of sleeping.
+it went from 50.4 to 69.6 at `db87b73`, past llama.cpp's 63.6. There it ran one thread per CPU of
+the performance cores; Q, K and V share one parallel region, as do gate and up; and when no GPU is
+in the run, decode's parallel regions run on a team of threads that spins between them instead of
+sleeping.
 That last step, measured lemur against lemur on the server (`e0a1f59` → `db87b73`, five runs each,
 the same text), took the 0.6B on the CPU from 56.2 to 64.5 tok/s (1.14×) and the 30B from 12.0 to
-13.2 (1.09×). A placement that is measured is only as good as the kernels it chooses
+13.2 (1.09×). Since `941d874`, on a hybrid chip with eight or more performance threads, the pool
+leaves one performance core to the machine: 10 threads of the desktop's 12. Measured with lemur's
+thread count set by hand, interleaved on the desktop while it carried its user's session, five runs
+each, 10 threads ran the 0.6B on the CPU at 70.9 tok/s against 68.4 at 12. A placement that is
+measured is only as good as the kernels it chooses
 between, so kernel variants are part of what `lemur tune` will search.
 
 ## lemur tune: measured, not estimated

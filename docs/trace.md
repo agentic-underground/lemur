@@ -28,7 +28,7 @@ lemur run --model qwen3-0.6b --prompt "..." --trace --cold             # start f
 | how many threads did the decode's CPU work, and how many cores did it use? | every thread's `utime` + `stime` from `/proc/<pid>/task/<tid>/stat`, read at the first decode reading and at the last. A thread that used at least 10% of a core over that window counts as busy; the process's CPU seconds over the window, divided by its wall seconds, is its cores |
 
 The CPU reading is a count the kernel kept, not lemur's thread setting, so a run that asks for twelve
-threads and gets fewer cannot report twelve. On the desktop, Qwen3-0.6B, 128 tokens:
+threads and gets fewer cannot report twelve. On the desktop at `f1eb212`, when lemur's pool was 12, Qwen3-0.6B, 128 tokens:
 
 ```text
 --vram 0     cpu      12 threads busy (≥ 10% of a core) · 11.7 cores in all, over the decode

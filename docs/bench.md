@@ -155,6 +155,32 @@ python3 bench/headtohead.py --model Qwen3-30B-A3B-Q8_0.gguf --lemur target/relea
     --llama-server path/to/llama-server --llama-args '-ngl 999 --n-cpu-moe 34' --reps 5 --tokens 256
 ```
 
+### The same race under a desktop session — lemur at `1140357`, 2026-12-08
+
+Later the same day the race was run again, with the same harness, placements and 256 tokens, five
+runs each, while the desktop carried its user's session. Before the race the load average was
+4.8, and the desktop's own apps held 1390 MiB of the card. Sampled every 5 s through the race, the
+load average ran 4.9 to 7.6, a browser used 25 to 46% of a core and the compositor 20 to 29%, and
+nothing else outside the race went over 10%.
+
+| runtime | placement | VRAM | decode tok/s, median of 5 | runs |
+|---|---|---|---|---|
+| lemur (`1140357`) | `--vram 48 --vram-experts 8` | 9642 to 9712 MiB | **44.1** | 40.9 · 44.2 · 44.1 · 44.0 · 45.5 |
+| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.7 | 26.9 · 26.7 · 26.5 · 26.7 · 26.8 |
+
+lemur is 1.65× llama.cpp here. llama.cpp's sweep chose the same placement (`--n-cpu-moe` 34 gave
+26.9 on 128 tokens, 36 gave 26.0, no flags 26.1; 30 and 32 did not load). Both runtimes' texts are
+byte-identical to their texts in the race above.
+
+**Under a desktop session, lemur loses about 13% and llama.cpp holds.** llama.cpp's 26.7 is the
+same as in the quiet race, while lemur's 44.1 is 13% under its 50.9. The code has not slowed: a
+separate measurement, lemur against lemur, interleaved on the same desktop that day
+(`--vram 48 --vram-experts 8`, 256 tokens, five runs each), put `3e9d9f6` itself at 44.8,
+`9e36399` at 45.6 and `e0a1f59` at 47.6. That measurement is not part of this race. In
+this placement lemur computes the experts left in RAM on a pool of one thread per CPU of the
+performance cores, which other processes on those CPUs compete with; this race does not measure
+which part of lemur's decode lost the time. This is lemur's to fix.
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at

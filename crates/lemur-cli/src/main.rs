@@ -196,7 +196,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
             tune::moe_candidates(n_layer, budget_mib.min(card_mib) / 1024.0, gib)
         }
     };
-    let candidates = tune::with_half_pools(candidates, experts.is_some(), lemur::threads::default_threads());
+    let candidates = tune::with_pool_neighbours(candidates, experts.is_some(), lemur::threads::default_threads(), std::thread::available_parallelism().map_or(1, |n| n.get()));
     let args = tune::Args {
         exe: &exe,
         model: &path,

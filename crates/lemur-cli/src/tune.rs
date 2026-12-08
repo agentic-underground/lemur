@@ -120,15 +120,19 @@ pub fn moe_candidates(n_layer: usize, cap_gib: f64, experts_gib: f64) -> Vec<Pla
     out
 }
 
-/// The candidates again at half the CPU pool, for each placement whose decode is mostly CPU work:
-/// every layer in RAM, or a MoE split with no experts on the card. Each follows its full-pool twin.
-pub fn with_half_pools(cands: Vec<Placement>, moe: bool, pool: usize) -> Vec<Placement> {
-    let half = pool / 2;
-    let mut out = Vec::with_capacity(cands.len() * 2);
+/// The candidates again two threads either side of the runtime's default `pool`, clamped to 1 and to
+/// `max` (the CPUs this process may use), for each placement whose decode is mostly CPU work: every
+/// layer in RAM, or a MoE split with no experts on the card. The runtime owns the default; these
+/// twins check it on this machine, and a count reaches the file only when one of them wins.
+pub fn with_pool_neighbours(cands: Vec<Placement>, moe: bool, pool: usize, max: usize) -> Vec<Placement> {
+    let max = max.max(1);
+    let mut twins: Vec<usize> = [pool.saturating_sub(2).max(1), (pool + 2).min(max)].into_iter().filter(|&t| t != pool).collect();
+    twins.dedup();
+    let mut out = Vec::with_capacity(cands.len() * 3);
     for p in cands {
         out.push(p);
-        if half >= 1 && p.threads == 0 && (p.vram == 0 || (moe && p.experts_gib == 0)) {
-            out.push(Placement { threads: half, ..p });
+        if p.threads == 0 && (p.vram == 0 || (moe && p.experts_gib == 0)) {
+            out.extend(twins.iter().map(|&t| Placement { threads: t, ..p }));
         }
     }
     out
@@ -703,16 +707,18 @@ mod tests {
     }
 
     #[test]
-    fn a_placement_mostly_on_the_cpu_is_also_measured_at_half_the_pool() {
-        let dense = with_half_pools(candidates(28), false, 16);
-        let halves: Vec<Placement> = dense.iter().copied().filter(|p| p.threads > 0).collect();
-        assert_eq!(halves.len(), 2, "the CPU reference and the SSD-only placement: {halves:?}");
-        assert!(halves.iter().all(|p| p.vram == 0 && p.threads == 8));
-        assert_eq!(dense[1], Placement { threads: 8, ..dense[0] }, "each follows its full-pool twin");
-        let moe = with_half_pools(moe_candidates(48, 24.0, 28.7), true, 16);
-        let halves: Vec<(usize, u32)> = moe.iter().filter(|p| p.threads > 0).map(|p| (p.vram, p.experts_gib)).collect();
-        assert_eq!(halves, vec![(0, 0), (48, 0)], "the CPU reference and the split with no experts on the card");
-        assert_eq!(with_half_pools(candidates(28), false, 1), candidates(28), "a one-thread pool has no half");
+    fn a_placement_mostly_on_the_cpu_is_also_measured_two_threads_either_side_of_the_default() {
+        let dense = with_pool_neighbours(candidates(28), false, 12, 32);
+        let twins: Vec<(usize, usize, usize)> = dense.iter().filter(|p| p.threads > 0).map(|p| (p.vram, p.ssd, p.threads)).collect();
+        assert_eq!(twins, vec![(0, 0, 10), (0, 0, 14), (0, 7, 10), (0, 7, 14)], "the CPU reference and the SSD-only placement");
+        assert_eq!(&dense[1..3], &[Placement { threads: 10, ..dense[0] }, Placement { threads: 14, ..dense[0] }], "each follows its default twin");
+        let moe = with_pool_neighbours(moe_candidates(48, 24.0, 28.7), true, 12, 32);
+        let twins: Vec<(usize, u32)> = moe.iter().filter(|p| p.threads > 0).map(|p| (p.vram, p.experts_gib)).collect();
+        assert_eq!(twins, vec![(0, 0), (0, 0), (48, 0), (48, 0)], "the CPU reference and the split with no experts on the card");
+        // Clamped to one thread and to the CPUs the process may use; a neighbour equal to the default is no twin.
+        let small: Vec<usize> = with_pool_neighbours(candidates(28), false, 2, 3).iter().filter(|p| p.threads > 0).map(|p| p.threads).collect();
+        assert_eq!(small, vec![1, 3, 1, 3]);
+        assert_eq!(with_pool_neighbours(candidates(28), false, 1, 1), candidates(28), "one thread has no neighbours");
     }
 
     #[test]

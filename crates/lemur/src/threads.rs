@@ -1,4 +1,5 @@
-//! How many threads the CPU path runs on: every CPU this process may use on its performance cores.
+//! How many threads the CPU path runs on: the CPUs this process may use on its performance cores,
+//! less one core's pair when there are eight or more.
 //!
 //! On a hybrid chip a matvec's chunks are shared evenly, so a pool that includes the efficiency
 //! cores waits on them. Measured on a desktop CPU whose CPUs 0-11 are six P-cores and 12-15 four E-cores,
@@ -6,11 +7,19 @@
 //! both threads of each core beat one: 4 threads 38.6, 2 threads 27.4.
 
 /// Threads for a process allowed `allowed` CPUs, where `performance` lists the performance cores'
-/// CPUs (None on a chip with one kind of core): the allowed performance CPUs, or every allowed CPU
-/// when none of them is one — capped at `parallelism`, and at least one.
+/// CPUs (None on a chip with one kind of core): the allowed performance CPUs (less two when there
+/// are eight or more), or every allowed CPU when none of them is one — capped at `parallelism`, and
+/// at least one.
 pub fn pool_size(allowed: &[usize], performance: Option<&[usize]>, parallelism: usize) -> usize {
     let fast = performance.map_or(0, |p| allowed.iter().filter(|c| p.contains(c)).count());
-    let n = if fast > 0 { fast } else { allowed.len() };
+    // On a hybrid chip with eight or more performance threads, one core's pair is left to the
+    // rest of the machine: a desktop carrying a session decoded 1.037x faster on 10 of 12, and a
+    // quiet server was no slower on 14 of 16.
+    let n = match fast {
+        0 => allowed.len(),
+        f if f >= 8 => f - 2,
+        f => f,
+    };
     n.min(parallelism).max(1)
 }
 
@@ -355,9 +364,14 @@ mod tests {
     const P_CORES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
     #[test]
-    fn a_hybrid_chip_runs_on_every_thread_of_its_performance_cores() {
+    fn a_hybrid_chip_runs_on_its_performance_cores_but_one() {
+        // Six P-cores: five of them, both threads, and one core's pair left to the rest of the machine.
         let all: Vec<usize> = (0..16).collect();
-        assert_eq!(pool_size(&all, Some(P_CORES), 16), 12);
+        assert_eq!(pool_size(&all, Some(P_CORES), 16), 10);
+        // Eight P-cores of 32 CPUs (CPUs 0-15): seven of them.
+        let all: Vec<usize> = (0..32).collect();
+        let p: Vec<usize> = (0..16).collect();
+        assert_eq!(pool_size(&all, Some(&p), 32), 14);
     }
 
     #[test]
