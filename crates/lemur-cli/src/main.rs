@@ -183,7 +183,11 @@ fn traced(a: &RunArgs) -> ExitCode {
     if a.ignore_eos {
         cmd.arg("--ignore-eos");
     }
-    let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold };
+    // The expert map comes from the file's tensor table — a fact about the file, not about the run.
+    let experts = lemur::Model::open(&model).ok().and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {
+        lemur_trace::ExpertMap { used_per_token, layers }
+    });
+    let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold, experts };
     let report = match lemur_trace::witness(&mut cmd, &mut std::io::stdout(), &opts) {
         Ok(r) => r,
         Err(e) => {

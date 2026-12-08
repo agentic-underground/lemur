@@ -19,8 +19,9 @@ Qwen models first.
 
 ## Status
 
-Early. A small Qwen3 model generates text on the CPU, or with any number of its layers in VRAM, and
-`lemur-trace` reports its speed and where its weights were: in RAM, in the page cache, on the SSD,
+Early. A small Qwen3 model generates text on the CPU, or with any number of its layers in VRAM; a
+30B mixture-of-experts Qwen3 runs on the CPU, and the trace says which experts it read. For every
+run `lemur-trace` reports the speed and where the weights were: in RAM, in the page cache, on the SSD,
 and — by the NVIDIA driver's own per-process account — in VRAM.
 
 ```sh
@@ -106,9 +107,30 @@ On the CPU the cache fills a page per layer per token as it is written. In VRAM 
 positions at a time (2 MiB per layer for K, the same for V), so over 1100 tokens the cache went
 from 512 positions to 1105: 593 × 224 KiB ÷ 1099 tokens = 121 KiB.
 
+**A mixture of experts: which weights did the answer need?** Qwen3-30B-A3B is 31 GB at Q8_0 —
+48 layers, each with 128 experts of which every token uses 8. It runs on the CPU, read in place from
+the mapped file. After a `--cold` run, `lemur-trace` asks the kernel (`mincore(2)`) which pages of
+the file are in the page cache and lays the answer over the file's own tensor table: an expert whose
+pages are at least half cached is one the run read off the SSD.
+
+```
+$ lemur run --model qwen3-30b-a3b --prompt "What is the capital of France? Answer in one short sentence." --trace --cold
+The capital of France is Paris.
+ experts  read off the SSD: 66.1 of 128 per layer (min 49, max 89), 8 used per token · 15161.3 MiB of 29376.0 MiB expert weights
+```
+
+| start | first token | decode tok/s | read off the SSD |
+|---|---|---|---|
+| cold | 38.99 s | 1.5 | 17.0 GiB — 188 MiB per token while decoding |
+| warm | 7.07 s | 3.6 | ~0 |
+
+The prompt and a seven-token answer, about 27 tokens in all, used half of the experts in a typical
+layer; 44% of the file was never read. Which half, and how stable it is from one prompt to the next,
+is what a placement of experts across VRAM, RAM and the SSD will be built on.
+
 | crate | what it is |
 |---|---|
-| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU, and the same pass layer by layer on the GPU through `cudarc` — kernels compiled at run time by NVRTC, CUDA loaded dynamically |
+| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 and Qwen3-MoE forward passes on the CPU, and the dense the same pass layer by layer on the GPU through `cudarc` — kernels compiled at run time by NVRTC, CUDA loaded dynamically |
 | `lemur-trace` | the witness: timing stamped as tokens arrive on the stream; residency from `/proc/<pid>/smaps`, `/proc/<pid>/io` and `mincore(2)`; VRAM from NVML per process |
 | `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--vram N] [--ssd N] [--trace [--cold] [--trace-out FILE]]` |
 | `story` | the end-to-end tests: the real binary on a real model; skipped when the model or GPU is absent |

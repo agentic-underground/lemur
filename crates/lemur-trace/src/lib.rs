@@ -132,6 +132,8 @@ pub struct Report {
     pub process: Process,
     /// None when NVML cannot be reached: VRAM was not witnessed, which is not the same as zero.
     pub vram: Option<Vram>,
+    /// A mixture-of-experts model run cold: which experts it read. None otherwise.
+    pub experts: Option<Experts>,
 }
 
 #[derive(Debug, Serialize, Default, Clone)]
@@ -205,13 +207,21 @@ fn io_read_bytes(io: &str) -> Option<u64> {
 
 /// Bytes of `path` resident in the page cache, from mincore over a fresh read-only map.
 pub fn page_cache_bytes(path: &Path) -> std::io::Result<u64> {
+    let (vec, page, len) = resident_pages(path)?;
+    let pages = vec.iter().filter(|&&b| b & 1 == 1).count() as u64;
+    Ok((pages * page).min(len))
+}
+
+/// mincore(2) over the whole file: one byte per page, bit 0 set where the page is in the page
+/// cache. Returns (that vector, the page size, the file length).
+pub fn resident_pages(path: &Path) -> std::io::Result<(Vec<u8>, u64, u64)> {
     use std::os::fd::AsRawFd;
     let f = std::fs::File::open(path)?;
     let len = f.metadata()?.len() as usize;
-    if len == 0 {
-        return Ok(0);
-    }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    if len == 0 {
+        return Ok((Vec::new(), page as u64, 0));
+    }
     // SAFETY: a private read-only map that is never dereferenced, only queried, then unmapped.
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
     if p == libc::MAP_FAILED {
@@ -224,8 +234,7 @@ pub fn page_cache_bytes(path: &Path) -> std::io::Result<u64> {
     if rc != 0 {
         return Err(err);
     }
-    let pages = vec.iter().filter(|&&b| b & 1 == 1).count() as u64;
-    Ok((pages * page as u64).min(len as u64))
+    Ok((vec, page as u64, len as u64))
 }
 
 #[derive(Default)]
@@ -278,6 +287,53 @@ pub struct Options {
     pub model_file: Option<PathBuf>,
     /// Evict `model_file` from the page cache before the run — a start from the SSD.
     pub cold: bool,
+    /// For a mixture-of-experts model: where each expert lives in `model_file`, from its tensor
+    /// table. After a cold run the page cache says which of them were read.
+    pub experts: Option<ExpertMap>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExpertMap {
+    pub used_per_token: usize,
+    /// Per layer, per expert, the byte ranges of its matrices in the file.
+    pub layers: Vec<Vec<Vec<(u64, u64)>>>,
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Experts {
+    pub experts_per_layer: usize,
+    pub used_per_token: usize,
+    /// Per layer, the experts at least half of whose pages are in the page cache after a cold run:
+    /// the ones the run read off the SSD.
+    pub touched_per_layer: Vec<u64>,
+    /// The bytes of those experts, and of every expert.
+    pub touched_bytes: u64,
+    pub expert_bytes: u64,
+}
+
+/// Which experts a cold run read: page-cache residency per expert, from mincore(2).
+pub fn experts_read(map: &ExpertMap, resident: &[u8], page: u64) -> Experts {
+    let mut ex = Experts { used_per_token: map.used_per_token, experts_per_layer: map.layers.first().map_or(0, Vec::len), ..Default::default() };
+    for layer in &map.layers {
+        let mut touched = 0;
+        for ranges in layer {
+            let (mut pages, mut hit, mut bytes) = (0u64, 0u64, 0u64);
+            for &(a, b) in ranges {
+                bytes += b - a;
+                for p in a / page..b.div_ceil(page) {
+                    pages += 1;
+                    hit += resident.get(p as usize).map_or(0, |v| (v & 1) as u64);
+                }
+            }
+            ex.expert_bytes += bytes;
+            if 2 * hit >= pages && pages > 0 {
+                touched += 1;
+                ex.touched_bytes += bytes;
+            }
+        }
+        ex.touched_per_layer.push(touched);
+    }
+    ex
 }
 
 /// Run `cmd`, pass its text through to `out`, and witness it.
@@ -390,6 +446,13 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             anon_growth_per_token_bytes: slope(anon.first, anon.last),
         },
         vram: vram_reading.map(|v| Vram { growth_per_token_bytes: slope(vram_tok.first, vram_tok.last), ..v }),
+        // Only a cold start can tell: with the file already cached, residency says nothing about the run.
+        experts: match (&opts.experts, &opts.model_file) {
+            (Some(map), Some(p)) if opts.cold && cache_before.is_some_and(|c| c * 100 < std::fs::metadata(p).map_or(0, |m| m.len())) => {
+                resident_pages(p).ok().map(|(v, page, _)| experts_read(map, &v, page))
+            }
+            _ => None,
+        },
     })
 }
 
@@ -475,6 +538,20 @@ pub fn render(r: &Report) -> String {
         Some(v) => format!(" vram     peak {} held by lemur, by NVML's account ({} readings)\n", mib(v.peak_process_bytes), v.readings),
         None => " vram     not witnessed — NVML could not be reached\n".to_string(),
     };
+    if let Some(e) = &r.experts {
+        let n = e.touched_per_layer.len().max(1) as f64;
+        let sum: u64 = e.touched_per_layer.iter().sum();
+        s += &format!(
+            " experts  read off the SSD: {:.1} of {} per layer (min {}, max {}), {} used per token · {} of {} expert weights\n",
+            sum as f64 / n,
+            e.experts_per_layer,
+            e.touched_per_layer.iter().min().unwrap_or(&0),
+            e.touched_per_layer.iter().max().unwrap_or(&0),
+            e.used_per_token,
+            mib(e.touched_bytes),
+            mib(e.expert_bytes)
+        );
+    }
     s
 }
 
@@ -498,6 +575,19 @@ mod tests {
         assert_eq!(per_token(Some((100, 1)), Some((700, 4))), Some(200.0));
         assert_eq!(per_token(Some((100, 3)), Some((100, 3))), None);
         assert_eq!(per_token(None, Some((1, 2))), None);
+    }
+
+    #[test]
+    fn an_expert_counts_as_read_when_half_its_pages_are_cached() {
+        // page 4096; expert 0 spans pages 0-1 and 4, expert 1 pages 2-3
+        let map = ExpertMap { used_per_token: 1, layers: vec![vec![vec![(0, 8192), (16384, 20480)], vec![(8192, 16384)]]] };
+        let e = experts_read(&map, &[1, 1, 0, 1, 0], 4096);
+        assert_eq!(e.touched_per_layer, vec![2]);
+        let e = experts_read(&map, &[1, 0, 0, 0, 0], 4096);
+        assert_eq!(e.touched_per_layer, vec![0]);
+        assert_eq!(e.expert_bytes, 20480);
+        let e = experts_read(&map, &[0, 0, 1, 1, 0], 4096);
+        assert_eq!((e.touched_per_layer[0], e.touched_bytes), (1, 8192));
     }
 
     #[test]

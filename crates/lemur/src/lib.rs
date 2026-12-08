@@ -70,6 +70,23 @@ impl Model {
         Ok(b)
     }
 
+    /// Where each expert lives in the file, from its tensor table: per MoE layer, per expert, the
+    /// byte ranges of its gate, up and down matrices; and how many experts each token uses. None for
+    /// a dense model.
+    pub fn expert_ranges(&self) -> Option<(usize, Vec<Vec<Vec<(u64, u64)>>>)> {
+        let layers = self.net.moe_layers();
+        let used = layers.first()?.used;
+        let map = layers
+            .iter()
+            .map(|m| {
+                (0..m.experts)
+                    .map(|e| m.expert(e).iter().map(|x| (x.offset as u64, (x.offset + x.bytes()) as u64)).collect())
+                    .collect()
+            })
+            .collect();
+        Some((used, map))
+    }
+
     /// Leave the last `n` layers' weight matrices on the SSD: after every token their pages are
     /// unmapped from this process and dropped from the page cache, so the next token reads them
     /// again. Returns the bytes so placed.

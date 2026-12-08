@@ -288,14 +288,17 @@ impl Gpu {
         let mut layers = Vec::with_capacity(n);
         let mut norms = Vec::new();
         for l in &net.layers[..n] {
+            let crate::qwen3::Ffn::Dense { gate, up, down } = l.ffn else {
+                return Err("GPU: mixture-of-experts layers do not go to VRAM yet".into());
+            };
             layers.push(DevLayer {
                 q: mat(l.q)?,
                 k: mat(l.k)?,
                 v: mat(l.v)?,
                 o: mat(l.o)?,
-                gate: mat(l.gate)?,
-                up: mat(l.up)?,
-                down: mat(l.down)?,
+                gate: mat(gate)?,
+                up: mat(up)?,
+                down: mat(down)?,
                 attn_norm: stream.alloc_zeros::<f32>(1).map_err(e("alloc"))?,
                 ffn_norm: stream.alloc_zeros::<f32>(1).map_err(e("alloc"))?,
                 q_norm: stream.alloc_zeros::<f32>(1).map_err(e("alloc"))?,

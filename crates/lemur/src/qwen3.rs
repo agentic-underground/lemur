@@ -1,6 +1,7 @@
-//! Qwen3 (dense) forward pass on the CPU — the reference path every placement is compared against.
+//! Qwen3 forward pass on the CPU — the reference path every placement is compared against.
 //!
-//! GQA with per-head QK RMSNorm before NeoX RoPE, SwiGLU MLP, tied or separate LM head.
+//! GQA with per-head QK RMSNorm before NeoX RoPE, tied or separate LM head. The FFN is a SwiGLU MLP
+//! (`qwen3`) or a mixture of SwiGLU experts behind a softmax router (`qwen3moe`).
 //! Weights are read in place from the mapped file: where they live is the kernel's business,
 //! and lemur-trace is what reports it.
 
@@ -23,7 +24,8 @@ pub struct Config {
     pub ctx_max: usize,
 }
 
-/// A weight matrix: `rows` rows of `cols` elements, each row contiguous in the file.
+/// A weight matrix: `rows` rows of `cols` elements, each row contiguous in the file. A 3-D tensor
+/// (an expert stack) is its experts' rows one after another.
 #[derive(Clone, Copy)]
 pub struct Mat {
     pub offset: usize,
@@ -36,12 +38,16 @@ pub struct Mat {
 impl Mat {
     fn from(t: &TensorInfo) -> Mat {
         let cols = t.dims[0] as usize;
-        let rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+        let rows = t.dims[1..].iter().product::<u64>() as usize;
         let (be, bb) = t.dtype.block();
         Mat { offset: t.offset, rows, cols, dtype: t.dtype, row_bytes: cols / be * bb }
     }
     pub fn bytes(&self) -> usize {
         self.row_bytes * self.rows
+    }
+    /// Rows `[from, from + n)` as a matrix of their own.
+    pub fn rows_slice(&self, from: usize, n: usize) -> Mat {
+        Mat { offset: self.offset + from * self.row_bytes, rows: n, ..*self }
     }
     fn row<'a>(&self, file: &'a [u8], r: usize) -> &'a [u8] {
         let s = self.offset + r * self.row_bytes;
@@ -58,9 +64,31 @@ pub(crate) struct Layer {
     pub(crate) q_norm: Mat,
     pub(crate) k_norm: Mat,
     pub(crate) ffn_norm: Mat,
-    pub(crate) gate: Mat,
-    pub(crate) up: Mat,
-    pub(crate) down: Mat,
+    pub(crate) ffn: Ffn,
+}
+
+pub(crate) enum Ffn {
+    Dense { gate: Mat, up: Mat, down: Mat },
+    Moe(Moe),
+}
+
+/// A mixture of experts: the router scores every expert, the `used` best run, weighted by their
+/// renormalised softmax scores. `gate`, `up` and `down` hold every expert's rows, expert by expert.
+pub struct Moe {
+    pub router: Mat,
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
+    pub experts: usize,
+    pub used: usize,
+}
+
+impl Moe {
+    /// Expert `e`'s gate, up and down matrices.
+    pub fn expert(&self, e: usize) -> [Mat; 3] {
+        let (f, d) = (self.gate.rows / self.experts, self.down.rows / self.experts);
+        [self.gate.rows_slice(e * f, f), self.up.rows_slice(e * f, f), self.down.rows_slice(e * d, d)]
+    }
 }
 
 pub struct Qwen3 {
@@ -82,13 +110,13 @@ pub struct Session {
 impl Qwen3 {
     pub fn from_gguf(g: &Gguf) -> Result<Qwen3, String> {
         let arch = g.get("general.architecture").and_then(Value::as_str).unwrap_or("?");
-        if arch != "qwen3" {
-            return Err(format!("architecture {arch:?} is not supported yet (qwen3 is)"));
+        if arch != "qwen3" && arch != "qwen3moe" {
+            return Err(format!("architecture {arch:?} is not supported yet (qwen3 and qwen3moe are)"));
         }
         let u = |k: &str| -> Result<usize, String> {
-            g.get(&format!("qwen3.{k}")).and_then(Value::as_u64).map(|v| v as usize).ok_or(format!("GGUF has no qwen3.{k}"))
+            g.get(&format!("{arch}.{k}")).and_then(Value::as_u64).map(|v| v as usize).ok_or(format!("GGUF has no {arch}.{k}"))
         };
-        let f = |k: &str, d: f64| g.get(&format!("qwen3.{k}")).and_then(Value::as_f64).unwrap_or(d) as f32;
+        let f = |k: &str, d: f64| g.get(&format!("{arch}.{k}")).and_then(Value::as_f64).unwrap_or(d) as f32;
         let t = |name: &str| g.tensor(name).map(Mat::from).ok_or(format!("GGUF has no tensor {name}"));
         let embed = t("token_embd.weight")?;
         let n_head = u("attention.head_count")?;
@@ -96,7 +124,7 @@ impl Qwen3 {
         let cfg = Config {
             n_layer: u("block_count")?,
             d_model,
-            d_ff: u("feed_forward_length")?,
+            d_ff: if arch == "qwen3moe" { u("expert_feed_forward_length")? } else { u("feed_forward_length")? },
             n_head,
             n_kv: u("attention.head_count_kv")?,
             head_dim: u("attention.key_length").unwrap_or(d_model / n_head),
@@ -117,9 +145,18 @@ impl Qwen3 {
                 q_norm: l("attn_q_norm")?,
                 k_norm: l("attn_k_norm")?,
                 ffn_norm: l("ffn_norm")?,
-                gate: l("ffn_gate")?,
-                up: l("ffn_up")?,
-                down: l("ffn_down")?,
+                ffn: if arch == "qwen3moe" {
+                    Ffn::Moe(Moe {
+                        router: l("ffn_gate_inp")?,
+                        gate: l("ffn_gate_exps")?,
+                        up: l("ffn_up_exps")?,
+                        down: l("ffn_down_exps")?,
+                        experts: u("expert_count")?,
+                        used: u("expert_used_count")?,
+                    })
+                } else {
+                    Ffn::Dense { gate: l("ffn_gate")?, up: l("ffn_up")?, down: l("ffn_down")? }
+                },
             });
         }
         let lm_head = t("output.weight").unwrap_or(embed);
@@ -140,7 +177,21 @@ impl Qwen3 {
     /// The weight matrices a plan of `n` SSD layers leaves on the SSD: the last `n` layers.
     pub fn ssd_plan(&self, n: usize) -> Vec<Mat> {
         let from = self.layers.len().saturating_sub(n);
-        self.layers[from..].iter().flat_map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]).collect()
+        self.layers[from..]
+            .iter()
+            .flat_map(|l| {
+                let ffn = match &l.ffn {
+                    Ffn::Dense { gate, up, down } => vec![*gate, *up, *down],
+                    Ffn::Moe(m) => vec![m.router, m.gate, m.up, m.down],
+                };
+                [l.q, l.k, l.v, l.o].into_iter().chain(ffn)
+            })
+            .collect()
+    }
+
+    /// Every MoE layer's expert stacks, layer by layer: what a placement of experts chooses among.
+    pub fn moe_layers(&self) -> Vec<&Moe> {
+        self.layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m) } else { None }).collect()
     }
 
     /// Feed one token at `s.pos`; returns logits over the vocabulary.
@@ -219,14 +270,33 @@ impl Qwen3 {
             }
 
             rmsnorm(&mut h, &x, &vec_of(file, l.ffn_norm), c.eps);
-            mv(l.gate, &h, &mut g)?;
-            mv(l.up, &h, &mut up)?;
-            for (a, b) in g.iter_mut().zip(&up) {
-                *a = *a / (1.0 + (-*a).exp()) * b;
-            }
-            mv(l.down, &g, &mut h)?;
-            for (a, b) in x.iter_mut().zip(&h) {
-                *a += b;
+            let swiglu = |[gm, um, dm]: [Mat; 3], h: &[f32], g: &mut [f32], up: &mut [f32], out: &mut [f32]| {
+                matvec(file, gm, h, g);
+                matvec(file, um, h, up);
+                for (a, b) in g.iter_mut().zip(up.iter()) {
+                    *a = *a / (1.0 + (-*a).exp()) * b;
+                }
+                matvec(file, dm, g, out);
+            };
+            match &l.ffn {
+                Ffn::Dense { gate, up: u, down } => {
+                    let mut out = vec![0.0f32; c.d_model];
+                    swiglu([*gate, *u, *down], &h, &mut g, &mut up, &mut out);
+                    for (a, b) in x.iter_mut().zip(&out) {
+                        *a += b;
+                    }
+                }
+                Ffn::Moe(m) => {
+                    let mut score = vec![0.0f32; m.experts];
+                    matvec(file, m.router, &h, &mut score);
+                    for (e, w) in route(&mut score, m.used) {
+                        let mut out = vec![0.0f32; c.d_model];
+                        swiglu(m.expert(e), &h, &mut g, &mut up, &mut out);
+                        for (a, b) in x.iter_mut().zip(&out) {
+                            *a += w * b;
+                        }
+                    }
+                }
             }
         }
         rmsnorm(&mut h, &x, &vec_of(file, self.out_norm), c.eps);
@@ -293,6 +363,16 @@ pub fn softmax(x: &mut [f32]) {
     }
 }
 
+/// Softmax over every expert's score, keep the `k` best, renormalise their weights to sum to one.
+pub fn route(score: &mut [f32], k: usize) -> Vec<(usize, f32)> {
+    softmax(score);
+    let mut idx: Vec<usize> = (0..score.len()).collect();
+    idx.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
+    idx.truncate(k);
+    let sum: f32 = idx.iter().map(|&e| score[e]).sum();
+    idx.into_iter().map(|e| (e, score[e] / sum)).collect()
+}
+
 pub fn argmax(x: &[f32]) -> u32 {
     x.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32
 }
@@ -313,6 +393,17 @@ mod tests {
         // the first pair rotates by exactly pos radians (freq 1)
         let (s, c) = 7f32.sin_cos();
         assert!((x[0] - (1.0 * c - 5.0 * s)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn route_keeps_the_k_best_and_their_weights_sum_to_one() {
+        let mut s = vec![0.0, 3.0, 1.0, 2.0, -1.0];
+        let r = route(&mut s, 2);
+        assert_eq!(r.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 3]);
+        assert!((r[0].1 + r[1].1 - 1.0).abs() < 1e-6);
+        // renormalised softmax of [3, 2] is [e/(e+1), 1/(e+1)]
+        let e = std::f32::consts::E;
+        assert!((r[0].1 - e / (e + 1.0)).abs() < 1e-6);
     }
 
     #[test]
