@@ -81,6 +81,11 @@ Each candidate records:
   over the busy samples, and the throttle reasons those samples gave. It is a record for now: no
   verdict reads it yet.
 
+A `lemur run --trace` whose placement came from this file (`--placement FILE`, or the file beside
+the model) prints `lemur: added this run to <file>` and records its decode rate in that file, as
+`use_tok_s` in the row of the placement it ran. How that rate is weighed against tune's own runs is
+still being settled.
+
 `bench/placement_svg.py` draws a placement file as a picture, and reads every value from the file:
 
 <p align="center">
