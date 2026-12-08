@@ -49,26 +49,26 @@ impl Mat {
     }
 }
 
-struct Layer {
-    attn_norm: Mat,
-    q: Mat,
-    k: Mat,
-    v: Mat,
-    o: Mat,
-    q_norm: Mat,
-    k_norm: Mat,
-    ffn_norm: Mat,
-    gate: Mat,
-    up: Mat,
-    down: Mat,
+pub(crate) struct Layer {
+    pub(crate) attn_norm: Mat,
+    pub(crate) q: Mat,
+    pub(crate) k: Mat,
+    pub(crate) v: Mat,
+    pub(crate) o: Mat,
+    pub(crate) q_norm: Mat,
+    pub(crate) k_norm: Mat,
+    pub(crate) ffn_norm: Mat,
+    pub(crate) gate: Mat,
+    pub(crate) up: Mat,
+    pub(crate) down: Mat,
 }
 
 pub struct Qwen3 {
     pub cfg: Config,
     embed: Mat,
-    layers: Vec<Layer>,
-    out_norm: Mat,
-    lm_head: Mat,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) out_norm: Mat,
+    pub(crate) lm_head: Mat,
 }
 
 /// Per-sequence state: the KV cache, in f32, in RAM.
@@ -137,41 +137,17 @@ impl Qwen3 {
         }
     }
 
-    /// The weight matrices a plan of `n` GPU layers puts in VRAM: layers 0..n, and the output head
-    /// once every layer is there.
-    pub fn vram_plan(&self, n: usize) -> Vec<Mat> {
-        let mut v: Vec<Mat> = self.layers[..n.min(self.layers.len())]
-            .iter()
-            .flat_map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down])
-            .collect();
-        if n >= self.layers.len() {
-            v.push(self.lm_head);
-        }
-        v
-    }
-
     /// The weight matrices a plan of `n` SSD layers leaves on the SSD: the last `n` layers.
     pub fn ssd_plan(&self, n: usize) -> Vec<Mat> {
         let from = self.layers.len().saturating_sub(n);
         self.layers[from..].iter().flat_map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]).collect()
     }
 
-    /// The longest vector a matvec reads or writes.
-    pub fn max_vec_len(&self) -> usize {
-        let c = &self.cfg;
-        [c.d_model, c.d_ff, c.n_head * c.head_dim, self.lm_head.rows].into_iter().max().unwrap()
-    }
-
     /// Feed one token at `s.pos`; returns logits over the vocabulary.
     pub fn forward(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32) -> Result<Vec<f32>, String> {
         let mv = |m: Mat, x: &[f32], out: &mut [f32]| -> Result<(), String> {
-            match gpu {
-                Some(g) if g.holds(&m) => g.matvec(&m, x, out),
-                _ => {
-                    matvec(file, m, x, out);
-                    Ok(())
-                }
-            }
+            matvec(file, m, x, out);
+            Ok(())
         };
         let c = &self.cfg;
         if s.pos >= s.cap {
@@ -190,7 +166,16 @@ impl Qwen3 {
         let mut up = vec![0.0f32; c.d_ff];
         let pos = s.pos;
 
-        for (li, l) in self.layers.iter().enumerate() {
+        // The GPU layers come first and run whole on the device.
+        let on_gpu = gpu.map_or(0, Gpu::n_layers);
+        if let Some(g) = gpu.filter(|_| on_gpu > 0) {
+            if let Some(logits) = g.forward(&mut x, pos)? {
+                s.pos += 1;
+                return Ok(logits);
+            }
+        }
+
+        for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
             rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
             mv(l.q, &h, &mut q)?;
             mv(l.k, &h, &mut k)?;
@@ -252,7 +237,7 @@ impl Qwen3 {
     }
 }
 
-fn vec_of(file: &[u8], m: Mat) -> Vec<f32> {
+pub(crate) fn vec_of(file: &[u8], m: Mat) -> Vec<f32> {
     let mut v = vec![0.0; m.cols * m.rows];
     quant::dequant(m.dtype, &file[m.offset..m.offset + m.row_bytes * m.rows], &mut v);
     v

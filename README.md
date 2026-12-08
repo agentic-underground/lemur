@@ -33,21 +33,26 @@ cargo run --release -p lemur-cli -- run --model qwen3-0.6b \
 ```
 The capital of France is Paris.
 ── lemur-trace ── what the kernel saw ─────────────────────────
- tokens   7 generated · decode 56.3 tok/s
- weights  Qwen3-0.6B-Q8_0.gguf · 609.8 MiB
-   in RAM, mapped into lemur      609.8 MiB  100.0%
-   in page cache after the run    609.8 MiB  100.0%
-   on the SSD only                  0.0 MiB    0.0%
- vram     peak 712.0 MiB held by lemur, by NVML's account (24 readings)
+ tokens   7 generated · decode 67.5 tok/s
+ vram     peak 746.0 MiB held by lemur, by NVML's account (16 readings)
 ```
 
-One model, three placements, same prompt (decode tokens/s, timed from the stream):
+(Seven tokens is too few to time decoding fairly; the table below is the story test's run.)
+
+One model, three placements, same prompt, same answer word for word (decode tokens/s, timed from
+the stream):
 
 | placement | decode tok/s |
 |---|---|
-| CPU only (`--vram 0`) | 20.5 |
-| 14 of 28 layers in VRAM | 25.0 |
-| all 28 layers and the output head in VRAM | 55.3 |
+| CPU only (`--vram 0`) | 18.5 |
+| first 14 of 28 layers in VRAM | 33.1 |
+| all 28 layers and the output head in VRAM | 176.7 |
+
+A VRAM layer runs whole on the GPU — RMSNorm, QK-norm and RoPE, attention over a KV cache held in
+VRAM, SwiGLU and the residuals — so the hidden state crosses the bus once on the way in and once on
+the way out; with every layer and the head placed, only the logits come back. With half the
+layers on the GPU the CPU half sets the pace. On a 64-token answer, all in VRAM decoded at
+178.6 tok/s.
 
 Measured on a 16-thread desktop CPU and an RTX 3060 12 GB, with the model file already in the page
 cache.
@@ -74,12 +79,11 @@ the bytes read per token while decoding, from `/proc/<pid>/io` at the first and 
 | last 14 layers on the SSD | 1.4 | 222 MiB — the 14 layers' weights |
 
 On this SATA SSD a layer left on disk costs about 16 MiB of reads per token, and decoding drops
-fifteenfold — about 310 MB/s of weights read on demand, through page faults. On the GPU path only the weight matrix–vector products run on the device; norms, RoPE,
-attention and the KV cache are still on the CPU, so each GPU layer pays a small copy each way.
+fifteenfold — about 310 MB/s of weights read on demand, through page faults.
 
 | crate | what it is |
 |---|---|
-| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU; a Q8_0 matvec on the GPU through `cudarc` (CUDA loaded at run time) |
+| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU, and the same pass layer by layer on the GPU through `cudarc` — kernels compiled at run time by NVRTC, CUDA loaded dynamically |
 | `lemur-trace` | the witness: timing stamped as tokens arrive on the stream; residency from `/proc/<pid>/smaps`, `/proc/<pid>/io` and `mincore(2)`; VRAM from NVML per process |
 | `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--vram N] [--ssd N] [--trace [--cold] [--trace-out FILE]]` |
 | `story` | the end-to-end tests: the real binary on a real model; skipped when the model or GPU is absent |

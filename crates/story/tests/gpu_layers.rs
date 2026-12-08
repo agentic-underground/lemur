@@ -7,7 +7,7 @@ use story::{lemur_bin, model, Run};
 
 const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
-fn traced(extra: &[&str]) -> serde_json::Value {
+fn traced(extra: &[&str]) -> (serde_json::Value, String) {
     let out_file = std::env::temp_dir().join(format!("lemur-gpu-{}-{}.json", std::process::id(), extra.join("_")));
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
@@ -25,7 +25,7 @@ fn traced(extra: &[&str]) -> serde_json::Value {
     assert!(stdout.contains("Paris"), "{extra:?}: the answer did not name Paris:\n{stdout}");
     let v = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
     let _ = std::fs::remove_file(&out_file);
-    v
+    (v, stdout.into_owned())
 }
 
 fn n(v: &serde_json::Value, k: &str) -> f64 {
@@ -57,11 +57,15 @@ fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
 
-    let cpu = traced(&[]);
+    let (cpu, cpu_text) = traced(&[]);
     assert_eq!(n(&cpu, "/vram/peak_process_bytes"), 0.0, "the CPU run held VRAM: {cpu}");
 
-    let half = traced(&["--vram", "14"]);
-    let all = traced(&["--vram", "28"]);
+    let (half, half_text) = traced(&["--vram", "14"]);
+    let (all, all_text) = traced(&["--vram", "28"]);
+
+    // The CPU path is the reference: a placement moves where the arithmetic runs, not the answer.
+    assert_eq!(half_text, cpu_text, "14 layers in VRAM answered differently from the CPU");
+    assert_eq!(all_text, cpu_text, "all layers in VRAM answered differently from the CPU");
     let (h, a) = (n(&half, "/vram/peak_process_bytes"), n(&all, "/vram/peak_process_bytes"));
     let (want_h, want_a) = (placed_bytes(&path, 14, 28) as f64, placed_bytes(&path, 28, 28) as f64);
 
@@ -75,5 +79,7 @@ fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
     // What the move bought, measured from the stream.
     let (rc, ra) = (n(&cpu, "/tokens/decode_tokens_per_s"), n(&all, "/tokens/decode_tokens_per_s"));
     println!("decode tok/s — CPU {rc:.1} · 14 layers in VRAM {:.1} · all in VRAM {ra:.1}", n(&half, "/tokens/decode_tokens_per_s"));
-    assert!(ra > rc, "all layers in VRAM decoded no faster than the CPU: {ra} vs {rc}");
+    // A VRAM layer runs whole on the device, so the copy tax is gone. Measured before on-device
+    // layers: 55 tok/s against a CPU's 20 — under 3x. On-device must clear 4x.
+    assert!(ra >= 4.0 * rc, "all layers in VRAM decoded under 4x the CPU: {ra} vs {rc}");
 }

@@ -50,8 +50,9 @@ impl Model {
         })
     }
 
-    /// Put the first `n` layers' weight matrices in VRAM (and the output head, when `n` covers
-    /// every layer). Returns the bytes copied. `n = 0` places nothing and touches no GPU.
+    /// Run the first `n` layers whole on the GPU, their weights and KV cache in VRAM (and the
+    /// output head too, when `n` covers every layer). Returns the weight bytes copied. `n = 0`
+    /// places nothing and touches no GPU.
     pub fn place_in_vram(&mut self, n: usize) -> Result<u64, String> {
         let layers = self.net.cfg.n_layer;
         if n + self.ssd_layers > layers {
@@ -62,7 +63,7 @@ impl Model {
             self.vram_layers = 0;
             return Ok(0);
         }
-        let g = gpu::Gpu::place(&self.map, &self.net.vram_plan(n), self.net.max_vec_len())?;
+        let g = gpu::Gpu::place(&self.map, &self.net, n)?;
         let b = g.placed_bytes;
         self.gpu = Some(g);
         self.vram_layers = n;
@@ -108,6 +109,9 @@ impl Model {
     /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted.
     pub fn generate(&self, prompt_ids: &[u32], max_new: usize, mut emit: impl FnMut(&str)) -> Result<usize, String> {
         let mut s = self.net.session(prompt_ids.len() + max_new);
+        if let Some(g) = &self.gpu {
+            g.begin(prompt_ids.len() + max_new)?;
+        }
         let mut logits = Vec::new();
         for &t in prompt_ids {
             logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, t)?;
