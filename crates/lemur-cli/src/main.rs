@@ -47,6 +47,9 @@ struct RunArgs {
     /// With --trace, also write the report as JSON to this file.
     #[arg(long, requires = "trace")]
     trace_out: Option<PathBuf>,
+    /// With --trace, have the witness drop the model file from the page cache first: a start from the SSD.
+    #[arg(long, requires = "trace")]
+    cold: bool,
     /// Frame the stream for lemur-trace (set by --trace on the child it witnesses).
     #[arg(long, hide = true)]
     frames: bool,
@@ -148,14 +151,25 @@ fn traced(a: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_TRACE_FAILED);
         }
     };
+    // Resolved once, here, so the witness and the child name the same file.
+    let model = match resolve(&a.model) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_NO_MODEL);
+        }
+    };
     let mut cmd = Command::new(exe);
-    cmd.args(["run", "--frames", "--model", &a.model, "--prompt", &a.prompt])
+    cmd.args(["run", "--frames", "--prompt", &a.prompt])
+        .arg("--model")
+        .arg(&model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
         .args(["--vram", &a.vram.to_string()]);
     if a.raw {
         cmd.arg("--raw");
     }
-    let report = match lemur_trace::witness(&mut cmd, &mut std::io::stdout()) {
+    let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold };
+    let report = match lemur_trace::witness(&mut cmd, &mut std::io::stdout(), &opts) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("lemur-trace: {e}");

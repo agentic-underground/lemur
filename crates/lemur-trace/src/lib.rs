@@ -56,6 +56,10 @@ pub fn timing(ready: Option<f64>, tokens: &[f64], total: f64) -> (Timing, Tokens
 pub struct Weights {
     pub file: PathBuf,
     pub file_bytes: u64,
+    /// mincore over the whole file just before the run started — after the eviction, if cold.
+    pub page_cache_before_bytes: Option<u64>,
+    /// The witness asked the kernel to drop the file from the page cache before the run.
+    pub cold_start: bool,
     /// The mapping's Rss in the process at its last reading: weights in RAM, in lemur.
     pub resident_in_process_bytes: u64,
     /// mincore over the whole file after the run: weights the kernel still holds in RAM.
@@ -205,8 +209,35 @@ fn take_sample(pid: u32, s: &mut Sample) {
     }
 }
 
+/// Ask the kernel to drop `path` from the page cache. Pages another process holds mapped, or dirty
+/// ones, may stay — which is why the caller reads the page cache afterwards rather than assuming.
+pub fn evict_from_page_cache(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(path)?;
+    // SAFETY: advice on a file descriptor we own; it changes no memory of ours.
+    let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if rc != 0 {
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+    Ok(())
+}
+
+/// What the witness does before the run, besides watching it.
+#[derive(Debug, Default, Clone)]
+pub struct Options {
+    /// The model file, if the caller knows it: its page cache is read before the run.
+    pub model_file: Option<PathBuf>,
+    /// Evict `model_file` from the page cache before the run — a start from the SSD.
+    pub cold: bool,
+}
+
 /// Run `cmd`, pass its text through to `out`, and witness it.
-pub fn witness(cmd: &mut Command, out: &mut dyn Write) -> std::io::Result<Report> {
+pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::io::Result<Report> {
+    if opts.cold {
+        let p = opts.model_file.as_ref().ok_or_else(|| std::io::Error::other("--cold needs the model file"))?;
+        evict_from_page_cache(p)?;
+    }
+    let cache_before = opts.model_file.as_ref().and_then(|p| page_cache_bytes(p).ok());
     // Opened before the clock starts: NVML's own start-up is not the run's.
     let nvml = NvmlProbe::open();
     let t0 = Instant::now();
@@ -273,6 +304,8 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write) -> std::io::Result<Report
         Weights {
             file,
             file_bytes,
+            page_cache_before_bytes: cache_before,
+            cold_start: opts.cold,
             // smaps counts whole pages; the file's last page is only partly the file
             resident_in_process_bytes: rss.min(file_bytes),
             page_cache_bytes: cached,
@@ -325,6 +358,14 @@ pub fn render(r: &Report) -> String {
         Some(w) => {
             let name = w.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             s += &format!(" weights  {name} · {}\n", mib(w.file_bytes));
+            if let Some(b) = w.page_cache_before_bytes {
+                s += &format!(
+                    "   in page cache before        {:>12}  {:>6}{}\n",
+                    mib(b),
+                    pct(b, w.file_bytes),
+                    if w.cold_start { "  (cold start: evicted by the witness)" } else { "" }
+                );
+            }
             s += &format!(
                 "   in RAM, mapped into lemur   {:>12}  {:>6}\n",
                 mib(w.resident_in_process_bytes),
