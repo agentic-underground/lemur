@@ -139,6 +139,52 @@ pub struct Report {
     pub vram: Option<Vram>,
     /// A mixture-of-experts model run cold: which experts it read. None otherwise.
     pub experts: Option<Experts>,
+    /// CPU time over the decode, per thread. None when fewer than two readings were taken.
+    pub cpu: Option<Cpu>,
+}
+
+/// How the run's threads used the CPU between two readings taken during the decode.
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct Cpu {
+    /// Threads that each used at least `BUSY` of a core.
+    pub busy_threads: usize,
+    /// CPU seconds of the whole process per wall second.
+    pub cores: f64,
+}
+
+/// The share of a core a thread must use to count as busy.
+pub const BUSY: f64 = 0.10;
+
+/// utime + stime, in clock ticks, from a `/proc/<pid>/task/<tid>/stat` line.
+pub fn stat_ticks(stat: &str) -> Option<u64> {
+    // After "pid (comm) " the fields are numbered from 3 (state); utime is 14 and stime 15. The
+    // comm may hold spaces and parentheses, so split after its last ')'.
+    let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+}
+
+/// `(tid, ticks)` for every thread of `pid` that could be read.
+fn thread_ticks(pid: u32) -> Vec<(u32, u64)> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    dir.flatten()
+        .filter_map(|e| {
+            let tid = e.file_name().to_str()?.parse().ok()?;
+            Some((tid, stat_ticks(&std::fs::read_to_string(e.path().join("stat")).ok()?)?))
+        })
+        .collect()
+}
+
+/// From per-thread ticks read `wall_s` apart, with `hz` ticks a second. A thread missing from
+/// `first` started after it, and all of its time counts.
+pub fn cpu_use(first: &[(u32, u64)], last: &[(u32, u64)], wall_s: f64, hz: f64) -> Cpu {
+    let used: Vec<f64> = last
+        .iter()
+        .map(|&(tid, t)| {
+            let before = first.iter().find(|&&(f, _)| f == tid).map_or(0, |&(_, b)| b);
+            t.saturating_sub(before) as f64 / hz
+        })
+        .collect();
+    Cpu { busy_threads: used.iter().filter(|&&s| s >= BUSY * wall_s).count(), cores: used.iter().sum::<f64>() / wall_s }
 }
 
 #[derive(Debug, Serialize, Default, Clone)]
@@ -415,6 +461,8 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
     // (reading, tokens seen) at the first and the latest chunk that carried a token frame
     let (mut io, mut anon, mut vram_tok) = (FirstLast::default(), FirstLast::default(), FirstLast::default());
     let mut anon_huge = None;
+    // (seconds since spawn, per-thread ticks) at the first and the latest reading in the decode
+    let (mut cpu_first, mut cpu_last): (Option<(f64, Vec<(u32, u64)>)>, Option<(f64, Vec<(u32, u64)>)>) = (None, None);
     // NVML costs about a millisecond a call; at most one per 20 ms keeps the reader ahead of the pipe.
     let mut nvml_at = Instant::now() - Duration::from_secs(1);
     let mut buf = [0u8; 4096];
@@ -440,6 +488,12 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
                 anon.note(now.map(|(a, _)| a), tokens.len());
                 if let Some((_, h)) = now {
                     anon_huge = Some(h);
+                }
+                let reading = (t0.elapsed().as_secs_f64(), thread_ticks(pid));
+                if cpu_first.is_none() {
+                    cpu_first = Some(reading);
+                } else {
+                    cpu_last = Some(reading);
                 }
             }
             if let Some(probe) = nvml.as_ref() {
@@ -501,6 +555,14 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             }
             _ => None,
         },
+        cpu: match (cpu_first, cpu_last) {
+            (Some((a, first)), Some((b, last))) if b > a => {
+                // SAFETY: sysconf reads a constant of the running system.
+                let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+                Some(cpu_use(&first, &last, b - a, hz))
+            }
+            _ => None,
+        },
     })
 }
 
@@ -531,6 +593,9 @@ pub fn render(r: &Report) -> String {
         " timing   model ready (mapped, placed) {:.2} s · first token {:.2} s · total {:.2} s\n",
         r.timing.load_s, r.timing.first_token_s, r.timing.total_s
     );
+    if let Some(c) = &r.cpu {
+        s += &format!(" cpu      {} threads busy (≥ {:.0}% of a core) · {:.1} cores in all, over the decode\n", c.busy_threads, BUSY * 100.0, c.cores);
+    }
     match &r.weights {
         Some(w) => {
             let name = w.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

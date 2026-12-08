@@ -185,6 +185,7 @@ impl Model {
     /// `ignore_eos`, an end-of-turn token is fed back like any other, so exactly `max_new` come out.
     pub fn generate(&self, prompt_ids: &[u32], max_new: usize, ignore_eos: bool, mut emit: impl FnMut(&str)) -> Result<usize, String> {
         let mut s = self.net.session(prompt_ids.len() + max_new);
+        threads::use_team(self.gpu.is_none());
         if let Some(g) = &self.gpu {
             g.begin(prompt_ids.len() + max_new)?;
         }

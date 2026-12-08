@@ -55,6 +55,11 @@ impl Run {
         Run { child: Some(child) }
     }
 
+    /// The child's process id, while it has not been waited for.
+    pub fn id(&self) -> u32 {
+        self.child.as_ref().expect("a running child").id()
+    }
+
     pub fn wait(mut self) -> Output {
         self.child.take().unwrap().wait_with_output().expect("wait")
     }

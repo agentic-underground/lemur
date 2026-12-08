@@ -8,6 +8,7 @@
 use crate::gguf::{DType, Gguf, TensorInfo, Value};
 use crate::gpu::Gpu;
 use crate::quant;
+use crate::threads::Team;
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -245,7 +246,7 @@ impl Qwen3 {
 
             let (kc, vc) = (&s.k[li], &s.v[li]);
             let scale = 1.0 / (hd as f32).sqrt();
-            att.par_chunks_mut(hd).enumerate().for_each(|(head, out)| {
+            let head_out = |head: usize, out: &mut [f32]| {
                 let kvh = head / (nh / nkv);
                 let qh = &q[head * hd..(head + 1) * hd];
                 let mut sc: Vec<f32> = (0..=pos)
@@ -262,7 +263,11 @@ impl Qwen3 {
                         *o += w * vv;
                     }
                 }
-            });
+            };
+            match crate::threads::active_team() {
+                Some(team) => team.for_each_chunk(&mut att, hd, head_out),
+                None => att.par_chunks_mut(hd).enumerate().for_each(|(head, out)| head_out(head, out)),
+            }
             mv(l.o, &att, &mut h)?;
             for (a, b) in x.iter_mut().zip(&h) {
                 *a += b;
@@ -364,6 +369,9 @@ pub(crate) fn vec_of(file: &[u8], m: Mat) -> Vec<f32> {
 }
 
 pub fn matvec(file: &[u8], m: Mat, x: &[f32], out: &mut [f32]) {
+    if let Some(team) = crate::threads::active_team() {
+        return matvec_group_on(file, &mut [(m, x, out)], Some(team));
+    }
     debug_assert_eq!(x.len(), m.cols);
     debug_assert_eq!(out.len(), m.rows);
     out.par_chunks_mut(16).enumerate().for_each(|(ci, o)| {
@@ -373,20 +381,55 @@ pub fn matvec(file: &[u8], m: Mat, x: &[f32], out: &mut [f32]) {
     });
 }
 
-/// Several matvecs, each `(matrix, input, output)`, in one parallel region: one fork-join where
-/// `matvec` would pay one per matrix. Every row is the same `quant::dot` as `matvec`'s.
+/// One task's share of a matvec: rows `r0..r0 + len` of `m`, written from `out` on.
+struct Rows<'a> {
+    m: Mat,
+    x: &'a [f32],
+    r0: usize,
+    out: *mut f32,
+    len: usize,
+}
+
+// SAFETY: every task's `out` is a disjoint slice of a `&mut [f32]` borrowed for the whole dispatch.
+unsafe impl Sync for Rows<'_> {}
+
+/// Several matvecs, each `(matrix, input, output)`, in one parallel region: one dispatch where
+/// `matvec` would pay one per matrix. Sixteen rows a task, every row one `quant::dot`.
 pub fn matvec_group(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])]) {
-    let mut tasks: Vec<(Mat, &[f32], usize, &mut [f32])> = Vec::new();
+    matvec_group_on(file, jobs, crate::threads::active_team());
+}
+
+/// `matvec_group` on `team`, or on the rayon pool when `None`.
+pub(crate) fn matvec_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])], team: Option<&Team>) {
+    let Some(team) = team else {
+        let mut tasks: Vec<(Mat, &[f32], usize, &mut [f32])> = Vec::new();
+        for (m, x, out) in jobs.iter_mut() {
+            debug_assert_eq!(x.len(), m.cols);
+            debug_assert_eq!(out.len(), m.rows);
+            for (ci, o) in out.chunks_mut(16).enumerate() {
+                tasks.push((*m, *x, ci * 16, o));
+            }
+        }
+        return tasks.into_par_iter().for_each(|(m, x, r0, o)| {
+            for (j, v) in o.iter_mut().enumerate() {
+                *v = quant::dot(m.dtype, m.row(file, r0 + j), x);
+            }
+        });
+    };
+    let mut tasks: Vec<Rows> = Vec::new();
     for (m, x, out) in jobs.iter_mut() {
         debug_assert_eq!(x.len(), m.cols);
         debug_assert_eq!(out.len(), m.rows);
         for (ci, o) in out.chunks_mut(16).enumerate() {
-            tasks.push((*m, *x, ci * 16, o));
+            tasks.push(Rows { m: *m, x, r0: ci * 16, out: o.as_mut_ptr(), len: o.len() });
         }
     }
-    tasks.into_par_iter().for_each(|(m, x, r0, o)| {
+    team.run(tasks.len(), &|t| {
+        let r = &tasks[t];
+        // SAFETY: task `t` alone writes these rows, and `jobs` outlives the dispatch.
+        let o = unsafe { std::slice::from_raw_parts_mut(r.out, r.len) };
         for (j, v) in o.iter_mut().enumerate() {
-            *v = quant::dot(m.dtype, m.row(file, r0 + j), x);
+            *v = quant::dot(r.m.dtype, r.m.row(file, r.r0 + j), r.x);
         }
     });
 }
@@ -497,22 +540,21 @@ mod tests {
         let shared = rnd(cols);
         let inputs: Vec<Vec<f32>> = (0..mats.len()).map(|i| if i < qkv.len() { shared.clone() } else { rnd(cols) }).collect();
 
-        for group in [0..qkv.len(), qkv.len()..mats.len()] {
-            let want: Vec<Vec<f32>> = group
-                .clone()
-                .map(|i| {
-                    let mut o = vec![0f32; mats[i].rows];
-                    matvec(&file, mats[i], &inputs[i], &mut o);
-                    o
-                })
-                .collect();
-            let mut got: Vec<Vec<f32>> = group.clone().map(|i| vec![f32::NAN; mats[i].rows]).collect();
-            let mut jobs: Vec<(Mat, &[f32], &mut [f32])> =
-                group.clone().zip(got.iter_mut()).map(|(i, o)| (mats[i], &inputs[i][..], &mut o[..])).collect();
-            matvec_group(&file, &mut jobs);
-            for (j, (w, g)) in want.iter().zip(&got).enumerate() {
-                let differ = w.iter().zip(g).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-                assert_eq!(differ, 0, "group {group:?}, matrix {j}: {differ} of {} rows differ in their bits", w.len());
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        for (on, team) in [("the pool", None), ("a team", Some(&team))] {
+            for group in [0..qkv.len(), qkv.len()..mats.len()] {
+                let want: Vec<Vec<f32>> = group
+                    .clone()
+                    .map(|i| (0..mats[i].rows).map(|r| quant::dot(mats[i].dtype, mats[i].row(&file, r), &inputs[i])).collect())
+                    .collect();
+                let mut got: Vec<Vec<f32>> = group.clone().map(|i| vec![f32::NAN; mats[i].rows]).collect();
+                let mut jobs: Vec<(Mat, &[f32], &mut [f32])> =
+                    group.clone().zip(got.iter_mut()).map(|(i, o)| (mats[i], &inputs[i][..], &mut o[..])).collect();
+                matvec_group_on(&file, &mut jobs, team);
+                for (j, (w, g)) in want.iter().zip(&got).enumerate() {
+                    let differ = w.iter().zip(g).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(differ, 0, "on {on}, group {group:?}, matrix {j}: {differ} of {} rows differ in their bits", w.len());
+                }
             }
         }
     }

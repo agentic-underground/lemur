@@ -63,17 +63,20 @@ applied once, greedy decoding, 256 tokens, five runs each. The clock belongs to 
 timestamps the first and last chunk each runtime streams back. No runtime's own speed report is
 used. All three wrote the same opening sentence before their kernels' rounding sent them apart.
 
-| decode tok/s, median of 5 | all layers on the GPU | CPU only |
+| decode tok/s, median of 5 | all layers on the GPU, lemur at `3e9d9f6` | CPU only, lemur at `db87b73` |
 |---|---|---|
-| lemur (`3e9d9f6`) | **372.2** | 61.0 |
-| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 63.3 |
-| Ollama 0.18.2 | 265.6 | **72.0** |
+| lemur | **372.2** | 69.6 |
+| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 63.6 |
+| Ollama 0.18.2 | 265.6 | **72.2** |
 
-An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08. All three were measured in one session,
-with load average under 2 before each column, and each on its own default thread count (lemur's is
-one thread per CPU of the performance cores, 12 here). Each runtime's spread across its five runs
-was under 8%, and each runtime's five texts were byte-identical. Every runtime gets one untimed
-run before its five. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
+An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08, each runtime on its own default thread
+count (lemur's is one thread per CPU of the performance cores, 12 here), and each runtime's five
+texts byte-identical. Each column was measured in one session. The GPU column ran each runtime's
+five runs together, with load average under 2 before it. The CPU column ran five rounds, each
+running all three once in a rotated order, while the desktop carried its user's session: a browser
+and the compositor each used about a third of a core throughout, the same for all three runtimes.
+There lemur is 1.09× llama.cpp and 96% of Ollama. Every runtime gets one untimed run before each
+timed one. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
 llama.cpp still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and
 `lemur-trace`'s clock, so their numbers differ a little from these.
@@ -118,8 +121,12 @@ faster Q8_0 matvec whose every load is contiguous across the warp, the whole for
 every token as one CUDA graph, and attention split into shorter runs of the context. Fewer launches
 helped too: Q, K and V share one, as do gate and up; each residual add runs inside the norm after it.
 And the next token is picked on the card, so four bytes come back instead of the logits. On the CPU
-it went from 50.4 to 61.0, about 96% of llama.cpp's speed; the latest step runs one thread per CPU of the performance cores
-instead of one per CPU. A placement that is measured is only as good as the kernels it chooses
+it went from 50.4 to 69.6, past llama.cpp's 63.6. It runs one thread per CPU of the performance
+cores, Q, K and V share one parallel region, as do gate and up, and when no GPU is in the run,
+decode's parallel regions run on a team of threads that spins between them instead of sleeping.
+That last step, measured lemur against lemur on the server (`e0a1f59` → `db87b73`, five runs each,
+the same text), took the 0.6B on the CPU from 56.2 to 64.5 tok/s (1.14×) and the 30B from 12.0 to
+13.2 (1.09×). A placement that is measured is only as good as the kernels it chooses
 between, so kernel variants are part of what `lemur tune` will search.
 
 ## lemur tune: measured, not estimated

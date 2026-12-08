@@ -65,3 +65,38 @@ fn a_person_runs_qwen3_and_reads_where_it_lived() {
     // the process figures are from the reading where the weights were mapped
     assert!(n("/process/rss_file_bytes") >= resident, "{report}");
 }
+
+/// The trace of a run with `RAYON_NUM_THREADS=threads`, wholly on the CPU.
+fn traced_with_threads(threads: usize) -> serde_json::Value {
+    let trace_out = std::env::temp_dir().join(format!("lemur-story-threads-{}-{threads}.json", std::process::id()));
+    let _ = std::fs::remove_file(&trace_out);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .env("RAYON_NUM_THREADS", threads.to_string())
+            .args(["run", "--model", "qwen3-0.6b", "--vram", "0", "--raw", "--ignore-eos", "--max-tokens", "96", "--trace"])
+            .args(["--prompt", "The history of the printing press begins"])
+            .arg("--trace-out")
+            .arg(&trace_out),
+    )
+    .wait();
+    assert!(out.status.success(), "lemur exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let report = serde_json::from_slice(&std::fs::read(&trace_out).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&trace_out);
+    report
+}
+
+#[test]
+fn a_person_sets_the_thread_count_and_the_trace_reports_the_threads_that_worked() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    for threads in [4, 8] {
+        let report = traced_with_threads(threads);
+        let n = |k: &str| report.pointer(k).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("{k} missing in {report}"));
+        // Counted by the witness from the kernel's per-thread CPU time, not told by lemur.
+        assert_eq!(n("/cpu/busy_threads"), threads as f64, "RAYON_NUM_THREADS={threads}: {report}");
+        let cores = n("/cpu/cores");
+        assert!(cores > 0.5 * threads as f64 && cores <= threads as f64 + 0.5, "RAYON_NUM_THREADS={threads}: {cores} cores");
+    }
+}

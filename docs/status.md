@@ -37,8 +37,9 @@ file or the GPU is absent.
    SSD, seeded from the trace of which experts real prompts used.
 2. **Kernels as candidates:** matvec tile shapes and attention run lengths, compiled by NVRTC and
    timed on your card, with the fastest saved alongside the placement.
-3. **Closing the gap to llama.cpp on the CPU:** on the GPU lemur is ahead in the
-   [head-to-head](bench.md#head-to-head--benchheadtoheadpy); on the CPU alone it is at about 96% of
-   llama.cpp's speed, and a faster CPU matvec is measured with the same harness.
+3. **Closing the gap to Ollama on the CPU:** in the
+   [head-to-head](bench.md#head-to-head--benchheadtoheadpy) lemur is ahead of llama.cpp and Ollama
+   on the GPU, and on the CPU alone it is 1.09× llama.cpp and at 96% of Ollama's speed; a faster CPU
+   matvec is measured with the same harness.
 
 What runs today, and what is refused, is in [models](models.md).

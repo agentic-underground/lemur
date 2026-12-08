@@ -61,9 +61,295 @@ pub fn init() {
     });
 }
 
+/// How many threads the CPU path's parallel work uses: `RAYON_NUM_THREADS` when set, else
+/// `default_threads()`.
+pub fn threads() -> usize {
+    std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or_else(default_threads)
+}
+
+type Task<'a> = dyn Fn(usize) + Sync + 'a;
+
+struct Job {
+    f: Option<&'static Task<'static>>,
+    tasks: usize,
+}
+
+struct Shared {
+    generation: AtomicU64,
+    job: UnsafeCell<Job>,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    panicked: AtomicBool,
+    parked: AtomicUsize,
+    lock: Mutex<()>,
+    wake: Condvar,
+    park_after: Duration,
+}
+
+// SAFETY: the dispatcher writes `job` only while every worker waits for the next generation, and a
+// worker reads it only between seeing a new generation and counting itself done.
+unsafe impl Sync for Shared {}
+
+/// Threads that wait for work by spinning, so a parallel region starts in the time it takes a
+/// worker to see an atomic change rather than to be woken. A worker idle for `park_after` sleeps
+/// until the next dispatch, so a process with no CPU work holds no core.
+pub struct Team {
+    shared: Arc<Shared>,
+    workers: usize,
+    busy: Mutex<()>,
+}
+
+use std::cell::UnsafeCell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
+
+/// A worker idle this long stops spinning and sleeps. A CPU decode's gaps between regions are tens
+/// of µs; on the desktop, Qwen3-0.6B wholly on the CPU decoded as fast with 100 µs as with 500 µs.
+pub const PARK_AFTER: Duration = Duration::from_micros(100);
+
+static TEAM_ON: AtomicBool = AtomicBool::new(false);
+
+/// Run the CPU path's parallel work on the team (`true`) or on the rayon pool. `Model::generate`
+/// turns it on exactly when no GPU is in the run: a split run's CPU work sits between GPU work, and
+/// workers spinning there slowed the 30B at 12 GiB to 0.94x.
+pub fn use_team(on: bool) {
+    TEAM_ON.store(on, SeqCst);
+}
+
+/// The team, when `use_team` turned it on; `None` means the rayon pool. The team's threads start
+/// at its first use, so a run that never turns it on has none.
+pub fn active_team() -> Option<&'static Team> {
+    TEAM_ON.load(SeqCst).then(team)
+}
+
+/// The team the CPU path's matvecs run on, sized like the rest of the CPU path.
+pub fn team() -> &'static Team {
+    static TEAM: OnceLock<Team> = OnceLock::new();
+    TEAM.get_or_init(|| Team::new(threads(), PARK_AFTER))
+}
+
+fn claim(next: &AtomicUsize, tasks: usize, f: &Task<'_>) {
+    loop {
+        let i = next.fetch_add(1, SeqCst);
+        if i >= tasks {
+            break;
+        }
+        f(i);
+    }
+}
+
+fn worker(sh: Arc<Shared>) {
+    let mut seen = 0u64;
+    loop {
+        let since = Instant::now();
+        let mut spins = 0u32;
+        loop {
+            let g = sh.generation.load(SeqCst);
+            if g != seen {
+                seen = g;
+                break;
+            }
+            spins = spins.wrapping_add(1);
+            if spins % 64 == 0 && since.elapsed() > sh.park_after {
+                let mut guard = sh.lock.lock().unwrap_or_else(|p| p.into_inner());
+                sh.parked.fetch_add(1, SeqCst);
+                while sh.generation.load(SeqCst) == seen {
+                    guard = sh.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
+                }
+                sh.parked.fetch_sub(1, SeqCst);
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        // SAFETY: see `Shared`.
+        let job = unsafe { &*sh.job.get() };
+        let (f, tasks) = (job.f.expect("a dispatched job"), job.tasks);
+        // A panic stays here, so the worker lives on and still counts itself done.
+        if catch_unwind(AssertUnwindSafe(|| claim(&sh.next, tasks, f))).is_err() {
+            sh.panicked.store(true, SeqCst);
+        }
+        sh.done.fetch_add(1, SeqCst);
+    }
+}
+
+impl Team {
+    /// `threads` in all: the dispatching thread and `threads - 1` workers.
+    pub fn new(threads: usize, park_after: Duration) -> Team {
+        let shared = Arc::new(Shared {
+            generation: AtomicU64::new(0),
+            job: UnsafeCell::new(Job { f: None, tasks: 0 }),
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+            parked: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            wake: Condvar::new(),
+            park_after,
+        });
+        let workers = threads.max(1) - 1;
+        for i in 0..workers {
+            let sh = shared.clone();
+            std::thread::Builder::new().name(format!("lemur-team-{i}")).spawn(move || worker(sh)).expect("spawn a team worker");
+        }
+        Team { shared, workers, busy: Mutex::new(()) }
+    }
+
+    /// `f(i, chunk)` for every `chunk`-sized piece of `data` (the last may be shorter), one task each.
+    pub fn for_each_chunk(&self, data: &mut [f32], chunk: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+        struct Base(*mut f32);
+        // SAFETY: each task makes a slice of its own disjoint chunk of `data`, borrowed for the dispatch.
+        unsafe impl Sync for Base {}
+        impl Base {
+            fn at(&self, i: usize) -> *mut f32 {
+                self.0.wrapping_add(i)
+            }
+        }
+        let (base, len) = (Base(data.as_mut_ptr()), data.len());
+        self.run(len.div_ceil(chunk), &|i| {
+            let (s, e) = (i * chunk, ((i + 1) * chunk).min(len));
+            // SAFETY: as above; chunk `i` is `data[s..e]`, written by task `i` alone.
+            f(i, unsafe { std::slice::from_raw_parts_mut(base.at(s), e - s) });
+        });
+    }
+
+    /// Run `f(0)` … `f(tasks - 1)`, each exactly once, spread over the team; return when all have.
+    /// A dispatch made while the team is busy (from inside a task, or from another thread) runs
+    /// its tasks inline on its own thread. A task that panics re-panics here, after every worker
+    /// has finished with `f`.
+    pub fn run<'a>(&self, tasks: usize, f: &'a Task<'a>) {
+        if tasks <= 1 || self.workers == 0 {
+            return (0..tasks).for_each(f);
+        }
+        let _busy = match self.busy.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return (0..tasks).for_each(f),
+        };
+        let sh = &*self.shared;
+        // SAFETY: every worker waits for the next generation (the last dispatch waited for all of
+        // them to count themselves done), and this one waits again before `f` goes out of scope.
+        unsafe {
+            *sh.job.get() = Job { f: Some(std::mem::transmute::<&'a Task<'a>, &'static Task<'static>>(f)), tasks };
+        }
+        sh.next.store(0, SeqCst);
+        sh.done.store(0, SeqCst);
+        sh.panicked.store(false, SeqCst);
+        sh.generation.fetch_add(1, SeqCst);
+        // A worker counts itself parked before its last look at the generation, so either it sees
+        // the new one or this sees it parked: no wake is lost.
+        if sh.parked.load(SeqCst) > 0 {
+            let _l = sh.lock.lock().unwrap_or_else(|p| p.into_inner());
+            sh.wake.notify_all();
+        }
+        let mine = catch_unwind(AssertUnwindSafe(|| claim(&sh.next, tasks, f)));
+        while sh.done.load(SeqCst) < self.workers {
+            std::hint::spin_loop();
+        }
+        // SAFETY: as above; no worker reads `job` until the next generation.
+        unsafe { (*sh.job.get()).f = None };
+        if let Err(p) = mine {
+            resume_unwind(p);
+        }
+        if sh.panicked.load(SeqCst) {
+            panic!("a task panicked on a team worker");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    /// Run `body` on a thread of its own and fail, rather than hang, if it takes longer than `secs`.
+    fn within(secs: u64, what: &str, body: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = catch_unwind(AssertUnwindSafe(body));
+            let _ = tx.send(r.is_ok());
+        });
+        match rx.recv_timeout(Duration::from_secs(secs)) {
+            Ok(true) => {}
+            Ok(false) => panic!("{what}: panicked"),
+            Err(_) => panic!("{what}: still running after {secs} s"),
+        }
+    }
+
+    #[test]
+    fn every_task_runs_exactly_once_even_after_the_workers_have_parked() {
+        within(20, "dispatching", || {
+            let team = Team::new(4, Duration::from_millis(2));
+            let counts: Vec<AtomicU32> = (0..1000).map(|_| AtomicU32::new(0)).collect();
+            for round in 0..300 {
+                if round % 50 == 0 {
+                    std::thread::sleep(Duration::from_millis(10)); // long enough for every worker to park
+                }
+                let tasks = [0, 1, 15, 16, 17, 1000][round % 6];
+                counts.iter().for_each(|c| c.store(0, SeqCst));
+                team.run(tasks, &|i| {
+                    counts[i].fetch_add(1, SeqCst);
+                });
+                let wrong = counts.iter().enumerate().filter(|(i, c)| c.load(SeqCst) != u32::from(*i < tasks)).count();
+                assert_eq!(wrong, 0, "round {round}, {tasks} tasks: {wrong} indices ran other than once");
+            }
+        });
+    }
+
+    #[test]
+    fn a_dispatch_inside_a_task_or_beside_one_runs_inline_and_completes() {
+        within(20, "dispatching inside and beside", || {
+            let team = Arc::new(Team::new(4, Duration::from_millis(2)));
+            let inner: Vec<AtomicU32> = (0..64).map(|_| AtomicU32::new(0)).collect();
+            team.run(16, &|i| {
+                if i == 3 {
+                    team.run(64, &|j| {
+                        inner[j].fetch_add(1, SeqCst);
+                    });
+                }
+            });
+            assert!(inner.iter().all(|c| c.load(SeqCst) == 1), "the nested dispatch ran each task once");
+
+            let beside: Arc<Vec<AtomicU32>> = Arc::new((0..64).map(|_| AtomicU32::new(0)).collect());
+            let (t2, b2) = (team.clone(), beside.clone());
+            team.run(16, &|i| {
+                if i == 0 {
+                    let (t, b) = (t2.clone(), b2.clone());
+                    std::thread::spawn(move || {
+                        t.run(64, &|j| {
+                            b[j].fetch_add(1, SeqCst);
+                        })
+                    })
+                    .join()
+                    .unwrap();
+                }
+            });
+            assert!(beside.iter().all(|c| c.load(SeqCst) == 1), "the dispatch beside ran each task once");
+        });
+    }
+
+    #[test]
+    fn a_task_that_panics_panics_in_the_caller_and_the_team_still_works() {
+        within(20, "a panicking task", || {
+            let team = Team::new(4, Duration::from_millis(2));
+            for victim in [0usize, 37, 99] {
+                let r = catch_unwind(AssertUnwindSafe(|| {
+                    team.run(100, &|i| {
+                        if i == victim {
+                            panic!("task {i}");
+                        }
+                    })
+                }));
+                assert!(r.is_err(), "task {victim}'s panic reached the caller");
+            }
+            let counts: Vec<AtomicU32> = (0..100).map(|_| AtomicU32::new(0)).collect();
+            team.run(100, &|i| {
+                counts[i].fetch_add(1, SeqCst);
+            });
+            assert!(counts.iter().all(|c| c.load(SeqCst) == 1), "the team works after the panics");
+        });
+    }
 
     // A hybrid desktop CPU: CPUs 0-11 are the two threads of six P-cores, 12-15 four E-cores.
     const P_CORES: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];

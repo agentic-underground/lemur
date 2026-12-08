@@ -16,8 +16,40 @@ compare numbers only within a table.
 ## Head to head — `bench/headtohead.py`
 
 Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, greedy decoding,
-256 tokens, decode tok/s as the median of five runs. On the desktop, all three runtimes in one
-session, each on its own default thread count, load average under 2 before each column. 2026-12-08.
+256 tokens, decode tok/s as the median of five runs, each runtime on its own default thread count.
+
+### CPU only, interleaved — lemur at `db87b73`, the desktop, 2026-12-08
+
+Five rounds in one session. Each round ran all three runtimes once, one untimed run and then one
+timed run each, in an order rotated every round, so no runtime always ran first or last:
+
+| round | order | lemur | llama.cpp | Ollama |
+|---|---|---|---|---|
+| 1 | lemur → llama.cpp → Ollama | 68.9 | 63.5 | 72.3 |
+| 2 | llama.cpp → Ollama → lemur | 70.0 | 64.3 | 72.2 |
+| 3 | Ollama → lemur → llama.cpp | 69.7 | 64.8 | 71.2 |
+| 4 | lemur → llama.cpp → Ollama | 69.6 | 63.6 | 71.7 |
+| 5 | llama.cpp → Ollama → lemur | 65.2 | 63.2 | 72.3 |
+| **median** | | **69.6** | 63.6 | **72.2** |
+
+lemur is 1.09× llama.cpp and 96% of Ollama. llama.cpp is `llama-server` build `aa16847`, Ollama
+0.18.2. The desktop was carrying its user's session, and the same conditions applied to all three:
+sampled every 5 s through the rounds, a browser used 29 to 37% of a core and the compositor 21 to
+38%, and nothing else outside the race went over 10% except in two samples. One caught a toolbox
+app at 13% in round 5. The other caught a terminal and an agent session at 11% and 20% during
+lemur's last run, which is its low, 65.2. Each runtime's five texts are byte-identical, and each is
+byte-identical to the same runtime's text in the table below. lemur's and the others' agree for
+their first 80 characters.
+
+The step to `db87b73` is a team of threads that spins between decode's parallel regions, used only
+when no GPU is in the run. Measured lemur against lemur on the server, `e0a1f59` → `db87b73`, five
+runs each with the same text: Qwen3-0.6B on the CPU 56.2 → 64.5 tok/s (1.14×), Qwen3-30B-A3B on the
+CPU 12.0 → 13.2 (1.09×). That is the change's own measurement, not a race.
+
+### Both columns — lemur at `3e9d9f6`, the desktop, 2026-12-08
+
+All three runtimes in one session, each runtime's five runs together, load average under 2 before
+each column. The GPU column is the README's; its CPU column is the earlier one.
 
 | | all layers on the GPU | CPU only |
 |---|---|---|
