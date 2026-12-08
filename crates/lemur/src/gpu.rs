@@ -100,31 +100,67 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, int po
     }
 }
 
-// One block per query head: softmax(q·K / sqrt(hd)) · V over positions 0..pos.
-extern "C" __global__ void attention(float* out, const float* q, const float* kc, const float* vc,
-                                     int nh, int nkv, int hd, int pos, float scale) {
-    extern __shared__ float sc[];
-    __shared__ float red[32];
-    int h = blockIdx.x, kvh = h / (nh / nkv), kvd = nkv * hd, n = pos + 1;
-    const float* qh = q + h * hd;
-    for (int t = threadIdx.x; t < n; t += blockDim.x) {
-        const float* k = kc + (size_t)t * kvd + kvh * hd;
-        float s = 0.0f;
-        for (int d = 0; d < hd; d++) s += qh[d] * k[d];
-        sc[t] = s * scale;
+// Split-K attention. attn_partial: one block per (KV head, run of ATT_SPLIT positions) serves every
+// query head sharing that KV head, so each K and V row is read once per token. A warp takes whole
+// positions and its lanes neighbouring dimensions, so every read of the cache coalesces. It writes,
+// per (query head, split): the run's max score m, its sum of exp l, and its unnormalised V sum.
+// attn_combine rescales the runs to one softmax.
+#define ATT_SPLIT 64
+extern "C" __global__ void attn_partial(float* part, const float* q, const float* kc, const float* vc,
+                                        int nh, int nkv, int hd, int pos, float scale, int S) {
+    __shared__ float qs[8 * 256];
+    __shared__ float sc[8][ATT_SPLIT];
+    __shared__ float ml[8][2];
+    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = pos + 1;
+    int t0 = s * ATT_SPLIT, L = min(n, t0 + ATT_SPLIT) - t0;
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < G * hd; i += blockDim.x) qs[i] = q[kvh * G * hd + i];
+    __syncthreads();
+    for (int t = w; t < L; t += nw) {
+        const float* k = kc + (size_t)(t0 + t) * kvd + kvh * hd;
+        float kr[8];
+        for (int i = 0; i < 8; i++) kr[i] = (lane + 32 * i < hd) ? k[lane + 32 * i] : 0.0f;
+        for (int j = 0; j < G; j++) {
+            float a = 0.0f;
+            for (int i = 0; lane + 32 * i < hd; i++) a += qs[j * hd + lane + 32 * i] * kr[i];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+            if (lane == 0) sc[j][t] = a * scale;
+        }
     }
     __syncthreads();
-    float m = -3.0e38f;
-    for (int t = threadIdx.x; t < n; t += blockDim.x) m = fmaxf(m, sc[t]);
-    m = block_max(m, red);
-    float sum = 0.0f;
-    for (int t = threadIdx.x; t < n; t += blockDim.x) { float e = expf(sc[t] - m); sc[t] = e; sum += e; }
-    sum = block_sum(sum, red);
-    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int t = 0; t < n; t++) acc += (sc[t] / sum) * vc[(size_t)t * kvd + kvh * hd + d];
-        out[h * hd + d] = acc;
+    if (threadIdx.x < G) {
+        int j = threadIdx.x;
+        float m = -3.0e38f, l = 0.0f;
+        for (int t = 0; t < L; t++) m = fmaxf(m, sc[j][t]);
+        for (int t = 0; t < L; t++) { float e = expf(sc[j][t] - m); sc[j][t] = e; l += e; }
+        ml[j][0] = m;
+        ml[j][1] = l;
     }
+    __syncthreads();
+    for (int o = threadIdx.x; o < G * hd; o += blockDim.x) {
+        int j = o / hd, d = o % hd;
+        float a = 0.0f;
+        for (int t = 0; t < L; t++) a += sc[j][t] * vc[(size_t)(t0 + t) * kvd + kvh * hd + d];
+        float* p = part + ((size_t)(kvh * G + j) * S + s) * (hd + 2);
+        p[2 + d] = a;
+        if (d == 0) { p[0] = ml[j][0]; p[1] = ml[j][1]; }
+    }
+}
+
+// One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
+extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S) {
+    int h = blockIdx.x, d = threadIdx.x;
+    const float* p = part + (size_t)h * S * (hd + 2);
+    float M = -3.0e38f;
+    for (int s = 0; s < S; s++) M = fmaxf(M, p[s * (hd + 2)]);
+    float num = 0.0f, den = 0.0f;
+    for (int s = 0; s < S; s++) {
+        const float* ps = p + s * (hd + 2);
+        float c = expf(ps[0] - M);
+        num += c * ps[2 + d];
+        den += c * ps[1];
+    }
+    out[h * hd + d] = num / den;
 }
 
 extern "C" __global__ void swiglu(float* g, const float* u, int n) {
@@ -171,7 +207,8 @@ struct Kernels {
     matvec: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
-    attention: CudaFunction,
+    attn_partial: CudaFunction,
+    attn_combine: CudaFunction,
     swiglu: CudaFunction,
     add: CudaFunction,
 }
@@ -187,6 +224,8 @@ struct State {
     g: CudaSlice<f32>,
     u: CudaSlice<f32>,
     logits: CudaSlice<f32>,
+    /// Split-K partials: per query head and run of ATT_SPLIT positions, (max, sum, hd floats).
+    part: CudaSlice<f32>,
     kc: Vec<CudaSlice<f32>>,
     vc: Vec<CudaSlice<f32>>,
     /// Positions the caches hold room for now; grown a chunk at a time, never past `cap`.
@@ -198,6 +237,9 @@ struct State {
 /// and the same for V, the driver's allocation granule — so VRAM tracks the context rather than
 /// being reserved for the longest one up front.
 const KV_CHUNK: usize = 512;
+
+/// Positions per attention run; must match `ATT_SPLIT` in the kernel source.
+const ATT_SPLIT: usize = 64;
 
 pub struct Gpu {
     stream: Arc<CudaStream>,
@@ -217,6 +259,9 @@ impl Gpu {
         if cfg.head_dim > 256 || cfg.head_dim % 32 != 0 {
             return Err(format!("GPU: head_dim {} is not supported (a multiple of 32, at most 256)", cfg.head_dim));
         }
+        if cfg.n_head % cfg.n_kv != 0 || cfg.n_head / cfg.n_kv > 8 {
+            return Err(format!("GPU: {} query heads over {} KV heads is not supported (at most 8 per KV head)", cfg.n_head, cfg.n_kv));
+        }
         let ctx = CudaContext::new(0).map_err(e("cannot open device 0"))?;
         let stream = ctx.default_stream();
         let ptx = cudarc::nvrtc::compile_ptx(KERNELS).map_err(|err| format!("GPU: kernel compile: {err}"))?;
@@ -226,7 +271,8 @@ impl Gpu {
             matvec: k("q8_0_matvec")?,
             rmsnorm: k("rmsnorm")?,
             qk_norm_rope: k("qk_norm_rope")?,
-            attention: k("attention")?,
+            attn_partial: k("attn_partial")?,
+            attn_combine: k("attn_combine")?,
             swiglu: k("swiglu")?,
             add: k("add")?,
         };
@@ -300,6 +346,7 @@ impl Gpu {
             g: z(c.d_ff)?,
             u: z(c.d_ff)?,
             logits: z(if self.head.is_some() { c.vocab } else { 1 })?,
+            part: z(c.n_head * cap.div_ceil(ATT_SPLIT) * (c.head_dim + 2))?,
             kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             held: KV_CHUNK.min(cap),
@@ -345,10 +392,6 @@ impl Gpu {
         if pos >= st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
-        let shared = (pos + 1) * 4;
-        if shared > 48 * 1024 {
-            return Err(format!("GPU: attention over {} positions exceeds this kernel's shared memory", pos + 1));
-        }
         if pos >= st.held {
             let grown = (st.held + KV_CHUNK).min(st.cap);
             for cache in [&mut st.kc, &mut st.vc] {
@@ -360,7 +403,7 @@ impl Gpu {
             }
             st.held = grown;
         }
-        let State { x: dx, h, q, k, v, att, g, u, logits, kc, vc, .. } = st;
+        let State { x: dx, h, q, k, v, att, g, u, logits, part, kc, vc, .. } = st;
         self.stream.memcpy_htod(x, dx).map_err(e("upload x"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let p = pos as i32;
@@ -380,11 +423,18 @@ impl Gpu {
             self.stream.memcpy_dtod(&*k, &mut kc[li].slice_mut(at.clone())).map_err(e("store k"))?;
             self.stream.memcpy_dtod(&*v, &mut vc[li].slice_mut(at)).map_err(e("store v"))?;
             {
-                let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: shared as u32 };
-                let mut b = self.stream.launch_builder(&self.f.attention);
-                b.arg(&mut *att).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&p).arg(&scale);
-                // SAFETY: the caches hold cap*kvd floats and pos < cap; shared memory is (pos+1) floats.
-                unsafe { b.launch(cfg) }.map_err(e("attention"))?;
+                let splits = (pos + 1).div_ceil(ATT_SPLIT) as i32;
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, splits as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut b = self.stream.launch_builder(&self.f.attn_partial);
+                b.arg(&mut *part).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&p).arg(&scale).arg(&splits);
+                // SAFETY: the caches hold held*kvd floats and pos < held; part holds nh*cap/ATT_SPLIT
+                // runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                unsafe { b.launch(cfg) }.map_err(e("attn_partial"))?;
+                let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+                let mut b = self.stream.launch_builder(&self.f.attn_combine);
+                b.arg(&mut *att).arg(&*part).arg(&hd).arg(&splits);
+                // SAFETY: part holds nh*splits runs written above; att holds nh*hd floats.
+                unsafe { b.launch(cfg) }.map_err(e("attn_combine"))?;
             }
             self.matvec(&l.o, att, h)?;
             self.elementwise(&self.f.add, dx, h, d)?;

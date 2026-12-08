@@ -69,6 +69,12 @@ fn a_person_reads_what_each_token_of_context_costs_and_where() {
     let ram_gpu = n(&gpu, "/process/anon_growth_per_token_bytes");
     assert!(ram_gpu < 0.2 * per_tok, "with every layer in VRAM, RAM still grew {ram_gpu} per token: {gpu}");
 
+    // A long context decodes at the pace of a short one: attention over the cache keeps up.
+    let short = traced(&["--vram", "28"], 64, "gpu-short");
+    let (r_long, r_short) = (n(&gpu, "/tokens/decode_tokens_per_s"), n(&short, "/tokens/decode_tokens_per_s"));
+    println!("decode all in VRAM — 64 tokens {r_short:.1} tok/s · 1100 tokens {r_long:.1} tok/s");
+    assert!(r_long >= 0.75 * r_short, "1100 tokens of context decoded at {r_long} tok/s, a short answer at {r_short}");
+
     println!(
         "KV cache per token — arithmetic {:.1} KiB · CPU run, RAM {:.1} KiB · VRAM run, VRAM {:.1} KiB, RAM {:.1} KiB",
         per_tok / 1024.0,

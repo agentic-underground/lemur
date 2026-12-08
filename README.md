@@ -44,15 +44,25 @@ the stream):
 
 | placement | decode tok/s |
 |---|---|
-| CPU only (`--vram 0`) | 18.5 |
-| first 14 of 28 layers in VRAM | 33.1 |
-| all 28 layers and the output head in VRAM | 176.7 |
+| CPU only (`--vram 0`) | 20.7 |
+| first 14 of 28 layers in VRAM | 31.1 |
+| all 28 layers and the output head in VRAM | 203.5 |
 
 A VRAM layer runs whole on the GPU — RMSNorm, QK-norm and RoPE, attention over a KV cache held in
 VRAM, SwiGLU and the residuals — so the hidden state crosses the bus once on the way in and once on
 the way out; with every layer and the head placed, only the logits come back. With half the
-layers on the GPU the CPU half sets the pace. On a 64-token answer, all in VRAM decoded at
-178.6 tok/s.
+layers on the GPU the CPU half sets the pace.
+
+Attention is split-K: one block per KV head and run of 64 positions serves every query head sharing
+that KV head, so each cache row is read once per token, and a second kernel combines the runs'
+softmaxes. Long contexts keep pace — all in VRAM, generating exactly N tokens with `--ignore-eos`:
+
+| tokens generated | decode tok/s |
+|---|---|
+| 64 | 198.6 |
+| 1100 | 185.5 |
+
+Over 500 generated tokens the CPU and all-in-VRAM outputs are byte-identical.
 
 Measured on a 16-thread desktop CPU and an RTX 3060 12 GB, with the model file already in the page
 cache.
@@ -94,9 +104,7 @@ going for exactly `--max-tokens`:
 
 On the CPU the cache fills a page per layer per token as it is written. In VRAM it grows 512
 positions at a time (2 MiB per layer for K, the same for V), so over 1100 tokens the cache went
-from 512 positions to 1105: 593 × 224 KiB ÷ 1099 tokens = 121 KiB. At 1100 tokens of context,
-all-in-VRAM decoding was 92 tok/s, against 178 for a short answer: attention over the cache is now
-the cost that grows.
+from 512 positions to 1105: 593 × 224 KiB ÷ 1099 tokens = 121 KiB.
 
 | crate | what it is |
 |---|---|
