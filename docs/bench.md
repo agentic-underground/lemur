@@ -289,6 +289,59 @@ this placement lemur computes the experts left in RAM on a pool of one thread pe
 performance cores, which other processes on those CPUs compete with; this race does not measure
 which part of lemur's decode lost the time. This is lemur's to fix.
 
+## Head to head on one RTX 3090 (24 GB) — Qwen3-30B-A3B, lemur at `c32f267`, 2026-12-09
+
+Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on an RTX 3090 (24 GB),
+the same file for both runtimes and only that card visible to either. The same harness, prompt and
+clock as above: 256 tokens, greedy, one untimed run and then five timed. **This is decode after a
+short prompt**: the race prompt is a one-line request, so the context stays under 300 tokens.
+
+lemur preloads the experts that earlier runs chose, from a counts file. So it raced three times, at
+the same `--vram 48 --vram-experts 20`, each with a counts file of its own:
+
+| runtime | counts | decode tok/s, median of 5 | runs | vs llama.cpp |
+|---|---|---|---|---|
+| lemur, learned from other prompts | three coding prompts, the file restored before every run | **67.2** | 68.3 · 66.1 · 69.3 · 65.0 · 67.2 | **1.21×** |
+| lemur, first run | none (`--experts-file none`) | 68.8 | 67.9 · 68.8 · 68.8 · 68.3 · 68.9 | 1.24× |
+| lemur, learned from this prompt | an empty file, learned by the untimed run | 82.9 | 82.3 · 82.9 · 83.0 · 82.9 · 82.9 | 1.50× |
+| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 13` | 55.4 | 55.4 · 55.8 · 54.1 · 54.8 · 55.5 | — |
+
+**The headline is the first row**: a prompt unlike the ones lemur learned from, at 1.21× llama.cpp.
+Learning from other prompts did not beat a first run: 0.98× of it, within the runs' spread. The
+third row is lemur's best case, a person repeating the same kind of request.
+
+On the card, lemur's used memory rose by 20997 MiB, and by 22085 MiB with the coding prompts'
+experts preloaded; llama-server's own process held 23398 MiB. The model's 6144 experts take
+28.69 GiB, more than the card, so neither runtime can hold the whole model: this prompt chose 4055
+of them (18.93 GiB), which is why lemur at 21 and 22 GiB placed the same 20229 MiB as at 20 and ran
+at the same speed (83.1 to 84.0 tok/s on 128 tokens).
+
+**The text.** All 15 timed lemur runs gave one text, byte-identical to lemur's text in the race
+below. llama.cpp's five texts are identical to each other and agree with lemur's for their first
+615 characters, then diverge, as in the race below. Run again without ignoring the end of text,
+each runtime gave its race text byte for byte, so the model had not ended inside the 256 tokens and
+no run timed tokens forced past its end.
+
+llama.cpp ran at the fastest one-card placement measured here, 128 tokens, two runs each:
+
+| llama.cpp placement | decode tok/s |
+|---|---|
+| no placement flags: its default `--fit` | 53.7 · 54.1 |
+| `-ngl 999 --n-cpu-moe 12` | does not fit (`cudaMalloc` out of memory) |
+| `-ngl 999 --n-cpu-moe 13` | **56.0 · 56.2** |
+| `-ngl 999 --n-cpu-moe 14` | 52.9 · 52.2 |
+| `-ngl 999 --n-cpu-moe 16` | 49.3 · 46.6 |
+
+**Longer prompts turn it round.** On an RTX 3090 (24 GB), lemur at `dc628a7` with `--vram 48
+--vram-experts 8 --experts-file none` against llama.cpp `aa16847` with `-ngl 999 --n-cpu-moe 34`,
+256 tokens with the end of text ignored: after 240 prompt tokens lemur decoded 41.0 tok/s against
+29.9 (one run each), after 3 840 tokens 25.8 against 29.1, and after 16 128 tokens 21.1 against 27.8
+(median of three each). Whether lemur's attention or its expert cache loses that time is not yet
+measured.
+
+A process outside the race uses both cards in bursts; every run is logged against it, and a row
+with a run it overlapped was run again whole.
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at
