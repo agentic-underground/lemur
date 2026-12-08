@@ -10,8 +10,8 @@ Your model is bigger than your graphics card. Every local runtime has to decide 
 in VRAM, which in system RAM, and which stay on the disk. Usually that decision is a single number
 you guess (`-ngl 20`?) or an estimate of what will *fit*, and you never find out what it cost.
 
-**lemur makes that decision on purpose, across all three tiers (layer by layer today, expert by
-expert next), and shows you what each choice actually did.** It is an LLM runtime written in Rust. With it comes `lemur-trace`,
+**lemur makes that decision on purpose, across all three tiers (layer by layer, and for a
+mixture of experts, expert by expert), and shows you what each choice actually did.** It is an LLM runtime written in Rust. With it comes `lemur-trace`,
 an analyser that measures each placement from outside the runtime. It reads the GPU driver, the
 kernel's page tables and the block-I/O counters, never lemur's own bookkeeping.
 
@@ -49,7 +49,7 @@ it shows. Where lemur differs is in what it decides and what it tells you:
 | | lemur | llama.cpp (and the apps built on it) |
 |---|---|---|
 | how much goes on the GPU | `--vram N` layers now; `lemur tune` will **measure** candidates on your machine and keep the fastest | `-ngl N`, or `--fit` (on by default), which sizes unset parameters from an **estimate** of what fits in free device memory |
-| finer placement | per layer today; per expert next, chosen from the trace of which experts a real prompt used | per tensor by regex (`-ot`), experts to CPU (`--cpu-moe`, `--n-cpu-moe`; LM Studio's "Force Model Expert Weights onto CPU"), and a GPU cache for hot experts (`--moe-cache-mib`) |
+| finer placement | per layer, and `--vram-experts GIB`: experts copied to VRAM as tokens first choose them, up to that many GiB; the tuner will choose which experts from the trace of real prompts | per tensor by regex (`-ot`), experts to CPU (`--cpu-moe`, `--n-cpu-moe`; LM Studio's "Force Model Expert Weights onto CPU"), and a GPU cache for hot experts (`--moe-cache-mib`) |
 | the SSD | a tier you choose: `--ssd N` layers are dropped from RAM after every token and read again, and the bytes are counted | memory-mapped, so the kernel decides what stays in RAM |
 | what a run tells you | `--trace`: tok/s from the stream, VRAM per process from NVML, RAM residency (`/proc`, `mincore(2)`), SSD bytes per token, KV cache per token, experts read | timings and its own memory estimates |
 
@@ -78,8 +78,10 @@ chooses between, so kernel variants are part of what `lemur tune` will search.
 
 ## What it measures today
 
-Early. A small Qwen3 model generates text on the CPU, or with any number of its layers in VRAM; a
-30B mixture-of-experts Qwen3 runs on the CPU, and the trace says which experts it read. For every
+Early. A small Qwen3 model generates text on the CPU, or with any number of its layers in VRAM.
+Qwen3-30B-A3B (a 31 GB MoE) runs on a 12 GB card by splitting: attention, router and output head in
+VRAM, experts in RAM on the CPU; with `--vram-experts` the card's spare memory holds the experts
+tokens choose first. 9.7 tok/s on the CPU alone, 12.7 split, 20.8 with 8 GiB of experts in VRAM. For every
 run `lemur-trace` reports the speed and where the weights were: in RAM, in the page cache, on the SSD,
 and — by the NVIDIA driver's own per-process account — in VRAM.
 
@@ -100,13 +102,13 @@ The capital of France is Paris.
 (Seven tokens is too few to time decoding fairly; the table below is the story test's run.)
 
 One model, three placements, same prompt, same answer word for word (decode tokens/s, timed from
-the stream):
+the stream; story runs at `962bae4`):
 
 | placement | decode tok/s |
 |---|---|
-| CPU only (`--vram 0`) | 20.7 |
-| first 14 of 28 layers in VRAM | 31.1 |
-| all 28 layers and the output head in VRAM | 203.5 |
+| CPU only (`--vram 0`) | 54.0 |
+| first 14 of 28 layers in VRAM | 72.1 |
+| all 28 layers and the output head in VRAM | 181.3 |
 
 A VRAM layer runs whole on the GPU — RMSNorm, QK-norm and RoPE, attention over a KV cache held in
 VRAM, SwiGLU and the residuals — so the hidden state crosses the bus once on the way in and once on
@@ -145,11 +147,12 @@ the bytes read per token while decoding, from `/proc/<pid>/io` at the first and 
 
 | placement | decode tok/s | read off the SSD per token |
 |---|---|---|
-| all 28 layers in RAM | 21.6 | ~0 |
-| last 14 layers on the SSD | 1.4 | 222 MiB — the 14 layers' weights |
+| all 28 layers in RAM | 60.8 | ~0 |
+| last 14 layers on the SSD | 1.3 | 222 MiB — the 14 layers' weights |
 
 On this SATA SSD a layer left on disk costs about 16 MiB of reads per token, and decoding drops
-fifteenfold — about 310 MB/s of weights read on demand, through page faults.
+about forty-sevenfold — about 300 MB/s of weights read on demand, through page faults (story runs
+at `962bae4`).
 
 **What a token of context costs.** The KV cache is the tensor that grows while the model runs. For
 Qwen3-0.6B it is 2 · 28 layers · 8 KV heads · 128 dims · 4 bytes = **224 KiB per token**, in
@@ -167,7 +170,7 @@ positions at a time (2 MiB per layer for K, the same for V), so over 1100 tokens
 from 512 positions to 1105: 593 × 224 KiB ÷ 1099 tokens = 121 KiB.
 
 **A mixture of experts: which weights did the answer need?** Qwen3-30B-A3B is 31 GB at Q8_0 —
-48 layers, each with 128 experts of which every token uses 8. It runs on the CPU, read in place from
+48 layers, each with 128 experts of which every token uses 8. Its experts are read in place from
 the mapped file. After a `--cold` run, `lemur-trace` asks the kernel (`mincore(2)`) which pages of
 the file are in the page cache and lays the answer over the file's own tensor table: an expert whose
 pages are at least half cached is one the run read off the SSD.
@@ -178,13 +181,21 @@ The capital of France is Paris.
  experts  read off the SSD: 66.1 of 128 per layer (min 49, max 89), 8 used per token · 15161.3 MiB of 29376.0 MiB expert weights
 ```
 
-| start | first token | decode tok/s | read off the SSD |
-|---|---|---|---|
-| cold | 38.99 s | 1.5 | 17.0 GiB — 188 MiB per token while decoding |
-| warm | 7.07 s | 3.6 | ~0 |
+In the run above, the prompt and a seven-token answer, about 27 tokens in all, used half of the
+experts in a typical layer; 44% of the file was never read. The same story at `962bae4` read 67.2 of
+128 experts per layer (min 49, max 128): 15.06 of 28.7 GiB of expert weights.
 
-The prompt and a seven-token answer, about 27 tokens in all, used half of the experts in a typical
-layer; 44% of the file was never read. Which half, and how stable it is from one prompt to the next,
+Where the weights live sets the speed (story runs at `962bae4`, page cache warm unless noted):
+
+| placement | tokens | decode tok/s | VRAM (NVML) |
+|---|---|---|---|
+| cold, from the SSD, CPU only | a short answer | 1.4 | — |
+| CPU only | 32 | 9.7 | — |
+| split: attention, router and head in VRAM (`--vram 48`) | 32 | 12.7 | 1418 MiB |
+| split, and 8 GiB of experts in VRAM (`--vram 48 --vram-experts 8`) | 128 | 20.8 | 9610 MiB |
+
+The last row is from two quiet runs of the same code just before it landed; the others are from
+the landing's own gate. Which half, and how stable it is from one prompt to the next,
 is what a placement of experts across VRAM, RAM and the SSD will be built on.
 
 | crate | what it is |
