@@ -17,7 +17,24 @@ compare numbers only within a table.
 
 Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, greedy decoding,
 256 tokens, decode tok/s as the median of five runs. On the desktop, all three runtimes in one
-session, load average between 4 and 9 from the desktop's own apps. 2026-12-08.
+session, each on its own default thread count, load average under 2 before each column. 2026-12-08.
+
+| | all layers on the GPU | CPU only |
+|---|---|---|
+| lemur (`3e9d9f6`) | **372.2** (372.2 · 378.2 · 353.3 · 377.1 · 352.2) | 61.0 (60.7 · 61.3 · 61.0 · 61.1 · 56.9) |
+| llama.cpp (`llama-server`, build `aa16847`) | 291.7 (289.9 · 294.3 · 291.7 · 294.0 · 290.6) | 63.3 (60.0 · 63.3 · 64.0 · 61.7 · 64.3) |
+| Ollama 0.18.2 | 265.6 (264.9 · 265.6 · 264.4 · 266.7 · 270.4) | **72.0** (72.3 · 72.0 · 72.0 · 72.2 · 72.0) |
+
+Every runtime produced 256 tokens, each runtime's five texts were byte-identical, and every text is
+byte-identical to the same runtime's text in the table below. VRAM with every layer on the GPU:
+lemur's rise 786 to 840 MiB, llama.cpp 874 MiB, Ollama 912 MiB.
+
+Between `fa3f7e4` and `3e9d9f6`, besides `lemur tune`, three things changed. lemur's CPU path went from one thread per CPU (16 here) to one per
+CPU of the performance cores (12), and hands out matvec rows sixteen at a time instead of
+sixty-four; on the GPU, a Q8_0 matvec block holds four warps instead of eight.
+
+Earlier the same day, with lemur at `fa3f7e4` and load average between 4 and 9 from the desktop's
+own apps:
 
 | | all layers on the GPU | CPU only |
 |---|---|---|
@@ -73,11 +90,18 @@ use counts it preloads.
 
 | runtime | placement | VRAM | decode tok/s, median of 5 | runs |
 |---|---|---|---|---|
-| lemur (`f621b16`) | `--vram 48 --vram-experts 8` | 9672 MiB | **31.6** | 30.6 · 31.5 · 31.6 · 31.8 · 31.6 |
-| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.5 | 26.4 · 26.1 · 26.5 · 27.1 · 26.7 |
+| lemur (`3e9d9f6`) | `--vram 48 --vram-experts 8` | 9672 MiB | **50.9** | 51.3 · 50.6 · 50.5 · 50.9 · 51.5 |
+| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.7 | 26.5 · 26.7 · 27.0 · 26.7 · 26.8 |
 
 lemur's VRAM is the rise in the card's used memory during a run. llama.cpp's is its server
 process's own, from NVML.
+
+Earlier the same day, with lemur at `f621b16`, the same placements gave lemur **31.6** (30.6 · 31.5
+· 31.6 · 31.8 · 31.6) and llama.cpp 26.5 (26.4 · 26.1 · 26.5 · 27.1 · 26.7). Both runtimes' texts
+are byte-identical between the two races, and llama.cpp's speed barely moved. Between the two,
+lemur gained every GPU change in the 0.6B section above, and its CPU path, which computes the
+experts left in RAM, came to run on the performance cores only and hand out matvec rows sixteen at
+a time. This race does not separate how much each contributed.
 
 Each runtime ran at the best placement measured for it here. llama.cpp, 128 tokens, two runs each:
 

@@ -680,7 +680,7 @@ impl Gpu {
     }
 
     fn matvec(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>) -> Result<(), String> {
-        let wpb = 8u32;
+        let wpb = 4u32;
         let cfg = LaunchConfig { grid_dim: ((m.rows as u32).div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(if m.f32 { &self.f.f32_matvec } else { &self.f.matvec });
         l.arg(&m.w).arg(x).arg(y).arg(&m.rows).arg(&m.cols);
@@ -699,7 +699,7 @@ impl Gpu {
             return Ok(());
         }
         let rows: Vec<i32> = (0..3).map(|i| mats.get(i).map_or(0, |(m, _)| m.rows)).collect();
-        let wpb = 8u32;
+        let wpb = 4u32;
         let total: u32 = rows.iter().map(|&r| r as u32).sum();
         let cfg = LaunchConfig { grid_dim: (total.div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(&self.f.matvec3);

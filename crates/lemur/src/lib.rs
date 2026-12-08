@@ -7,6 +7,7 @@ pub mod gguf;
 pub mod gpu;
 pub mod quant;
 pub mod qwen3;
+pub mod threads;
 pub mod tokenizer;
 
 use memmap2::Mmap;
@@ -34,6 +35,7 @@ pub struct Model {
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
     pub fn open(path: &Path) -> Result<Model, String> {
+        threads::init();
         let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // SAFETY: the file is opened read-only and the map is never written through.
         let map = unsafe { Mmap::map(&file) }.map_err(|e| format!("{}: mmap: {e}", path.display()))?;

@@ -344,9 +344,9 @@ pub(crate) fn vec_of(file: &[u8], m: Mat) -> Vec<f32> {
 pub fn matvec(file: &[u8], m: Mat, x: &[f32], out: &mut [f32]) {
     debug_assert_eq!(x.len(), m.cols);
     debug_assert_eq!(out.len(), m.rows);
-    out.par_chunks_mut(64).enumerate().for_each(|(ci, o)| {
+    out.par_chunks_mut(16).enumerate().for_each(|(ci, o)| {
         for (j, v) in o.iter_mut().enumerate() {
-            *v = quant::dot(m.dtype, m.row(file, ci * 64 + j), x);
+            *v = quant::dot(m.dtype, m.row(file, ci * 16 + j), x);
         }
     });
 }

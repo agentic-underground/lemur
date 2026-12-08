@@ -89,13 +89,15 @@ explicit `--vram-experts` still wins. `bench/placement_svg.py` marks each candid
 beside its bar, hollow where the file records it as a warm-up:
 
 <p align="center">
-  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 20 GiB of experts on the card kept at 79.3 tok/s, against 7.4 on the CPU alone" width="100%">
+  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 16 GiB of experts on the card kept at 76.6 tok/s, as fast as 20 GiB at 76.8 on 2.9 GiB less, against 11.0 on the CPU alone" width="100%">
 </p>
 
-Qwen3-30B-A3B Q8_0 (31 GB), `a299a93`, one RTX 3090 24 GB of a two-card machine with 32 CPU
+Qwen3-30B-A3B Q8_0 (31 GB), `3e9d9f6`, one RTX 3090 24 GB of a two-card machine with 32 CPU
 threads, no `--vram-budget`, a warm-up and then three scored rounds of 128 tokens per candidate,
-2026-12-08. All eight gave the CPU's answer, and other processes used at most 0.83 CPU cores beside
-any run, so none was disturbed. Every step of experts the card holds buys speed, up to 20 GiB at
-79.3 tok/s: ten times the CPU alone, and seven times every layer on the card with its experts left
-in RAM. The warm-up at 20 GiB, before any use counts existed, made 46.7 tok/s. This is one tuning
-run, and its numbers move a few percent from run to run.
+2026-12-08. All eight gave the CPU's answer, and other processes used at most 0.68 CPU cores beside
+any run, so none was disturbed. Every step of experts the card holds buys speed up to 16 GiB, at
+76.6 tok/s. 20 GiB was fastest by its median, 76.8, but 16 GiB's best run (77.3) reached 20 GiB's
+slowest (76.2), so tune keeps 16 GiB and leaves 2.9 GiB of the card free. That is seven times the
+CPU alone and nearly five times every layer on the card with its experts left in RAM. The warm-up at
+16 GiB, before any use counts existed, made 43.7 tok/s. This is one tuning run, and its numbers move
+a few percent from run to run.

@@ -65,13 +65,14 @@ used. All three wrote the same opening sentence before their kernels' rounding s
 
 | decode tok/s, median of 5 | all layers on the GPU | CPU only |
 |---|---|---|
-| lemur (`fa3f7e4`) | **363.6** | 53.4 |
-| llama.cpp (`llama-server`, build `aa16847`) | 297.7 | 62.9 |
-| Ollama 0.18.2 | 271.1 | **69.9** |
+| lemur (`3e9d9f6`) | **372.2** | 61.0 |
+| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 63.3 |
+| Ollama 0.18.2 | 265.6 | **72.0** |
 
 An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08. All three were measured in one session,
-with the desktop's own apps running (load average between 4 and 9). Each runtime's spread across its five
-runs was under 5% on the GPU and under 9% on the CPU, and each runtime's five texts were byte-identical. Every runtime gets one untimed
+with load average under 2 before each column, and each on its own default thread count (lemur's is
+one thread per CPU of the performance cores, 12 here). Each runtime's spread across its five runs
+was under 8%, and each runtime's five texts were byte-identical. Every runtime gets one untimed
 run before its five. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
 llama.cpp still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and
@@ -82,8 +83,8 @@ tables further down come from lemur's own story tests, which use a shorter promp
 
 | runtime | placement | VRAM | decode tok/s, median of 5 |
 |---|---|---|---|
-| lemur (`f621b16`) | `--vram 48 --vram-experts 8` | 9672 MiB | **31.6** |
-| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.5 |
+| lemur (`3e9d9f6`) | `--vram 48 --vram-experts 8` | 9672 MiB | **50.9** |
+| llama.cpp (`llama-server`, build `aa16847`) | `-ngl 999 --n-cpu-moe 34` | 10380 MiB | 26.7 |
 
 lemur's VRAM is the rise in the card's used memory during a run; llama.cpp's is its server
 process's own, from the driver, since it holds its memory before the clock starts.
@@ -94,14 +95,16 @@ default `--fit` gave 25.5. lemur's 8 GiB of experts is the most that fits. One u
 the five, for each runtime, loads llama.cpp's server and gives lemur the expert use counts it
 preloads. The two texts are the same for their first 630 characters, and each runtime's five runs
 are identical. Same machine, 2026-12-08; `bench/headtohead.py --lemur-args … --llama-args …`
-reproduces it.
+reproduces it. Earlier the same day, at `f621b16`, lemur made 31.6 here against llama.cpp's 26.5;
+[bench](docs/bench.md) has both races.
 
-On the GPU, lemur went from 178.2 tok/s (`407fed4`) to 363.6 in this table. It got there through a
+On the GPU, lemur went from 178.2 tok/s (`407fed4`) to 372.2 in this table. It got there through a
 faster Q8_0 matvec whose every load is contiguous across the warp, the whole forward pass replayed
 every token as one CUDA graph, and attention split into shorter runs of the context. Fewer launches
 helped too: Q, K and V share one, as do gate and up; each residual add runs inside the norm after it.
 And the next token is picked on the card, so four bytes come back instead of the logits. On the CPU
-it is at about 85% of llama.cpp's speed. A placement that is measured is only as good as the kernels it chooses
+it went from 50.4 to 61.0, about 96% of llama.cpp's speed; the latest step runs one thread per CPU of the performance cores
+instead of one per CPU. A placement that is measured is only as good as the kernels it chooses
 between, so kernel variants are part of what `lemur tune` will search.
 
 ## lemur tune: measured, not estimated
@@ -132,8 +135,8 @@ from 52.5 to 16.5 tok/s, which is why the SSD tier is for models that do not oth
 On a mixture of experts, `lemur tune` also measures the expert budget: every layer on the card,
 with 0, 2, 4, then every 4 GiB of experts cached by use, each scored on runs that start with the
 most-used experts preloaded. `lemur run` then takes the winner's budget with no flags. On one
-RTX 3090, Qwen3-30B-A3B (31 GB) tuned to every layer and 20 GiB of experts on the card, at
-79.3 tok/s against 7.4 on the CPU alone. [tune](docs/tune.md) has its picture and the details.
+RTX 3090, Qwen3-30B-A3B (31 GB) tuned to every layer and 16 GiB of experts on the card, at
+76.6 tok/s against 11.0 on the CPU alone; 20 GiB ran no faster. [tune](docs/tune.md) has its picture and the details.
 
 ## What it measures today
 
