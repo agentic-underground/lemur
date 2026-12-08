@@ -3,12 +3,63 @@
 //! mincore(2) against the file's own tensor table, says which expert weights came off the disk.
 
 use std::process::Command;
-use story::{lemur_bin, model, Run};
+use story::{lemur_bin, model, model_lock, Run};
 
 const MODEL_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
 
+/// The cold story reads the page cache over this file, so no other run may read it meanwhile —
+/// from this binary or from a gate in another checkout: every story here holds the machine-wide
+/// lock on it for its whole run.
+fn exclusive() -> std::fs::File {
+    model_lock(MODEL_FILE)
+}
+
+fn warm(extra: &[&str], tag: &str) -> (serde_json::Value, String) {
+    let out_file = std::env::temp_dir().join(format!("lemur-moe-{}-{tag}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--max-tokens", "32", "--trace"])
+            .args(["--prompt", "The three primary colours are"])
+            .args(extra)
+            .arg("--trace-out")
+            .arg(&out_file),
+    )
+    .wait();
+    assert!(out.status.success(), "lemur {extra:?} exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&out_file);
+    (v, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn a_person_splits_a_moe_qwen_between_vram_and_ram() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let (cpu, cpu_text) = warm(&[], "cpu");
+    let (split, split_text) = warm(&["--vram", "48"], "split");
+    assert_eq!(split_text, cpu_text, "the split answered differently from the CPU");
+
+    // Every layer's attention (Q, K, V, O ≈ 20 MB at Q8_0) and router (1 MB, F32), times 48, plus the
+    // 331 MB head: ~1281 MiB of weights, and a CUDA context on top. The experts (28.7 GiB) stay in RAM.
+    let vram = split.pointer("/vram/peak_process_bytes").and_then(|x| x.as_f64()).expect("NVML reading") / f64::from(1 << 20);
+    assert!((1281.0..2048.0).contains(&vram), "NVML saw {vram} MiB for the split: {split}");
+
+    let n = |v: &serde_json::Value| v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap();
+    let (rc, rs) = (n(&cpu), n(&split));
+    println!("MoE split — CPU {rc:.1} tok/s · attention, router and head in VRAM {rs:.1} tok/s · {vram:.0} MiB VRAM");
+    assert!(rs >= 1.3 * rc, "the split decoded at {rs} tok/s, the CPU at {rc}");
+}
+
 #[test]
 fn a_person_runs_a_moe_qwen_and_reads_which_experts_it_needed() {
+    let _file = exclusive();
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
     }

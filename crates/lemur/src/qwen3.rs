@@ -220,7 +220,12 @@ impl Qwen3 {
         // The GPU layers come first and run whole on the device.
         let on_gpu = gpu.map_or(0, Gpu::n_layers);
         if let Some(g) = gpu.filter(|_| on_gpu > 0) {
-            if let Some(logits) = g.forward(&mut x, pos)? {
+            let mut experts = |li: usize, h: &[f32], score: &mut [f32], out: &mut [f32]| {
+                if let Ffn::Moe(m) = &self.layers[li].ffn {
+                    moe_ffn(file, m, c.d_ff, h, score, out);
+                }
+            };
+            if let Some(logits) = g.forward(&mut x, pos, &mut experts)? {
                 s.pos += 1;
                 return Ok(logits);
             }
@@ -289,12 +294,10 @@ impl Qwen3 {
                 Ffn::Moe(m) => {
                     let mut score = vec![0.0f32; m.experts];
                     matvec(file, m.router, &h, &mut score);
-                    for (e, w) in route(&mut score, m.used) {
-                        let mut out = vec![0.0f32; c.d_model];
-                        swiglu(m.expert(e), &h, &mut g, &mut up, &mut out);
-                        for (a, b) in x.iter_mut().zip(&out) {
-                            *a += w * b;
-                        }
+                    let mut out = vec![0.0f32; c.d_model];
+                    moe_ffn(file, m, c.d_ff, &h, &mut score, &mut out);
+                    for (a, b) in x.iter_mut().zip(&out) {
+                        *a += b;
                     }
                 }
             }
@@ -304,6 +307,25 @@ impl Qwen3 {
         mv(self.lm_head, &h, &mut logits)?;
         s.pos += 1;
         Ok(logits)
+    }
+}
+
+/// The experts' part of a MoE layer: route on `score` (the router's output for `h`), run the chosen
+/// experts' SwiGLU on `h`, and write their weighted sum to `out`.
+pub(crate) fn moe_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], score: &mut [f32], out: &mut [f32]) {
+    out.fill(0.0);
+    let (mut g, mut up, mut y) = (vec![0.0f32; d_ff], vec![0.0f32; d_ff], vec![0.0f32; out.len()]);
+    for (e, w) in route(score, m.used) {
+        let [gm, um, dm] = m.expert(e);
+        matvec(file, gm, h, &mut g);
+        matvec(file, um, h, &mut up);
+        for (a, b) in g.iter_mut().zip(&up) {
+            *a = *a / (1.0 + (-*a).exp()) * b;
+        }
+        matvec(file, dm, &g, &mut y);
+        for (o, v) in out.iter_mut().zip(&y) {
+            *o += w * v;
+        }
     }
 }
 

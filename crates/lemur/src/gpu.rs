@@ -1,6 +1,10 @@
-//! The VRAM tier: the first N layers run whole on the GPU — norms, QK-norm and RoPE, attention over
+//! The VRAM tier: the first N layers run on the GPU — norms, QK-norm and RoPE, attention over
 //! a KV cache held in VRAM, SwiGLU, residuals — so the hidden state crosses the bus once on the way
 //! in and once on the way out (or, with every layer and the head placed, only the logits come back).
+//!
+//! A mixture-of-experts layer splits: attention, norms and the router run here, and its experts —
+//! too many for the card — run on the CPU from RAM, handed the normed hidden state and the router's
+//! scores, handing back the experts' weighted sum.
 //!
 //! The arithmetic mirrors `qwen3.rs` operation for operation; the CPU path is its reference.
 
@@ -64,6 +68,18 @@ extern "C" __global__ void q8_0_matvec(const unsigned char* w, const float* x, f
         const float* xs = x + b * 32 + 4 * j;
         acc += d * ((float)q[0] * xs[0] + (float)q[1] * xs[1] + (float)q[2] * xs[2] + (float)q[3] * xs[3]);
     }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
+// One warp per row of an F32 matrix.
+extern "C" __global__ void f32_matvec(const float* w, const float* x, float* y, int rows, int cols) {
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const float* r = w + (size_t)row * cols;
+    float acc = 0.0f;
+    for (int i = lane; i < cols; i += 32) acc += r[i] * x[i];
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
     if (lane == 0) y[row] = acc;
 }
@@ -182,6 +198,14 @@ struct DevMat {
     w: CudaSlice<u8>,
     rows: i32,
     cols: i32,
+    /// F32 rows; otherwise Q8_0 blocks.
+    f32: bool,
+}
+
+enum DevFfn {
+    Dense { gate: DevMat, up: DevMat, down: DevMat },
+    /// The router only: the experts stay in RAM and run on the CPU.
+    Moe { router: DevMat },
 }
 
 struct DevLayer {
@@ -193,9 +217,7 @@ struct DevLayer {
     k: DevMat,
     v: DevMat,
     o: DevMat,
-    gate: DevMat,
-    up: DevMat,
-    down: DevMat,
+    ffn: DevFfn,
 }
 
 struct DevHead {
@@ -205,6 +227,7 @@ struct DevHead {
 
 struct Kernels {
     matvec: CudaFunction,
+    f32_matvec: CudaFunction,
     rmsnorm: CudaFunction,
     qk_norm_rope: CudaFunction,
     attn_partial: CudaFunction,
@@ -224,6 +247,8 @@ struct State {
     g: CudaSlice<f32>,
     u: CudaSlice<f32>,
     logits: CudaSlice<f32>,
+    /// The router's score for every expert, for a MoE layer.
+    scores: CudaSlice<f32>,
     /// Split-K partials: per query head and run of ATT_SPLIT positions, (max, sum, hd floats).
     part: CudaSlice<f32>,
     kc: Vec<CudaSlice<f32>>,
@@ -247,6 +272,8 @@ pub struct Gpu {
     cfg: Config,
     layers: Vec<DevLayer>,
     head: Option<DevHead>,
+    /// Experts per MoE layer; 0 for a dense model.
+    experts: usize,
     state: Mutex<Option<State>>,
     /// Weight bytes copied to VRAM (matrices and norms).
     pub placed_bytes: u64,
@@ -269,6 +296,7 @@ impl Gpu {
         let k = |name: &str| module.load_function(name).map_err(|err| format!("GPU: kernel {name}: {err}"));
         let f = Kernels {
             matvec: k("q8_0_matvec")?,
+            f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
             qk_norm_rope: k("qk_norm_rope")?,
             attn_partial: k("attn_partial")?,
@@ -278,27 +306,27 @@ impl Gpu {
         };
         let mut placed = 0u64;
         let mut mat = |m: Mat| -> Result<DevMat, String> {
-            if m.dtype != DType::Q8_0 {
-                return Err(format!("GPU: only Q8_0 matrices go to VRAM yet; this one is {:?}", m.dtype));
+            if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
+                return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
             }
             let bytes = &file[m.offset..m.offset + m.bytes()];
             placed += bytes.len() as u64;
-            Ok(DevMat { w: stream.clone_htod(bytes).map_err(e("copy weights"))?, rows: m.rows as i32, cols: m.cols as i32 })
+            let w = stream.clone_htod(bytes).map_err(e("copy weights"))?;
+            Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32 })
         };
         let mut layers = Vec::with_capacity(n);
         let mut norms = Vec::new();
         for l in &net.layers[..n] {
-            let crate::qwen3::Ffn::Dense { gate, up, down } = l.ffn else {
-                return Err("GPU: mixture-of-experts layers do not go to VRAM yet".into());
+            let ffn = match &l.ffn {
+                crate::qwen3::Ffn::Dense { gate, up, down } => DevFfn::Dense { gate: mat(*gate)?, up: mat(*up)?, down: mat(*down)? },
+                crate::qwen3::Ffn::Moe(m) => DevFfn::Moe { router: mat(m.router)? },
             };
             layers.push(DevLayer {
                 q: mat(l.q)?,
                 k: mat(l.k)?,
                 v: mat(l.v)?,
                 o: mat(l.o)?,
-                gate: mat(gate)?,
-                up: mat(up)?,
-                down: mat(down)?,
+                ffn,
                 attn_norm: stream.alloc_zeros::<f32>(1).map_err(e("alloc"))?,
                 ffn_norm: stream.alloc_zeros::<f32>(1).map_err(e("alloc"))?,
                 q_norm: stream.alloc_zeros::<f32>(1).map_err(e("alloc"))?,
@@ -327,7 +355,8 @@ impl Gpu {
             _ => None,
         };
         stream.synchronize().map_err(e("sync"))?;
-        Ok(Gpu { stream, f, cfg, layers, head, state: Mutex::new(None), placed_bytes: placed })
+        let experts = net.moe_layers().first().map_or(0, |m| m.experts);
+        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), placed_bytes: placed })
     }
 
     pub fn n_layers(&self) -> usize {
@@ -349,6 +378,7 @@ impl Gpu {
             g: z(c.d_ff)?,
             u: z(c.d_ff)?,
             logits: z(if self.head.is_some() { c.vocab } else { 1 })?,
+            scores: z(self.experts)?,
             part: z(c.n_head * cap.div_ceil(ATT_SPLIT) * (c.head_dim + 2))?,
             kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
@@ -362,9 +392,9 @@ impl Gpu {
     fn matvec(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>) -> Result<(), String> {
         let wpb = 8u32;
         let cfg = LaunchConfig { grid_dim: ((m.rows as u32).div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(&self.f.matvec);
+        let mut l = self.stream.launch_builder(if m.f32 { &self.f.f32_matvec } else { &self.f.matvec });
         l.arg(&m.w).arg(x).arg(y).arg(&m.rows).arg(&m.cols);
-        // SAFETY: w holds rows*cols/32 Q8_0 blocks; x has cols floats; y has rows floats.
+        // SAFETY: w holds rows*cols floats, or rows*cols/32 Q8_0 blocks; x has cols floats; y has rows.
         unsafe { l.launch(cfg) }.map_err(e("matvec")).map(|_| ())
     }
 
@@ -385,8 +415,14 @@ impl Gpu {
     }
 
     /// Run the placed layers on `x` at position `pos`. With the head placed, returns the logits;
-    /// otherwise writes the hidden state back into `x` and returns None.
-    pub fn forward(&self, x: &mut [f32], pos: usize) -> Result<Option<Vec<f32>>, String> {
+    /// otherwise writes the hidden state back into `x` and returns None. A MoE layer calls
+    /// `experts(layer, normed hidden state, router scores, out)` for the experts' weighted sum.
+    pub fn forward(
+        &self,
+        x: &mut [f32],
+        pos: usize,
+        experts: &mut dyn FnMut(usize, &[f32], &mut [f32], &mut [f32]),
+    ) -> Result<Option<Vec<f32>>, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let kvd = c.n_kv * c.head_dim;
@@ -406,7 +442,8 @@ impl Gpu {
             }
             st.held = grown;
         }
-        let State { x: dx, h, q, k, v, att, g, u, logits, part, kc, vc, .. } = st;
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, part, kc, vc, .. } = st;
+        let (mut hv, mut sv, mut ev) = (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model]);
         self.stream.memcpy_htod(x, dx).map_err(e("upload x"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let p = pos as i32;
@@ -442,10 +479,22 @@ impl Gpu {
             self.matvec(&l.o, att, h)?;
             self.elementwise(&self.f.add, dx, h, d)?;
             self.rmsnorm(h, dx, &l.ffn_norm, d)?;
-            self.matvec(&l.gate, h, g)?;
-            self.matvec(&l.up, h, u)?;
-            self.elementwise(&self.f.swiglu, g, u, dff)?;
-            self.matvec(&l.down, g, h)?;
+            match &l.ffn {
+                DevFfn::Dense { gate, up, down } => {
+                    self.matvec(gate, h, g)?;
+                    self.matvec(up, h, u)?;
+                    self.elementwise(&self.f.swiglu, g, u, dff)?;
+                    self.matvec(down, g, h)?;
+                }
+                DevFfn::Moe { router } => {
+                    self.matvec(router, h, scores)?;
+                    self.stream.memcpy_dtoh(&*h, &mut hv).map_err(e("download h"))?;
+                    self.stream.memcpy_dtoh(&*scores, &mut sv).map_err(e("download scores"))?;
+                    self.stream.synchronize().map_err(e("sync"))?;
+                    experts(li, &hv, &mut sv, &mut ev);
+                    self.stream.memcpy_htod(&ev, h).map_err(e("upload experts"))?;
+                }
+            }
             self.elementwise(&self.f.add, dx, h, d)?;
         }
         let out = match &self.head {

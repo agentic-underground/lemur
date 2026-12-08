@@ -25,6 +25,19 @@ pub fn model(file: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Hold the machine-wide lock on a model file for as long as the returned file lives: an exclusive
+/// flock(2) on `<temp dir>/lemur-story-<file>.lock`, so stories that need a model file to themselves
+/// wait for each other — in this binary, or in a gate running in another checkout.
+pub fn model_lock(file: &str) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join(format!("lemur-story-{file}.lock"));
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).expect("open the model lock file");
+    // SAFETY: flock on a descriptor we own; the lock is released when it is closed.
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    assert_eq!(rc, 0, "flock {}: {}", path.display(), std::io::Error::last_os_error());
+    f
+}
+
 /// A child in its own process group, killed with the group when dropped.
 pub struct Run {
     child: Option<Child>,
