@@ -277,6 +277,7 @@ dependencies = [
  "libc",
  "memmap2",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

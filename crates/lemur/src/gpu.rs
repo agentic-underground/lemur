@@ -3,9 +3,10 @@
 //! in and once on the way out (or, with every layer and the head placed, only the logits come back).
 //!
 //! A mixture-of-experts layer splits: attention, norms and the router run here, and its experts —
-//! too many for the card — run on the CPU from RAM. Given an expert budget, an expert is copied to
-//! VRAM the first time a token chooses it, until the budget is spent, and runs here from then on;
-//! the CPU's share overlaps the GPU's.
+//! too many for the card — run on the CPU from RAM. Given an expert budget, the card holds the
+//! experts tokens choose most: the ones counted hottest by earlier runs are loaded up front, the
+//! rest of the budget fills on first use, and once it is full a newcomer chosen SWAP_MARGIN more
+//! times than the coldest resident takes its place. The CPU's share overlaps the GPU's.
 //!
 //! The arithmetic mirrors `qwen3.rs` operation for operation; the CPU path is its reference.
 
@@ -252,12 +253,51 @@ struct Kernels {
     axpy: CudaFunction,
 }
 
-/// Experts copied to VRAM on first use, keyed by (layer, expert), until `budget` bytes are held.
+/// Experts held in VRAM, keyed by (layer, expert), within `budget` bytes; and how many times each
+/// expert of each placed layer has been chosen, at `layer * experts + expert`.
 #[derive(Default)]
 struct ExpertCache {
     budget: u64,
     held: u64,
-    mats: HashMap<(usize, usize), [DevMat; 3]>,
+    mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
+    uses: Vec<u32>,
+    per_layer: usize,
+}
+
+/// A newcomer replaces the coldest resident only once it has been chosen this many more times, so
+/// two experts of equal heat do not trade places on every token.
+const SWAP_MARGIN: u32 = 2;
+
+impl ExpertCache {
+    fn admit(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<bool, String> {
+        let mats = m.expert(ex);
+        let bytes: u64 = mats.iter().map(|x| x.bytes() as u64).sum();
+        if self.held + bytes > self.budget {
+            return Ok(false);
+        }
+        let [a, b, c] = mats.map(|x| dev_mat(stream, file, x));
+        self.mats.insert((li, ex), ([a?, b?, c?], bytes));
+        self.held += bytes;
+        Ok(true)
+    }
+
+    /// Count a choice of expert `ex` of layer `li`, and bring it to VRAM if it has earned a place.
+    fn chosen(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<(), String> {
+        let i = li * self.per_layer + ex;
+        self.uses[i] += 1;
+        if self.budget == 0 || self.mats.contains_key(&(li, ex)) || self.admit(stream, file, li, ex, m)? {
+            return Ok(());
+        }
+        let coldest = self.mats.keys().copied().min_by_key(|&(l, x)| self.uses[l * self.per_layer + x]);
+        if let Some((l, x)) = coldest {
+            if self.uses[i] >= self.uses[l * self.per_layer + x] + SWAP_MARGIN {
+                let (_, bytes) = self.mats.remove(&(l, x)).expect("a resident");
+                self.held -= bytes;
+                self.admit(stream, file, li, ex, m)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Activations and the KV cache, in VRAM. Reallocated by `begin` for each sequence.
@@ -380,13 +420,36 @@ impl Gpu {
         };
         stream.synchronize().map_err(e("sync"))?;
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
-        let cache = Mutex::new(ExpertCache::default());
+        let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, ..Default::default() });
         Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed })
     }
 
-    /// Give MoE experts up to `bytes` of VRAM, filled as tokens first choose them.
-    pub fn cache_experts(&self, bytes: u64) {
-        self.cache.lock().unwrap().budget = bytes;
+    /// Give MoE experts up to `bytes` of VRAM. With `prior` — the use counts an earlier run left —
+    /// the hottest experts are copied now, hottest first, until the budget is spent.
+    pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>, net: &Qwen3, file: &[u8]) -> Result<(), String> {
+        let mut cache = self.cache.lock().unwrap();
+        cache.budget = bytes;
+        let Some(prior) = prior else { return Ok(()) };
+        if prior.len() != cache.uses.len() {
+            return Err(format!("the expert use counts hold {} experts; this placement has {}", prior.len(), cache.uses.len()));
+        }
+        cache.uses = prior;
+        let mut hot: Vec<usize> = (0..cache.uses.len()).filter(|&i| cache.uses[i] > 0).collect();
+        hot.sort_by(|&a, &b| cache.uses[b].cmp(&cache.uses[a]).then(a.cmp(&b)));
+        for i in hot {
+            let (li, ex) = (i / self.experts, i % self.experts);
+            let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else { continue };
+            if !cache.admit(&self.stream, file, li, ex, m)? {
+                break;
+            }
+        }
+        self.stream.synchronize().map_err(e("sync"))
+    }
+
+    /// How many times each expert of each placed layer has been chosen, earlier runs included:
+    /// `experts_per_layer` counts per layer.
+    pub fn expert_uses(&self) -> (usize, Vec<u32>) {
+        (self.experts, self.cache.lock().unwrap().uses.clone())
     }
 
     pub fn n_layers(&self) -> usize {
@@ -527,17 +590,9 @@ impl Gpu {
                     self.stream.memset_zeros(&mut *moe).map_err(e("zero experts"))?;
                     let mut on_cpu = Vec::new();
                     for (ex, w) in crate::qwen3::route(&mut sv, m.used) {
-                        if !cache.mats.contains_key(&(li, ex)) {
-                            let mats = m.expert(ex);
-                            let bytes: u64 = mats.iter().map(|x| x.bytes() as u64).sum();
-                            if cache.held + bytes <= cache.budget {
-                                let [a, b, cc] = mats.map(|x| dev_mat(&self.stream, file, x));
-                                cache.mats.insert((li, ex), [a?, b?, cc?]);
-                                cache.held += bytes;
-                            }
-                        }
+                        cache.chosen(&self.stream, file, li, ex, m)?;
                         match cache.mats.get(&(li, ex)) {
-                            Some([gm, um, dm]) => {
+                            Some(([gm, um, dm], _)) => {
                                 self.matvec(gm, h, g)?;
                                 self.matvec(um, h, u)?;
                                 self.elementwise(&self.f.swiglu, g, u, dff)?;

@@ -151,6 +151,9 @@ fn run(a: &RunArgs) -> ExitCode {
         let _ = out.flush();
     });
     let _ = writeln!(out);
+    if let Err(e) = model.save_expert_uses() {
+        eprintln!("lemur: the experts' use counts were not saved: {e}");
+    }
     match r {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {

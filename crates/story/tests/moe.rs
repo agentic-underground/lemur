@@ -14,6 +14,30 @@ fn exclusive() -> std::fs::File {
     model_lock(MODEL_FILE)
 }
 
+/// Where a run with `--vram-experts` keeps the experts' use counts: beside the model.
+fn experts_file() -> Option<std::path::PathBuf> {
+    model(MODEL_FILE).ok().map(|p| p.with_extension("experts.json"))
+}
+
+/// The use counts are removed before and after a story, so no story reads another's.
+struct Fresh(Option<std::path::PathBuf>);
+impl Fresh {
+    fn new() -> Fresh {
+        let f = experts_file();
+        if let Some(p) = &f {
+            let _ = std::fs::remove_file(p);
+        }
+        Fresh(f)
+    }
+}
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 fn warm(extra: &[&str], tokens: usize, tag: &str) -> (serde_json::Value, String) {
     let out_file = std::env::temp_dir().join(format!("lemur-moe-{}-{tag}.json", std::process::id()));
     let _ = std::fs::remove_file(&out_file);
@@ -69,6 +93,7 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
+    let _counts = Fresh::new();
     let (split, split_text) = warm(&["--vram", "48"], 128, "split128");
     let (cache, cache_text) = warm(&["--vram", "48", "--vram-experts", "8"], 128, "cache");
     assert_eq!(cache_text, split_text, "with experts in VRAM the text changed");
@@ -83,6 +108,37 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
     let (rs, rc) = (n(&split), n(&cache));
     println!("MoE expert cache — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts in VRAM {rc:.1} tok/s, {vc:.0} MiB");
     assert!(rc >= 1.2 * rs, "the expert cache decoded at {rc} tok/s, the split at {rs}");
+}
+
+#[test]
+fn a_person_runs_a_moe_twice_and_the_card_already_holds_the_hot_experts() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let counts = Fresh::new();
+    let path = counts.0.clone().expect("model path");
+    let args = ["--vram", "48", "--vram-experts", "8"];
+    let (first, first_text) = warm(&args, 128, "use1");
+
+    // The run left every expert's use count beside the model: 8 experts in each of 48 layers for
+    // every token through the model — the prompt's and all but the last generated one.
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("the use counts beside the model")).expect("json");
+    let uses = v["uses"].as_array().expect("uses per layer");
+    assert_eq!(uses.len(), 48, "{v}");
+    let total: u64 = uses.iter().flat_map(|l| l.as_array().expect("a layer").iter()).map(|n| n.as_u64().expect("a count")).sum();
+    assert!(total >= 48 * 8 * 127, "{total} expert uses recorded");
+
+    let (second, second_text) = warm(&args, 128, "use2");
+    assert_eq!(second_text, first_text, "the second run wrote different text");
+    let n = |v: &serde_json::Value| v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap();
+    let (r1, r2) = (n(&first), n(&second));
+    println!("MoE placement by use — first run {r1:.1} tok/s · second, hot experts loaded from {total} recorded uses, {r2:.1} tok/s");
+    assert!(r2 >= 1.1 * r1, "the second run decoded at {r2} tok/s, the first at {r1}");
 }
 
 #[test]

@@ -23,6 +23,8 @@ pub struct Model {
     gpu: Option<gpu::Gpu>,
     vram_layers: usize,
     ssd_layers: usize,
+    /// VRAM bytes given to a MoE's experts; 0 is none.
+    expert_budget: u64,
     /// Byte ranges of the file released after every token, page-aligned inward.
     ssd_ranges: Vec<(usize, usize)>,
 }
@@ -46,6 +48,7 @@ impl Model {
             gpu: None,
             vram_layers: 0,
             ssd_layers: 0,
+            expert_budget: 0,
             ssd_ranges: Vec::new(),
         })
     }
@@ -70,8 +73,9 @@ impl Model {
         Ok(b)
     }
 
-    /// Give a MoE model's experts up to `bytes` of VRAM, each copied there the first time a token
-    /// chooses it. Needs the MoE layers placed with `place_in_vram`; `0` is no expert cache.
+    /// Give a MoE model's experts up to `bytes` of VRAM. The experts earlier runs chose most — their
+    /// counts are in `experts_file` — are copied now; the rest of the budget fills as tokens choose
+    /// experts. Needs the MoE layers placed with `place_in_vram`; `0` is no expert cache.
     pub fn cache_experts_in_vram(&mut self, bytes: u64) -> Result<(), String> {
         if bytes == 0 {
             return Ok(());
@@ -80,8 +84,32 @@ impl Model {
             return Err("--vram-experts: this model has no experts".into());
         }
         let g = self.gpu.as_ref().ok_or("--vram-experts needs the MoE layers in VRAM: give --vram")?;
-        g.cache_experts(bytes);
+        let f = self.experts_file();
+        let prior = match std::fs::read(&f) {
+            Ok(b) => Some(read_uses(&b).map_err(|e| format!("{}: {e}", f.display()))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{}: {e}", f.display())),
+        };
+        g.cache_experts(bytes, prior, &self.net, &self.map)?;
+        self.expert_budget = bytes;
         Ok(())
+    }
+
+    /// Where the experts' use counts are kept between runs: beside the model.
+    pub fn experts_file(&self) -> PathBuf {
+        self.path.with_extension("experts.json")
+    }
+
+    /// Write every expert's use count, this run's added to the earlier runs', to `experts_file`.
+    /// Does nothing without an expert budget.
+    pub fn save_expert_uses(&self) -> Result<(), String> {
+        let Some(g) = self.gpu.as_ref().filter(|_| self.expert_budget > 0) else { return Ok(()) };
+        let (per_layer, uses) = g.expert_uses();
+        let layers: Vec<&[u32]> = uses.chunks(per_layer).collect();
+        let json = serde_json::json!({ "layers": layers.len(), "experts": per_layer, "uses": layers });
+        let f = self.experts_file();
+        let tmp = f.with_extension("json.tmp");
+        std::fs::write(&tmp, json.to_string()).and_then(|_| std::fs::rename(&tmp, &f)).map_err(|e| format!("{}: {e}", f.display()))
     }
 
     /// Where each expert lives in the file, from its tensor table: per MoE layer, per expert, the
@@ -166,6 +194,19 @@ impl Model {
         }
         Ok(n)
     }
+}
+
+/// The flat use counts from an experts file: `uses` is one array of counts per layer.
+fn read_uses(bytes: &[u8]) -> Result<Vec<u32>, String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let layers = v["uses"].as_array().ok_or("no \"uses\" array")?;
+    let mut out = Vec::new();
+    for l in layers {
+        for n in l.as_array().ok_or("a layer of \"uses\" is not an array")? {
+            out.push(n.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("a use count is not a count")?);
+        }
+    }
+    Ok(out)
 }
 
 fn page_size() -> usize {
