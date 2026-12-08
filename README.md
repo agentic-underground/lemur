@@ -60,18 +60,20 @@ used. All three wrote the same opening sentence before their kernels' rounding s
 
 | decode tok/s, median of 5 | all layers on the GPU | CPU only |
 |---|---|---|
-| llama.cpp (`llama-server`, build `aa16847`) | **293.3** | 63.5 |
-| Ollama 0.18.2 | 268.3 | **72.7** |
-| lemur | 185.8 | 18.3 |
+| llama.cpp (`llama-server`, build `aa16847`) | **282.4** | 60.5 |
+| Ollama 0.18.2 | 256.1 | **69.4** |
+| lemur (`407fed4`) | 178.2 | 50.4 |
 
-An RTX 3060 12 GB and a 16-thread desktop CPU. Each runtime's spread across its five runs was
+An RTX 3060 12 GB and a 16-thread desktop CPU. All three were measured in the same window, with
+other work on the machine (load average about 10). Each runtime's spread across its five runs was
 under 5%. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`, llama.cpp
 still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and
 `lemur-trace`'s clock, so their numbers differ a little from these.
 
-lemur's GPU matvec reads about a third of the card's 360 GB/s, and its CPU matvec reads about
-12 GB/s. Both are on the list below. A placement that is measured is only as good as the kernels it
+On the CPU, an AVX2 Q8_0 dot product took lemur from 18.3 to 50.4 tok/s in this table, from
+under a third of llama.cpp's speed to five sixths of it. On the GPU, lemur's matvec reads about a third of
+the card's 360 GB/s, and that is next on the list below. A placement that is measured is only as good as the kernels it
 chooses between, so kernel variants are part of what `lemur tune` will search.
 
 ## What it measures today
