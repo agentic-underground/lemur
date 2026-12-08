@@ -103,7 +103,13 @@ process's own, from the driver, since it holds its memory before the clock start
 
 llama.cpp's placement is the fastest of those we tried: the experts of 40, 36, 35 or 34 of the
 48 layers on the CPU gave 23.8, 25.1, 25.5 and 26.4 tok/s on shorter runs, 33 does not fit, and its
-default `--fit` gave 25.5. lemur's 8 GiB of experts is the most that fits. One untimed run before
+default `--fit` gave 25.5. lemur's 8 GiB of experts is the most that fits, and it is what
+`lemur tune` picks on this card by itself: at `5f56213`, on tune's own 20-token prompt and 256
+tokens, it ranked nine placements and kept this one, at 47.0 tok/s in 9642 MiB, over 4 GiB of
+experts at 36.3, 2 GiB at 30.6, every layer on the card with the experts in RAM at 21.6, and the
+CPU alone at 11.2. One CPU-only row ran while other processes used 1.9 cores, and tune marked it
+disturbed. Those rates are tune's clock and prompt, so compare them with each other, not with the
+race. One untimed run before
 the five, for each runtime, loads llama.cpp's server and gives lemur the expert use counts it
 preloads. The two texts are the same for their first 630 characters, and each runtime's five runs
 are identical. Same machine, 2026-12-08; `bench/headtohead.py --lemur-args … --llama-args …`
