@@ -51,7 +51,7 @@ fn a_person_reads_what_each_token_of_context_costs_and_where() {
 
     // CPU: the cache is in RAM, so anonymous RSS grows by it, a page per layer per token. The
     // kernel's RSS counters are batched per CPU; 500 tokens dilutes that below 10%.
-    let cpu = traced(&[], 500, "cpu");
+    let cpu = traced(&["--vram", "0"], 500, "cpu");
     let ram = n(&cpu, "/process/anon_growth_per_token_bytes");
     assert!(ram >= 0.85 * per_tok && ram <= 1.15 * per_tok, "CPU: RSS grew {ram} per token, the cache is {per_tok}: {cpu}");
 

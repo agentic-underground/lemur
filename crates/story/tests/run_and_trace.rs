@@ -20,7 +20,7 @@ fn a_person_runs_qwen3_and_reads_where_it_lived() {
 
     let out = Run::spawn(
         Command::new(lemur_bin())
-            .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "24", "--trace"])
+            .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "24", "--trace", "--vram", "0"])
             .args(["--prompt", "What is the capital of France? Answer in one short sentence."])
             .arg("--trace-out")
             .arg(&trace_out),

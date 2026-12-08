@@ -41,8 +41,8 @@ fn a_person_starts_qwen3_from_the_ssd_and_reads_what_it_cost() {
     };
     let size = std::fs::metadata(&path).unwrap().len() as f64;
 
-    let cold = traced(&["--cold"], "cold");
-    let warm = traced(&[], "warm");
+    let cold = traced(&["--cold", "--vram", "0"], "cold");
+    let warm = traced(&["--vram", "0"], "warm");
 
     // Cold: the file started (almost) out of RAM, and the run pulled it off the SSD.
     let before = n(&cold, "/weights/page_cache_before_bytes");

@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+mod tune;
+
 /// Exit codes are the contract — docs/SHAPES/CLI.md.
 const EXIT_NO_MODEL: u8 = 3;
 const EXIT_BAD_MODEL: u8 = 4;
@@ -24,6 +26,30 @@ struct Cli {
 enum Cmd {
     /// Generate an answer from a model.
     Run(RunArgs),
+    /// Measure placements of a model on this machine and save the fastest that fits.
+    Tune(TuneArgs),
+}
+
+#[derive(clap::Args)]
+struct TuneArgs {
+    /// A .gguf path, or a name looked up in $LEMUR_MODELS (e.g. qwen3-0.6b).
+    #[arg(long)]
+    model: String,
+    /// The most VRAM, in MiB by NVML's account, a placement may hold. Default: no limit.
+    #[arg(long, value_name = "MIB")]
+    vram_budget: Option<f64>,
+    /// Tokens decoded per measurement (end-of-turn is ignored, so exactly this many).
+    #[arg(long, default_value_t = 128)]
+    max_tokens: usize,
+    /// Measurements per placement; the median decode rate ranks them.
+    #[arg(long, default_value_t = 3)]
+    reps: usize,
+    /// The prompt every placement answers.
+    #[arg(long, default_value = "Explain how a CPU cache works.")]
+    prompt: String,
+    /// Where to write the placement file. Default: <model>.placement.json beside the model.
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Clone)]
@@ -37,8 +63,9 @@ struct RunArgs {
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
     /// Put the first N layers' weights in VRAM (all of them also moves the output head). 0 = CPU only.
-    #[arg(long, default_value_t = 0, value_name = "N")]
-    vram: usize,
+    /// With neither --vram nor --ssd, the placement comes from the placement file, if there is one.
+    #[arg(long, value_name = "N")]
+    vram: Option<usize>,
     /// With a MoE model in VRAM, copy experts to VRAM as tokens first choose them, up to this many GiB.
     #[arg(long, default_value_t = 0.0, value_name = "GIB")]
     vram_experts: f64,
@@ -47,8 +74,12 @@ struct RunArgs {
     #[arg(long, value_name = "PATH|none")]
     experts_file: Option<String>,
     /// Leave the last N layers' weights on the SSD: released from RAM after every token. 0 = none.
-    #[arg(long, default_value_t = 0, value_name = "N")]
-    ssd: usize,
+    #[arg(long, value_name = "N")]
+    ssd: Option<usize>,
+    /// Run at the winner of this placement file (written by `lemur tune`).
+    /// Default: <model>.placement.json beside the model, when it exists.
+    #[arg(long, conflicts_with_all = ["vram", "ssd"])]
+    placement: Option<PathBuf>,
     /// Feed the prompt as-is, without the chat template.
     #[arg(long)]
     raw: bool,
@@ -70,11 +101,89 @@ struct RunArgs {
 }
 
 fn main() -> ExitCode {
-    let Cmd::Run(args) = Cli::parse().cmd;
-    if args.trace {
-        traced(&args)
-    } else {
-        run(&args)
+    match Cli::parse().cmd {
+        Cmd::Run(args) => {
+            let place = match placement(&args) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("lemur: {e}");
+                    return ExitCode::from(EXIT_BAD_PLACEMENT);
+                }
+            };
+            if args.trace {
+                traced(&args, place)
+            } else {
+                run(&args, place)
+            }
+        }
+        Cmd::Tune(args) => tune_cmd(&args),
+    }
+}
+
+/// The placement a run uses: its flags; else the placement file named, or the one beside the model;
+/// else CPU only.
+fn placement(a: &RunArgs) -> Result<tune::Placement, String> {
+    if a.vram.is_some() || a.ssd.is_some() {
+        return Ok(tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0) });
+    }
+    if let Some(p) = &a.placement {
+        return tune::read_winner(p);
+    }
+    match resolve(&a.model).map(|m| tune::default_path(&m)) {
+        Ok(p) if p.is_file() => tune::read_winner(&p),
+        _ => Ok(tune::Placement { vram: 0, ssd: 0 }),
+    }
+}
+
+fn tune_cmd(a: &TuneArgs) -> ExitCode {
+    let path = match resolve(&a.model) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_NO_MODEL);
+        }
+    };
+    let (n_layer, prompt_tokens) = match lemur::Model::open(&path) {
+        Ok(m) => (m.net.cfg.n_layer, m.tok.encode(&lemur::chat_prompt(&a.prompt)).len()),
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_BAD_MODEL);
+        }
+    };
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("lemur: cannot find my own binary to run the candidates: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    let args = tune::Args {
+        exe: &exe,
+        model: &path,
+        prompt: &a.prompt,
+        max_tokens: a.max_tokens,
+        reps: a.reps,
+        budget_mib: a.vram_budget.unwrap_or(f64::INFINITY),
+    };
+    eprintln!("lemur tune: {} placements × {} runs of {} tokens", tune::candidates(n_layer).len(), a.reps.max(1), a.max_tokens);
+    let ms = tune::measure(&args, n_layer, &mut |l| eprintln!("{l}"));
+    let (doc, winner) = tune::document(&args, prompt_tokens, n_layer, &ms);
+    print!("{}", tune::table(&doc));
+    let out = a.out.clone().unwrap_or_else(|| tune::default_path(&path));
+    let text = serde_json::to_string_pretty(&doc).expect("a placement document always serialises");
+    if let Err(e) = std::fs::write(&out, text + "\n") {
+        eprintln!("lemur: {}: {e}", out.display());
+        return ExitCode::from(EXIT_RUN_FAILED);
+    }
+    match winner {
+        Some(_) => {
+            println!(" saved → {}", out.display());
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("lemur: no placement fit the budget and answered as the CPU did; the table is saved in {}", out.display());
+            ExitCode::from(EXIT_BAD_PLACEMENT)
+        }
     }
 }
 
@@ -112,7 +221,7 @@ fn resolve(model: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn run(a: &RunArgs) -> ExitCode {
+fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     let path = match resolve(&a.model) {
         Ok(p) => p,
         Err(e) => {
@@ -127,11 +236,11 @@ fn run(a: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_BAD_MODEL);
         }
     };
-    if let Err(e) = model.place_on_ssd(a.ssd) {
+    if let Err(e) = model.place_on_ssd(place.ssd) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
-    if let Err(e) = model.place_in_vram(a.vram) {
+    if let Err(e) = model.place_in_vram(place.vram) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
     }
@@ -173,7 +282,7 @@ fn run(a: &RunArgs) -> ExitCode {
 }
 
 /// Re-run this binary, framed, under the witness.
-fn traced(a: &RunArgs) -> ExitCode {
+fn traced(a: &RunArgs, place: tune::Placement) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -194,9 +303,9 @@ fn traced(a: &RunArgs) -> ExitCode {
         .arg("--model")
         .arg(&model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
-        .args(["--vram", &a.vram.to_string()])
+        .args(["--vram", &place.vram.to_string()])
         .args(["--vram-experts", &a.vram_experts.to_string()])
-        .args(["--ssd", &a.ssd.to_string()]);
+        .args(["--ssd", &place.ssd.to_string()]);
     if a.raw {
         cmd.arg("--raw");
     }

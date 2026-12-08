@@ -67,7 +67,7 @@ fn a_person_splits_a_moe_qwen_between_vram_and_ram() {
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
-    let (cpu, cpu_text) = warm(&[], 32, "cpu");
+    let (cpu, cpu_text) = warm(&["--vram", "0"], 32, "cpu");
     let (split, split_text) = warm(&["--vram", "48"], 32, "split");
     assert_eq!(split_text, cpu_text, "the split answered differently from the CPU");
 
@@ -177,7 +177,7 @@ fn a_person_runs_a_moe_qwen_and_reads_which_experts_it_needed() {
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
         Command::new(lemur_bin())
-            .args(["run", "--model", "qwen3-30b-a3b", "--max-tokens", "16", "--trace", "--cold"])
+            .args(["run", "--model", "qwen3-30b-a3b", "--max-tokens", "16", "--trace", "--cold", "--vram", "0"])
             .args(["--prompt", "What is the capital of France? Answer in one short sentence."])
             .arg("--trace-out")
             .arg(&out_file),

@@ -140,6 +140,9 @@ pub struct Report {
 pub struct Vram {
     /// The most VRAM NVML reported for the process, over every GPU, at any reading.
     pub peak_process_bytes: u64,
+    /// The GPUs, by NVML index (the driver's PCI order, as nvidia-smi numbers them), on which NVML
+    /// saw the process hold memory at any reading. Empty for a run that never touched a GPU.
+    pub devices: Vec<u32>,
     pub readings: usize,
     /// NVML's figure between the first and last token frame, per token: what a token of context
     /// costs in VRAM, at the allocator's granularity.
@@ -157,18 +160,29 @@ impl NvmlProbe {
     }
 
     fn process_bytes(&self, pid: u32) -> u64 {
+        self.process_devices(pid).iter().map(|(_, b)| b).sum()
+    }
+
+    /// Per device the process appears on: (NVML index, bytes held).
+    fn process_devices(&self, pid: u32) -> Vec<(u32, u64)> {
         use nvml_wrapper::enums::device::UsedGpuMemory;
         let n = self.nvml.device_count().unwrap_or(0);
         (0..n)
-            .filter_map(|i| self.nvml.device_by_index(i).ok())
-            .filter_map(|d| d.running_compute_processes().ok())
-            .flatten()
-            .filter(|p| p.pid == pid)
-            .map(|p| match p.used_gpu_memory {
-                UsedGpuMemory::Used(b) => b,
-                UsedGpuMemory::Unavailable => 0,
+            .filter_map(|i| Some((i, self.nvml.device_by_index(i).ok()?.running_compute_processes().ok()?)))
+            .filter_map(|(i, ps)| {
+                let mine: Vec<_> = ps.into_iter().filter(|p| p.pid == pid).collect();
+                (!mine.is_empty()).then(|| {
+                    let b = mine
+                        .iter()
+                        .map(|p| match p.used_gpu_memory {
+                            UsedGpuMemory::Used(b) => b,
+                            UsedGpuMemory::Unavailable => 0,
+                        })
+                        .sum();
+                    (i, b)
+                })
             })
-            .sum()
+            .collect()
     }
 }
 
@@ -359,9 +373,15 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 take_sample(pid, &mut sample.lock().unwrap());
                 if let Some(probe) = nvml.as_ref() {
-                    let b = probe.process_bytes(pid);
+                    let on = probe.process_devices(pid);
                     if let Some(v) = vram.lock().unwrap().as_mut() {
-                        v.peak_process_bytes = v.peak_process_bytes.max(b);
+                        v.peak_process_bytes = v.peak_process_bytes.max(on.iter().map(|(_, b)| b).sum());
+                        for (i, _) in on {
+                            if !v.devices.contains(&i) {
+                                v.devices.push(i);
+                                v.devices.sort_unstable();
+                            }
+                        }
                         v.readings += 1;
                     }
                 }

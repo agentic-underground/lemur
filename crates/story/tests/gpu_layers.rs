@@ -57,7 +57,7 @@ fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
 
-    let (cpu, cpu_text) = traced(&[]);
+    let (cpu, cpu_text) = traced(&["--vram", "0"]);
     assert_eq!(n(&cpu, "/vram/peak_process_bytes"), 0.0, "the CPU run held VRAM: {cpu}");
 
     let (half, half_text) = traced(&["--vram", "14"]);

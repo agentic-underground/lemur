@@ -53,7 +53,7 @@ fn a_person_leaves_qwen3_layers_on_the_ssd_and_reads_the_price_per_token() {
         Ok(p) => p,
         Err(skip) => return println!("{skip}"),
     };
-    let ram = traced(&[], "ram");
+    let ram = traced(&["--vram", "0"], "ram");
     let ssd = traced(&["--ssd", "14"], "ssd");
 
     let want = layer_bytes_from(&path, 28 - 14) as f64;
