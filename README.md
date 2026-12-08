@@ -45,9 +45,10 @@ SSD.
 
 ## lemur next to llama.cpp, Ollama and LM Studio
 
-**On the GPU, lemur now decodes faster than llama.cpp and Ollama, both on a model that fits the card
-and on one three times bigger than it. On the CPU alone it is still the slowest of the three, and
-the numbers below say so.** llama.cpp is the engine that Ollama is
+**On the GPU, lemur now decodes faster than llama.cpp and Ollama on a model that fits the card, and
+faster than llama.cpp on one three times bigger than it. On the CPU alone, with llama.cpp and Ollama
+each at the fastest thread count we measured for it on the same machine, lemur is ahead of both.**
+llama.cpp is the engine that Ollama is
 built on (ggml), and LM Studio runs it on Windows and Linux. It has had years of kernel work, and
 it shows. Where lemur differs is in what it decides and what it tells you:
 
@@ -63,20 +64,28 @@ applied once, greedy decoding, 256 tokens, five runs each. The clock belongs to 
 timestamps the first and last chunk each runtime streams back. No runtime's own speed report is
 used. All three wrote the same opening sentence before their kernels' rounding sent them apart.
 
-| decode tok/s, median of 5 | all layers on the GPU, lemur at `3e9d9f6` | CPU only, lemur at `db87b73` |
+| decode tok/s, median of 5 | all layers on the GPU, lemur at `3e9d9f6` | CPU only, lemur at `78d67a8`, each rival at its fastest thread count |
 |---|---|---|
-| lemur | **372.2** | 69.6 |
-| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 63.6 |
-| Ollama 0.18.2 | 265.6 | **72.2** |
+| lemur | **372.2** | **78.7** (no flags: its default 10 threads) |
+| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 63.2 (`-t 8`) |
+| Ollama 0.18.2 | 265.6 | 76.2 (`num_thread 10`) |
 
-An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08, each runtime on its own default thread
-count (lemur's is one thread per CPU of the performance cores, 12 here), and each runtime's five
-texts byte-identical. Each column was measured in one session. The GPU column ran each runtime's
-five runs together, with load average under 2 before it. The CPU column ran five rounds, each
-running all three once in a rotated order, while the desktop carried its user's session: a browser
-and the compositor each used about a third of a core throughout, the same for all three runtimes.
-There lemur is 1.09× llama.cpp and 96% of Ollama. Every runtime gets one untimed run before each
-timed one. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
+An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08, and each runtime's five texts
+byte-identical. Each column was measured in one session. The GPU column ran each runtime's five
+runs together, each on its own default thread count, with load average under 2 before it.
+
+For the CPU column, llama.cpp and Ollama were first swept over thread counts on the same machine,
+three runs of 128 tokens at each, and each raced at its fastest: llama.cpp at `-t 8` (65.1, against
+63.4 at 6, 64.6 at 10 and 62.4 at 12), and Ollama at `num_thread 10` (77.9, against 72.9 at its
+default, 75.8 at 8 and 38.9 at 12). lemur ran with no flags. The race was five rounds, each running
+all three once in a rotated order, while the desktop carried its user's session: a load average of
+7 to 9, a browser and the compositor each using a quarter to a half of a core, and the disk under
+steady I/O pressure (`/proc/pressure/io`, full avg60, falling from about 40 to about 30 across the
+race, the same for all three runtimes). There lemur is 1.25× llama.cpp and 1.03× Ollama, and
+lemur's slowest round (78.1) beat Ollama's fastest (77.1). llama-server logged the 8 threads it ran
+with in every round. Ollama's thread count is set in its Modelfile and was not seen by our thread
+sampler; the sweep shows the setting changing its rate. [bench](docs/bench.md) has every round.
+Every runtime gets one untimed run before each timed one. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
 llama.cpp still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and
 `lemur-trace`'s clock, so their numbers differ a little from these.
@@ -130,7 +139,10 @@ the same text), took the 0.6B on the CPU from 56.2 to 64.5 tok/s (1.14×) and th
 13.2 (1.09×). Since `941d874`, on a hybrid chip with eight or more performance threads, the pool
 leaves one performance core to the machine: 10 threads of the desktop's 12. Measured with lemur's
 thread count set by hand, interleaved on the desktop while it carried its user's session, five runs
-each, 10 threads ran the 0.6B on the CPU at 70.9 tok/s against 68.4 at 12. A placement that is
+each, 10 threads ran the 0.6B on the CPU at 70.9 tok/s against 68.4 at 12. By `78d67a8`, which made
+78.7 in the race above, attention ran one task per shared key/value head, one table of rotary angles
+per token served every head of every layer, the activation and the greedy pick of the next token ran
+across the pool, and attention's score pass read keys stored eight positions to a block. A placement that is
 measured is only as good as the kernels it chooses
 between, so kernel variants are part of what `lemur tune` will search.
 
@@ -322,7 +334,8 @@ The weights are memory-mapped and read in place, so "where they live" is the ker
    every traced run, so the placement improves while the model is in use.
 2. **Kernels as candidates.** Matvec tile shapes and attention run lengths, compiled at run time by
    NVRTC and timed on your card. The fastest variant is saved alongside the placement.
-3. **Closing the gap on the CPU.** A faster CPU matvec, measured against the same harness.
+3. **Widening the lead on the CPU.** A faster CPU matvec and attention, measured against the same
+   harness.
 
 ## Acknowledgements
 

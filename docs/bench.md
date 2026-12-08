@@ -16,7 +16,57 @@ compare numbers only within a table.
 ## Head to head — `bench/headtohead.py`
 
 Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, greedy decoding,
-256 tokens, decode tok/s as the median of five runs, each runtime on its own default thread count.
+256 tokens, decode tok/s as the median of five runs, each runtime on its own default thread count
+unless the section says otherwise.
+
+### CPU only, each rival at its fastest thread count — lemur at `78d67a8`, the desktop, 2026-12-08
+
+llama.cpp is `llama-server` build `aa16847`, Ollama 0.18.2, the same versions as every table below.
+lemur ran with no flags, on its default pool: 10 threads of the desktop's 12 performance threads.
+
+**The sweep.** First, in the same session, llama.cpp and Ollama ran at each thread count below, three
+rounds of 128 tokens, every setting once a round, in an order rotated every round:
+
+| setting | three runs, tok/s | median |
+|---|---|---|
+| llama.cpp `-t 6` | 63.3 · 63.4 · 64.1 | 63.4 |
+| llama.cpp `-t 8` | 65.5 · 63.9 · 65.1 | **65.1** |
+| llama.cpp `-t 10` | 64.6 · 64.4 · 65.3 | 64.6 |
+| llama.cpp `-t 12` | 57.8 · 62.4 · 63.0 | 62.4 |
+| Ollama, its default | 73.6 · 72.2 · 72.9 | 72.9 |
+| Ollama `num_thread 8` | 76.7 · 75.4 · 75.8 | 75.8 |
+| Ollama `num_thread 10` | 75.7 · 78.0 · 77.9 | **77.9** |
+| Ollama `num_thread 12` | 64.1 · 38.9 · 38.2 | 38.9 |
+
+Ollama at 12 threads collapsed on this desktop in two of its three runs. Each runtime raced at its
+fastest setting.
+
+**The race.** Five rounds of 256 tokens, each running all three once, one untimed run and then one
+timed run each, in an order rotated every round. The last column is the disk's I/O pressure, the
+kernel's `/proc/pressure/io` full avg60, sampled every 2 s, at the round's start and end:
+
+| round | order | lemur | llama.cpp `-t 8` | Ollama `num_thread 10` | I/O pressure |
+|---|---|---|---|---|---|
+| 1 | lemur → llama.cpp → Ollama | 78.8 | 62.7 | 77.1 | 39.9 → 37.5 |
+| 2 | llama.cpp → Ollama → lemur | 78.1 | 64.1 | 75.6 | 37.5 → 34.7 |
+| 3 | Ollama → lemur → llama.cpp | 78.6 | 62.8 | 76.2 | 34.7 → 32.5 |
+| 4 | lemur → llama.cpp → Ollama | 79.1 | 63.2 | 75.6 | 32.5 → 30.8 |
+| 5 | llama.cpp → Ollama → lemur | 78.7 | 63.4 | 76.4 | 30.8 → 29.7 |
+| **median** | | **78.7** | 63.2 | 76.2 | |
+
+lemur is 1.25× llama.cpp and 1.03× Ollama, and its slowest round (78.1) beat Ollama's fastest
+(77.1). No runtime's five rounds spread more than 2.1%. Each runtime's five texts are
+byte-identical.
+
+The desktop was carrying its user's session. Through the race the load average was 7.4 to 9.2, a
+browser used 25 to 50% of a core and the compositor 24 to 44%, and the disk was under steady I/O
+pressure that fell from about 40 to about 30 while every runtime ran under each part of it.
+
+What ran at what thread count: llama-server logged `n_threads = 8` in all five rounds, and a
+sampler of each runtime's busy threads, once a second, saw lemur at 10 and llama-server at 8.
+Ollama's thread count is set in its Modelfile and was not seen by the sampler, which mostly caught
+its server loading or idle; what shows the setting takes effect is the sweep, where it changes
+Ollama's rate.
 
 ### CPU only, interleaved — lemur at `db87b73`, the desktop, 2026-12-08
 

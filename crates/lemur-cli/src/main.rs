@@ -108,7 +108,7 @@ struct RunArgs {
 fn main() -> ExitCode {
     match Cli::parse().cmd {
         Cmd::Run(args) => {
-            let place = match placement(&args) {
+            let (place, from) = match placement(&args) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("lemur: {e}");
@@ -121,7 +121,9 @@ fn main() -> ExitCode {
                 std::env::set_var("RAYON_NUM_THREADS", place.threads.to_string());
             }
             if args.trace {
-                traced(&args, place)
+                // A flag that changes what runs makes it another placement than the file's row.
+                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head);
+                traced(&args, place, learns.as_deref())
             } else {
                 run(&args, place)
             }
@@ -130,20 +132,21 @@ fn main() -> ExitCode {
     }
 }
 
-/// The placement a run uses: its flags; else the placement file named, or the one beside the model;
-/// else CPU only.
-fn placement(a: &RunArgs) -> Result<tune::Placement, String> {
-    let place = if a.vram.is_some() || a.ssd.is_some() {
-        tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), experts_gib: 0, threads: 0 }
-    } else if let Some(p) = &a.placement {
-        tune::read_winner(p)?
-    } else {
-        match resolve(&a.model).map(|m| tune::default_path(&m)) {
-            Ok(p) if p.is_file() => tune::read_winner(&p)?,
-            _ => tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 },
-        }
+/// The placement a run uses, and the placement file it came from: its flags; else the placement file
+/// named, or the one beside the model; else CPU only.
+fn placement(a: &RunArgs) -> Result<(tune::Placement, Option<PathBuf>), String> {
+    let cpu = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
+    if a.vram.is_some() || a.ssd.is_some() {
+        return Ok((tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), ..cpu }, None));
+    }
+    let file = match &a.placement {
+        Some(p) => Some(p.clone()),
+        None => resolve(&a.model).map(|m| tune::default_path(&m)).ok().filter(|p| p.is_file()),
     };
-    Ok(place)
+    match file {
+        Some(p) => Ok((tune::read_winner(&p)?, Some(p))),
+        None => Ok((cpu, None)),
+    }
 }
 
 /// The expert budget a run uses, in GiB: the flag's, else its placement's.
@@ -334,7 +337,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
 }
 
 /// Re-run this binary, framed, under the witness.
-fn traced(a: &RunArgs, place: tune::Placement) -> ExitCode {
+fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -383,11 +386,20 @@ fn traced(a: &RunArgs, place: tune::Placement) -> ExitCode {
         }
     };
     eprint!("{}", lemur_trace::render(&report));
+    let json = serde_json_string(&report);
     if let Some(p) = &a.trace_out {
-        let json = serde_json_string(&report);
-        if let Err(e) = std::fs::write(p, json) {
+        if let Err(e) = std::fs::write(p, &json) {
             eprintln!("lemur-trace: {}: {e}", p.display());
             return ExitCode::from(EXIT_TRACE_FAILED);
+        }
+    }
+    // A run that finished teaches the placement file it ran from what its witness measured.
+    if let (Some(file), Some(0)) = (learns, report.exit_code) {
+        let learned = serde_json::from_str(&json).map_err(|e| e.to_string()).and_then(|r| tune::learn(file, place, &r));
+        match learned {
+            Ok(true) => eprintln!("lemur: added this run to {}", file.display()),
+            Ok(false) => {}
+            Err(e) => eprintln!("lemur: the placement file did not learn this run: {e}"),
         }
     }
     ExitCode::from(report.exit_code.unwrap_or(EXIT_RUN_FAILED as i32) as u8)

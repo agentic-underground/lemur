@@ -661,21 +661,74 @@ pub fn default_path(model: &Path) -> PathBuf {
     model.with_extension("placement.json")
 }
 
-/// The winner's placement, read back from a placement file.
-pub fn read_winner(path: &Path) -> Result<Placement, String> {
-    let doc: Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let w = doc["winner"].as_u64().ok_or_else(|| format!("{}: no placement won", path.display()))? as usize;
-    let c = &doc["candidates"][w];
-    let layers: Vec<&str> = c["layers"]
-        .as_array()
-        .ok_or_else(|| format!("{}: the winner has no layers", path.display()))?
-        .iter()
-        .map(|l| l.as_str().unwrap_or(""))
-        .collect();
+fn read_doc(path: &Path) -> Result<Value, String> {
+    serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The placement one row of a placement file describes.
+fn row_placement(c: &Value) -> Result<Placement, String> {
+    let layers: Vec<&str> = c["layers"].as_array().ok_or("a candidate has no layers")?.iter().map(|l| l.as_str().unwrap_or("")).collect();
     let experts_gib = c.pointer("/experts/vram_gib").and_then(Value::as_u64).unwrap_or(0) as u32;
     let threads = c["threads"].as_u64().unwrap_or(0) as usize;
     Ok(Placement { experts_gib, threads, ..Placement::from_layers(&layers)? })
+}
+
+/// The winner's placement, read back from a placement file.
+pub fn read_winner(path: &Path) -> Result<Placement, String> {
+    let doc = read_doc(path)?;
+    let w = doc["winner"].as_u64().ok_or_else(|| format!("{}: no placement won", path.display()))? as usize;
+    row_placement(&doc["candidates"][w]).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// What a traced run from a placement file teaches it: the run's decode rate, from its witness,
+/// joins the row of the placement it ran as `use_tok_s`, and every verdict, the winner and the
+/// fastest are judged again on tune's runs and use's runs together, by the rule tune judged them.
+/// A file measured by other code learns nothing: its rows and this run did not run the same code.
+/// Returns whether the file changed. Written whole to a sibling file and renamed over the original.
+pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String> {
+    let mut doc = read_doc(path)?;
+    if doc["lemur_sha"] != env!("LEMUR_SHA") {
+        return Ok(false);
+    }
+    let rate = report.pointer("/tokens/decode_tokens_per_s").and_then(Value::as_f64).filter(|r| *r > 0.0);
+    let (Some(rate), Some(cands)) = (rate, doc["candidates"].as_array_mut()) else { return Ok(false) };
+    let Some(row) = cands.iter_mut().find(|c| row_placement(c).is_ok_and(|p| p == ran)) else { return Ok(false) };
+    let mut used: Vec<Value> = row.pointer("/use_tok_s/runs").and_then(Value::as_array).cloned().unwrap_or_default();
+    used.push(json!(rate));
+    row["use_tok_s"] = json!({"runs": used});
+    let ms: Vec<Measured> = cands
+        .iter()
+        .map(|c| {
+            let floats = |k: &str| -> Vec<f64> { c.pointer(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect() };
+            Measured {
+                placement: row_placement(c).unwrap_or(Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 }),
+                ran: c["verdict"] != "failed",
+                rates: [floats("/decode_tok_s/runs"), floats("/use_tok_s/runs")].concat(),
+                first_token_s: 0.0,
+                peak_vram_mib: num(c, "/peak_vram_mib"),
+                ssd_mib_per_token: 0.0,
+                answer_matches_reference: c["answer_matches_reference"] == true,
+                gpus_used: vec![],
+                first_run_tok_s: None,
+                positions: vec![],
+                foreign_cpu_cores: num(c, "/host/foreign_cpu_cores"),
+                card: CardState::default(),
+                cpu_threads: None,
+            }
+        })
+        .collect();
+    let budget = doc["vram_budget_mib"].as_f64().unwrap_or(f64::INFINITY);
+    let (verdicts, winner) = verdicts(&ms, budget);
+    for (c, v) in doc["candidates"].as_array_mut().into_iter().flatten().zip(&verdicts) {
+        c["verdict"] = json!(v);
+    }
+    doc["winner"] = json!(winner);
+    doc["fastest"] = json!(fastest(&ms, &verdicts));
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+    let tmp = path.with_extension(format!("learn-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -719,6 +772,43 @@ mod tests {
         let small: Vec<usize> = with_pool_neighbours(candidates(28), false, 2, 3).iter().filter(|p| p.threads > 0).map(|p| p.threads).collect();
         assert_eq!(small, vec![1, 3, 1, 3]);
         assert_eq!(with_pool_neighbours(candidates(28), false, 1, 1), candidates(28), "one thread has no neighbours");
+    }
+
+    #[test]
+    fn a_run_in_use_joins_its_row_and_the_winner_is_judged_again() {
+        let dir = std::env::temp_dir().join(format!("lemur-learn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("placement.json");
+        let row = |layers: Vec<&str>, runs: [f64; 2], mib: f64| {
+            json!({"layers": layers, "threads": null, "decode_tok_s": {"runs": runs}, "peak_vram_mib": mib,
+                   "answer_matches_reference": true, "host": {"foreign_cpu_cores": 0.0}, "verdict": "ok"})
+        };
+        // Tune measured the CPU a little slower than one layer on the card, so the card won.
+        let doc = |sha: &str| {
+            json!({"lemur_sha": sha, "vram_budget_mib": null, "winner": 1, "fastest": 1,
+                   "candidates": [row(vec!["ram", "ram"], [10.0, 10.0], 0.0), row(vec!["vram", "ram"], [10.5, 10.5], 400.0)]})
+        };
+        let cpu = Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
+        let trace = |rate: f64| json!({"tokens": {"decode_tokens_per_s": rate}});
+        std::fs::write(&path, doc(env!("LEMUR_SHA")).to_string()).unwrap();
+
+        // In use the CPU decoded at 12: it reaches the card's slowest run and holds no VRAM, so it wins.
+        assert_eq!(learn(&path, cpu, &trace(12.0)), Ok(true));
+        assert_eq!(learn(&path, cpu, &trace(11.0)), Ok(true));
+        let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["candidates"][0]["use_tok_s"]["runs"], json!([12.0, 11.0]), "each run joins the row it ran");
+        assert_eq!(v["candidates"][0]["decode_tok_s"]["runs"], json!([10.0, 10.0]), "tune's own runs are kept as tune measured them");
+        assert_eq!((v["winner"].clone(), v["candidates"][0]["verdict"].clone(), v["candidates"][1]["verdict"].clone()), (json!(0), json!("winner"), json!("ok")));
+
+        // A placement the file has no row for, and a run that decoded nothing, teach it nothing.
+        assert_eq!(learn(&path, Placement { vram: 2, ..cpu }, &trace(50.0)), Ok(false));
+        assert_eq!(learn(&path, cpu, &json!({"tokens": {}})), Ok(false));
+        // A file another build measured is not this build's to judge: it is left byte for byte.
+        let other = doc("0000000").to_string();
+        std::fs::write(&path, &other).unwrap();
+        assert_eq!(learn(&path, cpu, &trace(12.0)), Ok(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

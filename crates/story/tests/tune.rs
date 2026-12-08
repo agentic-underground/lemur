@@ -65,7 +65,7 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
         Command::new(lemur_bin())
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .env("CUDA_VISIBLE_DEVICES", &card)
-            .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "32", "--reps", "2"])
+            .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "20", "--reps", "2"])
             .args(["--vram-budget", &BUDGET_MIB.to_string()])
             .arg("--out")
             .arg(&placement),
@@ -114,13 +114,20 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     }
     assert!(!positions(&cands[0]).contains(&0), "the CPU row was measured first in a scored round: {}", cands[0]);
 
-    // A placement that works on the CPU is measured at more than one CPU pool size, and each row
-    // carries the pool size its runs' traces report, so a thread count is the witness's, not tune's.
+    // The CPU placement is measured at the runtime's default pool and two threads either side of it,
+    // and each row carries the pool size its runs' traces report, so a thread count is the witness's,
+    // not tune's: three rows, three counts, the default's between its twins.
     let all_ram = |c: &&serde_json::Value| c["layers"].as_array().unwrap().iter().all(|l| l == "ram");
-    let mut pools: Vec<u64> = cands.iter().filter(all_ram).map(|c| c["cpu_threads"].as_u64().unwrap_or_else(|| panic!("no cpu_threads: {c}"))).collect();
-    pools.sort_unstable();
-    pools.dedup();
-    assert!(pools.len() >= 2 && pools[0] >= 1, "the CPU placement was measured at one pool size only: {pools:?}");
+    let rows: Vec<(Option<u64>, u64)> = cands
+        .iter()
+        .filter(all_ram)
+        .map(|c| (c["threads"].as_u64(), c["cpu_threads"].as_u64().unwrap_or_else(|| panic!("no cpu_threads: {c}"))))
+        .collect();
+    assert_eq!(rows.len(), 3, "the CPU placement and its two pool twins: {rows:?}");
+    let default = rows.iter().find(|r| r.0.is_none()).unwrap_or_else(|| panic!("no row at the default pool: {rows:?}")).1;
+    let mut twins: Vec<u64> = rows.iter().filter_map(|r| r.0.map(|_| r.1)).collect();
+    twins.sort_unstable();
+    assert!(twins.len() == 2 && twins[0] < default && default < twins[1], "the witness did not see two fewer and two more threads than the default: {rows:?}");
 
     // All layers in VRAM cannot fit 700 MiB, and the table says so rather than hiding it.
     let all = cands.iter().find(|c| c["layers"].as_array().unwrap().iter().all(|l| l == "vram")).expect("an all-VRAM candidate");
@@ -173,6 +180,28 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
     println!("tune winner {} · run with no flags held {held:.0} MiB", w["flags"]);
     assert!(held > 0.0 && held <= BUDGET_MIB, "a run from the placement file held {held} MiB: {r}");
+
+    // A traced run from the file adds what its witness measured to the row it ran, so the file keeps
+    // learning in use: the winner's row holds the run's rate, the trace's own number, while the file
+    // stays publishable and still names a winner. Runs adding up, and the winner judged again on them,
+    // is arithmetic: the unit test in tune.rs.
+    let winner = v["winner"].as_u64().unwrap() as usize;
+    let seen = vec![n(&r, "/tokens/decode_tokens_per_s")];
+    let text = std::fs::read_to_string(&placement).expect("placement file");
+    for leak in [".local", "/home/", "/media/", "/tmp/"] {
+        assert!(!text.contains(leak), "the learning placement file names {leak:?}:\n{text}");
+    }
+    let v2: serde_json::Value = serde_json::from_str(&text).expect("placement json");
+    let used: Vec<f64> = v2["candidates"][winner]["use_tok_s"]["runs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the row that ran records no runs from use: {}", v2["candidates"][winner]))
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect();
+    assert_eq!(used, seen, "the runs from use are not the traces' own rates: {}", v2["candidates"][winner]);
+    assert!(seen.iter().all(|&s| s > 0.0), "a traced run decoded nothing: {seen:?}");
+    let w2 = v2["winner"].as_u64().expect("the file lost its winner") as usize;
+    assert_eq!(v2["candidates"][w2]["verdict"], "winner", "{v2}");
 }
 
 /// Another run holds the model (a story, `just ab`, a tune in another lane): tune waits for it, says

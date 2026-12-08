@@ -168,7 +168,7 @@ impl Qwen3 {
         let kv = self.cfg.n_kv * self.cfg.head_dim;
         let cap = cap.min(self.cfg.ctx_max);
         Session {
-            k: (0..self.cfg.n_layer).map(|_| vec![0.0; cap * kv]).collect(),
+            k: (0..self.cfg.n_layer).map(|_| vec![0.0; k_cache_len(cap, kv)]).collect(),
             v: (0..self.cfg.n_layer).map(|_| vec![0.0; cap * kv]).collect(),
             pos: 0,
             cap,
@@ -228,6 +228,7 @@ impl Qwen3 {
             }
         }
 
+        let rope = rope_table(hd, pos, c.rope_theta);
         for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
             rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
             matvec_group(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
@@ -235,39 +236,16 @@ impl Qwen3 {
             let kn = vec_of(file, l.k_norm);
             for hq in q.chunks_exact_mut(hd) {
                 rmsnorm_inplace(hq, &qn, c.eps);
-                rope_neox(hq, pos, c.rope_theta);
+                rope_apply(hq, &rope);
             }
             for hk in k.chunks_exact_mut(hd) {
                 rmsnorm_inplace(hk, &kn, c.eps);
-                rope_neox(hk, pos, c.rope_theta);
+                rope_apply(hk, &rope);
             }
-            s.k[li][pos * kvd..(pos + 1) * kvd].copy_from_slice(&k);
+            k_put(&mut s.k[li], pos, &k);
             s.v[li][pos * kvd..(pos + 1) * kvd].copy_from_slice(&v);
 
-            let (kc, vc) = (&s.k[li], &s.v[li]);
-            let scale = 1.0 / (hd as f32).sqrt();
-            let head_out = |head: usize, out: &mut [f32]| {
-                let kvh = head / (nh / nkv);
-                let qh = &q[head * hd..(head + 1) * hd];
-                let mut sc: Vec<f32> = (0..=pos)
-                    .map(|t| {
-                        let kt = &kc[t * kvd + kvh * hd..t * kvd + (kvh + 1) * hd];
-                        qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * scale
-                    })
-                    .collect();
-                softmax(&mut sc);
-                out.fill(0.0);
-                for (t, w) in sc.iter().enumerate() {
-                    let vt = &vc[t * kvd + kvh * hd..t * kvd + (kvh + 1) * hd];
-                    for (o, vv) in out.iter_mut().zip(vt) {
-                        *o += w * vv;
-                    }
-                }
-            };
-            match crate::threads::active_team() {
-                Some(team) => team.for_each_chunk(&mut att, hd, head_out),
-                None => att.par_chunks_mut(hd).enumerate().for_each(|(head, out)| head_out(head, out)),
-            }
+            attention(&q, &s.k[li], &s.v[li], pos, Heads { hd, nh, nkv }, &mut att, crate::threads::active_team());
             mv(l.o, &att, &mut h)?;
             for (a, b) in x.iter_mut().zip(&h) {
                 *a += b;
@@ -276,9 +254,7 @@ impl Qwen3 {
             rmsnorm(&mut h, &x, &vec_of(file, l.ffn_norm), c.eps);
             let swiglu = |[gm, um, dm]: [Mat; 3], h: &[f32], g: &mut [f32], up: &mut [f32], out: &mut [f32]| {
                 matvec_group(file, &mut [(gm, h, &mut *g), (um, h, &mut *up)]);
-                for (a, b) in g.iter_mut().zip(up.iter()) {
-                    *a = *a / (1.0 + (-*a).exp()) * b;
-                }
+                silu_mul_on(g, up, crate::threads::active_team());
                 matvec(file, dm, g, out);
             };
             match &l.ffn {
@@ -308,7 +284,7 @@ impl Qwen3 {
         let mut logits = vec![0.0f32; self.lm_head.rows];
         mv(self.lm_head, &h, &mut logits)?;
         s.pos += 1;
-        Ok(argmax(&logits))
+        Ok(argmax_on(&logits, crate::threads::active_team()))
     }
 }
 
@@ -452,13 +428,100 @@ fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 
 /// NeoX rotation: element i pairs with i + d/2.
 pub fn rope_neox(x: &mut [f32], pos: usize, theta: f32) {
+    rope_apply(x, &rope_table(x.len(), pos, theta));
+}
+
+/// The (sin, cos) of each rotated pair of a head of `hd` at `pos`: the same for every head of every
+/// layer at that position, so one table serves the whole token.
+pub fn rope_table(hd: usize, pos: usize, theta: f32) -> Vec<(f32, f32)> {
+    (0..hd / 2)
+        .map(|i| {
+            let freq = theta.powf(-((2 * i) as f32) / hd as f32);
+            (pos as f32 * freq).sin_cos()
+        })
+        .collect()
+}
+
+/// Rotate a head's pairs `(x[i], x[i + half])` by the angles of `table`.
+pub fn rope_apply(x: &mut [f32], table: &[(f32, f32)]) {
     let half = x.len() / 2;
-    for i in 0..half {
-        let freq = theta.powf(-((2 * i) as f32) / x.len() as f32);
-        let (sin, cos) = (pos as f32 * freq).sin_cos();
+    for (i, &(sin, cos)) in table.iter().enumerate().take(half) {
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * cos - b * sin;
         x[i + half] = a * sin + b * cos;
+    }
+}
+
+/// Attention's head shape: `nh` query heads of `hd`, sharing `nkv` key/value heads.
+#[derive(Clone, Copy)]
+pub(crate) struct Heads {
+    pub hd: usize,
+    pub nh: usize,
+    pub nkv: usize,
+}
+
+/// Positions per block of the key cache: their scores are computed together, one lane each.
+const STEPS: usize = 8;
+
+/// Floats in a key cache of `cap` positions of `kvd` keys: whole blocks of STEPS positions.
+pub(crate) fn k_cache_len(cap: usize, kvd: usize) -> usize {
+    cap.div_ceil(STEPS) * STEPS * kvd
+}
+
+/// Store position `pos`'s keys `k` (`nkv * hd`) into the key cache `kc`, in the layout `attention`
+/// reads: blocks of STEPS positions, and inside a block key element `e` of every position side by
+/// side, at `block * kvd * STEPS + e * STEPS + pos % STEPS`. A score pass then reads one contiguous
+/// row of STEPS floats per key element, one lane per position.
+pub(crate) fn k_put(kc: &mut [f32], pos: usize, k: &[f32]) {
+    let block = &mut kc[pos / STEPS * k.len() * STEPS..(pos / STEPS + 1) * k.len() * STEPS];
+    for (e, &v) in k.iter().enumerate() {
+        block[e * STEPS + pos % STEPS] = v;
+    }
+}
+
+/// One decode step's attention over positions `0..=pos` of the cache `kc`/`vc` (`nkv * hd` per
+/// position; `kc` in `k_put`'s blocks), into `att` (`nh * hd`). One task per key/value head serves
+/// every query head that shares it. Each score is the same left-to-right sum, scaled, softmax and
+/// weighted sum as one head at a time, so the result is bit-identical to it; a block's STEPS scores
+/// are one lane each of the same multiply-adds, which is what lets them run as one vector.
+pub(crate) fn attention(q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+    let Heads { hd, nh, nkv } = s;
+    let (grp, kvd, n) = (nh / nkv, nkv * hd, pos + 1);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let group = |kvh: usize, out: &mut [f32]| {
+        let block_at = |t0: usize| {
+            let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
+            &kc[b..b + hd * STEPS]
+        };
+        let v_at = |t: usize| &vc[t * kvd + kvh * hd..t * kvd + (kvh + 1) * hd];
+        let mut sc = vec![0.0f32; n];
+        for (h, out) in out.chunks_exact_mut(hd).enumerate() {
+            let qh = &q[(kvh * grp + h) * hd..(kvh * grp + h + 1) * hd];
+            for t0 in (0..n).step_by(STEPS) {
+                let block = block_at(t0);
+                let mut acc = [-0.0f32; STEPS];
+                for (a, ks) in qh.iter().zip(block.chunks_exact(STEPS)) {
+                    for j in 0..STEPS {
+                        acc[j] += a * ks[j];
+                    }
+                }
+                // Lanes past `pos` hold another position's keys or none; they are not scores.
+                for (slot, a) in sc[t0..].iter_mut().zip(acc) {
+                    *slot = a * scale;
+                }
+            }
+            softmax(&mut sc);
+            out.fill(0.0);
+            for (t, w) in sc.iter().enumerate() {
+                for (o, vv) in out.iter_mut().zip(v_at(t)) {
+                    *o += w * vv;
+                }
+            }
+        }
+    };
+    match team {
+        Some(team) => team.for_each_chunk(att, grp * hd, group),
+        None => att.par_chunks_mut(grp * hd).enumerate().for_each(|(kvh, out)| group(kvh, out)),
     }
 }
 
@@ -485,7 +548,52 @@ pub fn route(score: &mut [f32], k: usize) -> Vec<(usize, f32)> {
 }
 
 pub fn argmax(x: &[f32]) -> u32 {
-    x.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0 as u32
+    best_of(x, 0).0 as u32
+}
+
+/// The first index of the largest of `x` (offset by `base`) and its value; NaN is never chosen,
+/// and `(base, -inf)` when nothing exceeds -inf.
+fn best_of(x: &[f32], base: usize) -> (usize, f32) {
+    x.iter().enumerate().fold((base, f32::NEG_INFINITY), |b, (i, &v)| if v > b.1 { (base + i, v) } else { b })
+}
+
+/// Logits per share of a parallel argmax: a share is a few cache lines' worth of work per thread.
+const ARGMAX_SHARE: usize = 8192;
+
+/// `argmax`, its shares scanned in parallel. The shares are joined in order and a later share wins
+/// only with a strictly larger value, so the first index of the maximum still wins: the same token.
+pub(crate) fn argmax_on(x: &[f32], team: Option<&Team>) -> u32 {
+    let shares = x.len().div_ceil(ARGMAX_SHARE).max(1);
+    let best: Vec<std::sync::Mutex<(usize, f32)>> = (0..shares).map(|_| std::sync::Mutex::new((0, f32::NEG_INFINITY))).collect();
+    let scan = |s: usize| {
+        let from = s * ARGMAX_SHARE;
+        let b = best_of(&x[from..(from + ARGMAX_SHARE).min(x.len())], from);
+        *best[s].lock().unwrap_or_else(|p| p.into_inner()) = b;
+    };
+    match team {
+        Some(team) => team.run(shares, &scan),
+        None => (0..shares).into_par_iter().for_each(scan),
+    }
+    let join = |b: (usize, f32), s: &std::sync::Mutex<(usize, f32)>| {
+        let c = *s.lock().unwrap_or_else(|p| p.into_inner());
+        if c.1 > b.1 { c } else { b }
+    };
+    best.iter().fold((0, f32::NEG_INFINITY), join).0 as u32
+}
+
+/// `g[i] = silu(g[i]) * up[i]`, in shares across the team: each element is the same expression the
+/// serial loop computes, so the result is bit-identical.
+pub(crate) fn silu_mul_on(g: &mut [f32], up: &[f32], team: Option<&Team>) {
+    const SHARE: usize = 256;
+    let one = |s: usize, gs: &mut [f32]| {
+        for (a, b) in gs.iter_mut().zip(&up[s * SHARE..]) {
+            *a = *a / (1.0 + (-*a).exp()) * b;
+        }
+    };
+    match team {
+        Some(team) => team.for_each_chunk(g, SHARE, one),
+        None => g.par_chunks_mut(SHARE).enumerate().for_each(|(s, gs)| one(s, gs)),
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +612,140 @@ mod tests {
         // the first pair rotates by exactly pos radians (freq 1)
         let (s, c) = 7f32.sin_cos();
         assert!((x[0] - (1.0 * c - 5.0 * s)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_parallel_argmax_picks_the_first_of_equal_maxima_across_shares() {
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        let n = 3 * ARGMAX_SHARE + 5;
+        let cases: Vec<(&str, Vec<f32>, u32)> = vec![
+            {
+                // Equal maxima at the end of share 0, the start of share 1 and inside share 2.
+                let mut x = vec![0.0f32; n];
+                for i in [ARGMAX_SHARE - 1, ARGMAX_SHARE, 2 * ARGMAX_SHARE + 7] {
+                    x[i] = 7.0;
+                }
+                ("ties across shares", x, (ARGMAX_SHARE - 1) as u32)
+            },
+            {
+                // Equal maxima only in the last two shares: the earlier of them wins.
+                let mut x = vec![-1.0f32; n];
+                x[2 * ARGMAX_SHARE + 3] = 2.0;
+                x[3 * ARGMAX_SHARE + 1] = 2.0;
+                ("ties in later shares", x, (2 * ARGMAX_SHARE + 3) as u32)
+            },
+            {
+                let mut x = vec![f32::NAN; n];
+                x[ARGMAX_SHARE + 9] = -3.0;
+                ("NaN is never chosen", x, (ARGMAX_SHARE + 9) as u32)
+            },
+            ("nothing above -inf", vec![f32::NEG_INFINITY; n], 0),
+            ("all NaN", vec![f32::NAN; n], 0),
+        ];
+        for (what, x, want) in &cases {
+            assert_eq!(argmax(x), *want, "{what}: the serial argmax");
+            for (how, t) in [("the pool", None), ("a team", Some(&team))] {
+                assert_eq!(argmax_on(x, t), *want, "{what}: on {how}");
+            }
+        }
+    }
+
+    #[test]
+    fn silu_times_up_in_shares_is_bit_identical_to_the_serial_loop() {
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        for n in [3072, 3000, 7] {
+            let g0: Vec<f32> = (0..n).map(|i| ((i * 7919) % 2001) as f32 / 200.0 - 5.0).collect();
+            let up: Vec<f32> = (0..n).map(|i| ((i * 104729) % 1999) as f32 / 1000.0 - 1.0).collect();
+            let mut want = g0.clone();
+            for (a, b) in want.iter_mut().zip(&up) {
+                *a = *a / (1.0 + (-*a).exp()) * b;
+            }
+            for (how, t) in [("the pool", None), ("a team", Some(&team))] {
+                let mut g = g0.clone();
+                silu_mul_on(&mut g, &up, t);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert!(bits(&g) == bits(&want), "{n} elements on {how}: not bit-identical");
+            }
+        }
+    }
+
+    #[test]
+    fn one_rope_table_per_token_is_bit_identical_to_the_angles_computed_per_head() {
+        // The angles computed inside the rotation, pair by pair, as each head once did.
+        let per_head = |x: &mut [f32], pos: usize, theta: f32| {
+            let half = x.len() / 2;
+            for i in 0..half {
+                let freq = theta.powf(-((2 * i) as f32) / x.len() as f32);
+                let (sin, cos) = (pos as f32 * freq).sin_cos();
+                let (a, b) = (x[i], x[i + half]);
+                x[i] = a * cos - b * sin;
+                x[i + half] = a * sin + b * cos;
+            }
+        };
+        let heads: Vec<f32> = (0..24 * 128).map(|i| ((i * 7919) % 1000) as f32 / 500.0 - 1.0).collect();
+        for pos in [0, 1, 2, 17, 255, 4095, 40959] {
+            let table = rope_table(128, pos, 1e6);
+            let (mut want, mut got) = (heads.clone(), heads.clone());
+            for (w, g) in want.chunks_exact_mut(128).zip(got.chunks_exact_mut(128)) {
+                per_head(w, pos, 1e6);
+                rope_apply(g, &table);
+            }
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&got) == bits(&want), "the table at pos {pos} is not bit-identical to the per-head angles");
+        }
+    }
+
+    #[test]
+    fn attention_by_shared_head_is_bit_identical_to_one_query_head_at_a_time() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        // One query head at a time: each scores every position, softmax, weighted sum of values.
+        let one_head = |q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads| {
+            let (kvd, scale) = (s.nkv * s.hd, 1.0 / (s.hd as f32).sqrt());
+            let mut att = vec![0.0f32; s.nh * s.hd];
+            for (head, out) in att.chunks_exact_mut(s.hd).enumerate() {
+                let kvh = head / (s.nh / s.nkv);
+                let qh = &q[head * s.hd..(head + 1) * s.hd];
+                let mut sc: Vec<f32> = (0..=pos)
+                    .map(|t| qh.iter().zip(&kc[t * kvd + kvh * s.hd..]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .collect();
+                softmax(&mut sc);
+                for (t, w) in sc.iter().enumerate() {
+                    for (o, vv) in out.iter_mut().zip(&vc[t * kvd + kvh * s.hd..]) {
+                        *o += w * vv;
+                    }
+                }
+            }
+            att
+        };
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        // The 0.6B's shape (2 query heads per key/value head) and the 30B's (8 per head).
+        // A long context too: 4095 positions, where a person generating at length spends most of a token.
+        for (s, cap) in [(Heads { hd: 128, nh: 16, nkv: 8 }, 4096), (Heads { hd: 128, nh: 32, nkv: 4 }, 200)] {
+            let kvd = s.nkv * s.hd;
+            let flat: Vec<f32> = (0..cap * kvd).map(|_| rnd()).collect();
+            let vc: Vec<f32> = (0..cap * kvd).map(|_| rnd()).collect();
+            // The cache attention reads, filled the way the decode fills it.
+            let mut kc = vec![0.0f32; k_cache_len(cap, kvd)];
+            for (t, k) in flat.chunks_exact(kvd).enumerate() {
+                k_put(&mut kc, t, k);
+            }
+            for pos in [0, 1, 7, 8, 9, 63, 199, 4095].into_iter().filter(|&p| p < cap) {
+                let q: Vec<f32> = (0..s.nh * s.hd).map(|_| rnd()).collect();
+                let want: Vec<u32> = one_head(&q, &flat, &vc, pos, s).iter().map(|x| x.to_bits()).collect();
+                for (how, t) in [("the pool", None), ("a team", Some(&team))] {
+                    let mut att = vec![f32::NAN; s.nh * s.hd];
+                    attention(&q, &kc, &vc, pos, s, &mut att, t);
+                    let got: Vec<u32> = att.iter().map(|x| x.to_bits()).collect();
+                    assert!(got == want, "{} query heads on {} at pos {pos}, on {how}: not bit-identical", s.nh, s.nkv);
+                }
+            }
+        }
     }
 
     #[test]
