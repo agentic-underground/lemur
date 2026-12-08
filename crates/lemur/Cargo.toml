@@ -1,0 +1,12 @@
+[package]
+name = "lemur"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+description = "An LLM runtime that places every tensor on purpose: GGUF, Qwen, CPU reference path"
+
+[dependencies]
+memmap2 = "0.9"
+half = "2"
+rayon = "1"
+fancy-regex = "0.14"

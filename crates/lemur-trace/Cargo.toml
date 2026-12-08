@@ -1,0 +1,11 @@
+[package]
+name = "lemur-trace"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+description = "The witness: what the kernel says a lemur run did — timing from the stream, residency from /proc"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true

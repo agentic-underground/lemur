@@ -1,0 +1,14 @@
+[package]
+name = "lemur-cli"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "lemur"
+path = "src/main.rs"
+
+[dependencies]
+lemur.workspace = true
+lemur-trace.workspace = true
+clap = { version = "4", features = ["derive"] }

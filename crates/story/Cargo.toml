@@ -1,0 +1,10 @@
+[package]
+name = "story"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true

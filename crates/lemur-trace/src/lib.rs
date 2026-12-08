@@ -1,0 +1,349 @@
+//! lemur-trace — the witness. It reads what the KERNEL says a run did, never what the runtime says:
+//!
+//! * timing from the arrival of frames on the child's stdout, stamped here;
+//! * process memory from `/proc/<pid>/status`, and the model file's residency inside the process
+//!   from `/proc/<pid>/smaps` (the mapping's own `Rss`);
+//! * bytes the process pulled from the block device from `/proc/<pid>/io`;
+//! * the model file's page-cache residency after the run from `mincore(2)`.
+//!
+//! The runtime's only part is the framing: under `--frames` it writes [`TOKEN`] after each token
+//! and [`READY`] once its weights are mapped. Counting and timing those bytes is done here.
+
+use serde::Serialize;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Written by the runtime after each generated token.
+pub const TOKEN: u8 = 0x1e;
+/// Written by the runtime once, when the model is mapped and generation is about to start.
+pub const READY: u8 = 0x1d;
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct Timing {
+    /// spawn → READY
+    pub load_s: f64,
+    /// spawn → first token
+    pub first_token_s: f64,
+    /// spawn → exit
+    pub total_s: f64,
+}
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct Tokens {
+    pub generated: usize,
+    /// (generated − 1) / (last − first): the steady decode rate, prompt excluded.
+    pub decode_tokens_per_s: f64,
+}
+
+/// From the frame arrival times (seconds since spawn).
+pub fn timing(ready: Option<f64>, tokens: &[f64], total: f64) -> (Timing, Tokens) {
+    let first = tokens.first().copied().unwrap_or(0.0);
+    let rate = match tokens {
+        [a, .., b] if b > a => (tokens.len() - 1) as f64 / (b - a),
+        _ => 0.0,
+    };
+    (
+        Timing { load_s: ready.unwrap_or(0.0), first_token_s: first, total_s: total },
+        Tokens { generated: tokens.len(), decode_tokens_per_s: rate },
+    )
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Weights {
+    pub file: PathBuf,
+    pub file_bytes: u64,
+    /// The mapping's Rss in the process at its last reading: weights in RAM, in lemur.
+    pub resident_in_process_bytes: u64,
+    /// mincore over the whole file after the run: weights the kernel still holds in RAM.
+    pub page_cache_bytes: u64,
+    /// file − page cache: weights that live only on the SSD right now.
+    pub ssd_only_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Process {
+    pub peak_rss_bytes: u64,
+    pub rss_anon_bytes: u64,
+    pub rss_file_bytes: u64,
+    /// /proc/<pid>/io read_bytes: what the process caused to be fetched from the block device.
+    pub block_read_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Report {
+    pub exit_code: Option<i32>,
+    pub timing: Timing,
+    pub tokens: Tokens,
+    pub weights: Option<Weights>,
+    pub process: Process,
+}
+
+/// `kB` lines of /proc/<pid>/status, in bytes.
+pub fn status_field(status: &str, key: &str) -> Option<u64> {
+    status.lines().find_map(|l| {
+        let rest = l.strip_prefix(key)?.strip_prefix(':')?;
+        Some(rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok()? * 1024)
+    })
+}
+
+/// The `.gguf` mappings in /proc/<pid>/smaps: (path, summed Rss bytes).
+pub fn gguf_rss(smaps: &str) -> Option<(PathBuf, u64)> {
+    let mut found: Option<(PathBuf, u64)> = None;
+    let mut in_gguf = false;
+    for l in smaps.lines() {
+        let first = l.split_whitespace().next().unwrap_or("");
+        if first.contains('-') && first.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            let path = l.split_whitespace().nth(5).unwrap_or("");
+            in_gguf = path.ends_with(".gguf");
+            if in_gguf && found.is_none() {
+                found = Some((PathBuf::from(path), 0));
+            }
+        } else if in_gguf {
+            if let (Some(v), Some(f)) = (status_field(l, "Rss"), found.as_mut()) {
+                f.1 += v;
+            }
+        }
+    }
+    found
+}
+
+fn io_read_bytes(io: &str) -> Option<u64> {
+    io.lines().find_map(|l| l.strip_prefix("read_bytes:")?.trim().parse().ok())
+}
+
+/// Bytes of `path` resident in the page cache, from mincore over a fresh read-only map.
+pub fn page_cache_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len() as usize;
+    if len == 0 {
+        return Ok(0);
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    // SAFETY: a private read-only map that is never dereferenced, only queried, then unmapped.
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+    if p == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut vec = vec![0u8; len.div_ceil(page)];
+    let rc = unsafe { libc::mincore(p, len, vec.as_mut_ptr()) };
+    let err = std::io::Error::last_os_error();
+    unsafe { libc::munmap(p, len) };
+    if rc != 0 {
+        return Err(err);
+    }
+    let pages = vec.iter().filter(|&&b| b & 1 == 1).count() as u64;
+    Ok((pages * page as u64).min(len as u64))
+}
+
+#[derive(Default)]
+struct Sample {
+    status: String,
+    smaps: String,
+    io: String,
+    peak_rss: u64,
+}
+
+fn take_sample(pid: u32, s: &mut Sample) {
+    let rd = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
+    let status = rd("status");
+    if status_field(&status, "VmRSS").is_none() {
+        return; // gone, or a zombie with no memory left to read: keep the last live reading
+    }
+    s.peak_rss = s.peak_rss.max(status_field(&status, "VmHWM").unwrap_or(0));
+    let io = rd("io");
+    if !io.is_empty() {
+        s.io = io;
+    }
+    // status and smaps are kept as ONE reading, taken while the weights were mapped, so the
+    // process figures and the weight residency describe the same instant.
+    let smaps = rd("smaps");
+    if gguf_rss(&smaps).is_some() {
+        s.smaps = smaps;
+        s.status = status;
+    } else if s.smaps.is_empty() {
+        s.status = status;
+    }
+}
+
+/// Run `cmd`, pass its text through to `out`, and witness it.
+pub fn witness(cmd: &mut Command, out: &mut dyn Write) -> std::io::Result<Report> {
+    let t0 = Instant::now();
+    let mut child = cmd.stdout(Stdio::piped()).process_group(0).spawn()?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take().unwrap();
+
+    let sample = Arc::new(Mutex::new(Sample::default()));
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = {
+        let (sample, done) = (sample.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                take_sample(pid, &mut sample.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+
+    let mut ready = None;
+    let mut tokens = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stdout.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let at = t0.elapsed().as_secs_f64();
+        let mut text = Vec::with_capacity(n);
+        for &b in &buf[..n] {
+            match b {
+                TOKEN => tokens.push(at),
+                READY => ready = Some(at),
+                _ => text.push(b),
+            }
+        }
+        if tokens.len() % 8 == 1 {
+            take_sample(pid, &mut sample.lock().unwrap());
+        }
+        out.write_all(&text)?;
+        out.flush()?;
+    }
+    // The stream closed: the process is about to exit. One last reading while its maps exist.
+    take_sample(pid, &mut sample.lock().unwrap());
+    let status = child.wait()?;
+    let total = t0.elapsed().as_secs_f64();
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = sampler.join();
+
+    let s = sample.lock().unwrap();
+    let (timing, toks) = timing(ready, &tokens, total);
+    let weights = gguf_rss(&s.smaps).map(|(file, rss)| {
+        let file_bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        let cached = page_cache_bytes(&file).unwrap_or(0);
+        Weights {
+            file,
+            file_bytes,
+            // smaps counts whole pages; the file's last page is only partly the file
+            resident_in_process_bytes: rss.min(file_bytes),
+            page_cache_bytes: cached,
+            ssd_only_bytes: file_bytes - cached,
+        }
+    });
+    Ok(Report {
+        exit_code: status.code(),
+        timing,
+        tokens: toks,
+        weights,
+        process: Process {
+            peak_rss_bytes: s.peak_rss,
+            rss_anon_bytes: status_field(&s.status, "RssAnon").unwrap_or(0),
+            rss_file_bytes: status_field(&s.status, "RssFile").unwrap_or(0),
+            block_read_bytes: io_read_bytes(&s.io).unwrap_or(0),
+        },
+    })
+}
+
+pub fn to_json(r: &Report) -> String {
+    serde_json::to_string_pretty(r).expect("a report always serialises")
+}
+
+fn mib(b: u64) -> String {
+    format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
+}
+
+fn pct(a: u64, b: u64) -> String {
+    if b == 0 {
+        return "—".into();
+    }
+    format!("{:.1}%", 100.0 * a as f64 / b as f64)
+}
+
+/// The report a person reads.
+pub fn render(r: &Report) -> String {
+    let mut s = String::new();
+    s += "── lemur-trace ── what the kernel saw ─────────────────────────\n";
+    s += &format!(
+        " tokens   {} generated · decode {:.1} tok/s\n",
+        r.tokens.generated, r.tokens.decode_tokens_per_s
+    );
+    s += &format!(
+        " timing   weights mapped {:.2} s · first token {:.2} s · total {:.2} s\n",
+        r.timing.load_s, r.timing.first_token_s, r.timing.total_s
+    );
+    match &r.weights {
+        Some(w) => {
+            let name = w.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            s += &format!(" weights  {name} · {}\n", mib(w.file_bytes));
+            s += &format!(
+                "   in RAM, mapped into lemur   {:>12}  {:>6}\n",
+                mib(w.resident_in_process_bytes),
+                pct(w.resident_in_process_bytes, w.file_bytes)
+            );
+            s += &format!(
+                "   in page cache after the run {:>12}  {:>6}\n",
+                mib(w.page_cache_bytes),
+                pct(w.page_cache_bytes, w.file_bytes)
+            );
+            s += &format!(
+                "   on the SSD only             {:>12}  {:>6}\n",
+                mib(w.ssd_only_bytes),
+                pct(w.ssd_only_bytes, w.file_bytes)
+            );
+        }
+        None => s += " weights  no .gguf mapping was seen in the process\n",
+    }
+    s += &format!(
+        " process  peak RSS {} · last reading with weights mapped: anon {} + file {} · read from disk {}\n",
+        mib(r.process.peak_rss_bytes),
+        mib(r.process.rss_anon_bytes),
+        mib(r.process.rss_file_bytes),
+        mib(r.process.block_read_bytes)
+    );
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rate_excludes_the_first_token() {
+        let (t, k) = timing(Some(0.1), &[1.0, 1.5, 2.0, 2.5, 3.0], 3.2);
+        assert_eq!(k.generated, 5);
+        assert_eq!(k.decode_tokens_per_s, 2.0);
+        assert_eq!(t.first_token_s, 1.0);
+        assert_eq!(t.load_s, 0.1);
+        let (_, one) = timing(None, &[1.0], 1.0);
+        assert_eq!(one.decode_tokens_per_s, 0.0);
+    }
+
+    #[test]
+    fn smaps_rss_is_summed_over_the_gguf_mapping_only() {
+        let smaps = "\
+55d0-55d1 r-xp 00000000 08:01 1 /usr/bin/lemur
+Rss:                 100 kB
+7f00-7f10 r--s 00000000 08:11 2 /m/Qwen3-0.6B-Q8_0.gguf
+Size:             624460 kB
+Rss:              600000 kB
+7f10-7f20 r--s 00000000 08:11 2 /m/Qwen3-0.6B-Q8_0.gguf
+Rss:                  24 kB
+7f20-7f30 rw-p 00000000 00:00 0
+Rss:                 999 kB
+";
+        let (p, rss) = gguf_rss(smaps).unwrap();
+        assert_eq!(p, PathBuf::from("/m/Qwen3-0.6B-Q8_0.gguf"));
+        assert_eq!(rss, 600_024 * 1024);
+    }
+
+    #[test]
+    fn status_fields_are_bytes() {
+        let st = "Name:\tlemur\nVmHWM:\t  2048 kB\nRssAnon:\t 1 kB\n";
+        assert_eq!(status_field(st, "VmHWM"), Some(2048 * 1024));
+        assert_eq!(status_field(st, "RssAnon"), Some(1024));
+        assert_eq!(status_field(st, "RssFile"), None);
+    }
+}

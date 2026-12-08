@@ -1,0 +1,169 @@
+//! `lemur` — run a model, and with `--trace`, have lemur-trace witness the run.
+
+use clap::{Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+/// Exit codes are the contract — docs/SHAPES/CLI.md.
+const EXIT_NO_MODEL: u8 = 3;
+const EXIT_BAD_MODEL: u8 = 4;
+const EXIT_RUN_FAILED: u8 = 5;
+const EXIT_TRACE_FAILED: u8 = 6;
+
+#[derive(Parser)]
+#[command(name = "lemur", version, about = "An LLM runtime that places every tensor on purpose")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Generate an answer from a model.
+    Run(RunArgs),
+}
+
+#[derive(clap::Args, Clone)]
+struct RunArgs {
+    /// A .gguf path, or a name looked up in $LEMUR_MODELS (e.g. qwen3-0.6b).
+    #[arg(long)]
+    model: String,
+    /// The user's message; wrapped in the model's chat template unless --raw.
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, default_value_t = 256)]
+    max_tokens: usize,
+    /// Feed the prompt as-is, without the chat template.
+    #[arg(long)]
+    raw: bool,
+    /// Witness the run with lemur-trace and print its report on stderr.
+    #[arg(long)]
+    trace: bool,
+    /// With --trace, also write the report as JSON to this file.
+    #[arg(long, requires = "trace")]
+    trace_out: Option<PathBuf>,
+    /// Frame the stream for lemur-trace (set by --trace on the child it witnesses).
+    #[arg(long, hide = true)]
+    frames: bool,
+}
+
+fn main() -> ExitCode {
+    let Cmd::Run(args) = Cli::parse().cmd;
+    if args.trace {
+        traced(&args)
+    } else {
+        run(&args)
+    }
+}
+
+fn resolve(model: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(model);
+    if p.is_file() {
+        return Ok(p);
+    }
+    let Some(dir) = std::env::var_os("LEMUR_MODELS") else {
+        return Err(format!("no file {model:?}, and LEMUR_MODELS is not set to look it up by name"));
+    };
+    let dir = PathBuf::from(dir);
+    let mut ggufs: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("LEMUR_MODELS={}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
+        .collect();
+    ggufs.sort();
+    let want = model.to_lowercase();
+    let hit = ggufs.iter().find(|p| {
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        stem == want || stem.starts_with(&format!("{want}-")) || stem.starts_with(&format!("{want}."))
+    });
+    match hit {
+        Some(p) => Ok(p.clone()),
+        None => {
+            let have: Vec<String> =
+                ggufs.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            Err(format!(
+                "no model matching {model:?} in {} — it holds: {}",
+                dir.display(),
+                if have.is_empty() { "nothing".into() } else { have.join(", ") }
+            ))
+        }
+    }
+}
+
+fn run(a: &RunArgs) -> ExitCode {
+    let path = match resolve(&a.model) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_NO_MODEL);
+        }
+    };
+    let model = match lemur::Model::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_BAD_MODEL);
+        }
+    };
+    let text = if a.raw { a.prompt.clone() } else { lemur::chat_prompt(&a.prompt) };
+    let ids = model.tok.encode(&text);
+    let mut out = std::io::stdout().lock();
+    if a.frames {
+        let _ = out.write_all(&[lemur_trace::READY]);
+        let _ = out.flush();
+    }
+    let frames = a.frames;
+    let r = model.generate(&ids, a.max_tokens, |t| {
+        let _ = out.write_all(t.as_bytes());
+        if frames {
+            let _ = out.write_all(&[lemur_trace::TOKEN]);
+        }
+        let _ = out.flush();
+    });
+    let _ = writeln!(out);
+    match r {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            ExitCode::from(EXIT_RUN_FAILED)
+        }
+    }
+}
+
+/// Re-run this binary, framed, under the witness.
+fn traced(a: &RunArgs) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("lemur: cannot find my own binary to trace: {e}");
+            return ExitCode::from(EXIT_TRACE_FAILED);
+        }
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["run", "--frames", "--model", &a.model, "--prompt", &a.prompt])
+        .args(["--max-tokens", &a.max_tokens.to_string()]);
+    if a.raw {
+        cmd.arg("--raw");
+    }
+    let report = match lemur_trace::witness(&mut cmd, &mut std::io::stdout()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("lemur-trace: {e}");
+            return ExitCode::from(EXIT_TRACE_FAILED);
+        }
+    };
+    eprint!("{}", lemur_trace::render(&report));
+    if let Some(p) = &a.trace_out {
+        let json = serde_json_string(&report);
+        if let Err(e) = std::fs::write(p, json) {
+            eprintln!("lemur-trace: {}: {e}", p.display());
+            return ExitCode::from(EXIT_TRACE_FAILED);
+        }
+    }
+    ExitCode::from(report.exit_code.unwrap_or(EXIT_RUN_FAILED as i32) as u8)
+}
+
+fn serde_json_string(r: &lemur_trace::Report) -> String {
+    lemur_trace::to_json(r)
+}

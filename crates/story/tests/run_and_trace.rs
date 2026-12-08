@@ -1,0 +1,63 @@
+//! STORY — the user runs a small Qwen on this machine, watches the answer stream, and then reads
+//! a report of how fast it went and where the weights lived, taken by lemur-trace from the kernel.
+
+use std::process::Command;
+use story::{lemur_bin, model, Run};
+
+const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
+
+#[test]
+fn a_person_runs_qwen3_and_reads_where_it_lived() {
+    let model_path = match model(MODEL_FILE) {
+        Ok(p) => p,
+        Err(skip) => {
+            println!("{skip}");
+            return;
+        }
+    };
+    let trace_out = std::env::temp_dir().join(format!("lemur-story-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&trace_out);
+
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "24", "--trace"])
+            .args(["--prompt", "What is the capital of France? Answer in one short sentence."])
+            .arg("--trace-out")
+            .arg(&trace_out),
+    )
+    .wait();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "lemur exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status);
+
+    // The answer streamed to stdout, and it is the right one.
+    assert!(stdout.contains("Paris"), "the answer did not name Paris:\n{stdout}");
+
+    // The human report went to stderr, so stdout is the answer and nothing else.
+    assert!(stderr.contains("lemur-trace"), "no trace report on stderr:\n{stderr}");
+    assert!(!stdout.contains("lemur-trace"), "the report leaked into the answer:\n{stdout}");
+
+    // The machine-readable report is an EFFECT: a file the witness wrote.
+    let report: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&trace_out).unwrap_or_else(|e| panic!("no trace file {}: {e}", trace_out.display())),
+    )
+    .expect("trace file is JSON");
+    let _ = std::fs::remove_file(&trace_out);
+    let n = |k: &str| report.pointer(k).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("{k} missing in {report}"));
+
+    assert!(n("/tokens/generated") >= 2.0, "{report}");
+    assert!(n("/process/rss_file_bytes") > 0.0, "the last /proc reading was not of a live process: {report}");
+    assert!(n("/tokens/decode_tokens_per_s") > 0.0, "{report}");
+    assert!(n("/timing/first_token_s") > 0.0, "{report}");
+
+    // Where the weights sat. The file size is read here, independently of the witness.
+    let size = std::fs::metadata(&model_path).unwrap().len() as f64;
+    assert_eq!(n("/weights/file_bytes"), size, "{report}");
+    let resident = n("/weights/resident_in_process_bytes");
+    assert!(resident > 0.0 && resident <= size, "resident {resident} of {size}: {report}");
+    let cached = n("/weights/page_cache_bytes");
+    assert_eq!(cached + n("/weights/ssd_only_bytes"), size, "{report}");
+    assert!(n("/process/peak_rss_bytes") >= resident, "{report}");
+    // the process figures are from the reading where the weights were mapped
+    assert!(n("/process/rss_file_bytes") >= resident, "{report}");
+}
