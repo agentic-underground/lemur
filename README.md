@@ -19,34 +19,46 @@ Qwen models first.
 
 ## Status
 
-Early. A small Qwen3 model generates text on the CPU, and `lemur-trace` reports its speed and where
-its weights were resident. GPU placement is next.
+Early. A small Qwen3 model generates text on the CPU, or with any number of its layers in VRAM, and
+`lemur-trace` reports its speed and where its weights were: in RAM, in the page cache, on the SSD,
+and — by the NVIDIA driver's own per-process account — in VRAM.
 
 ```sh
 export LEMUR_MODELS=/path/to/your/models     # holding e.g. Qwen3-0.6B-Q8_0.gguf
 cargo run --release -p lemur-cli -- run --model qwen3-0.6b \
-    --prompt "Name three planets." --trace --trace-out trace.json
+    --prompt "What is the capital of France? Answer in one short sentence." \
+    --vram 28 --trace --trace-out trace.json
 ```
 
 ```
-Three planets are Mercury, Venus, and Mars.
+The capital of France is Paris.
 ── lemur-trace ── what the kernel saw ─────────────────────────
- tokens   10 generated · decode 19.9 tok/s
- timing   weights mapped 0.07 s · first token 0.87 s · total 1.42 s
+ tokens   7 generated · decode 56.3 tok/s
  weights  Qwen3-0.6B-Q8_0.gguf · 609.8 MiB
    in RAM, mapped into lemur      609.8 MiB  100.0%
    in page cache after the run    609.8 MiB  100.0%
    on the SSD only                  0.0 MiB    0.0%
+ vram     peak 712.0 MiB held by lemur, by NVML's account (24 readings)
 ```
 
-That reading is from a 16-thread desktop CPU, with the model file already in the page cache.
+One model, three placements, same prompt (decode tokens/s, timed from the stream):
+
+| placement | decode tok/s |
+|---|---|
+| CPU only (`--vram 0`) | 20.5 |
+| 14 of 28 layers in VRAM | 25.0 |
+| all 28 layers and the output head in VRAM | 55.3 |
+
+Measured on a 16-thread desktop CPU and an RTX 3060 12 GB, with the model file already in the page
+cache. On the GPU path only the weight matrix–vector products run on the device; norms, RoPE,
+attention and the KV cache are still on the CPU, so each GPU layer pays a small copy each way.
 
 | crate | what it is |
 |---|---|
-| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU |
-| `lemur-trace` | the witness: timing stamped as tokens arrive on the stream; residency from `/proc/<pid>/smaps`, `/proc/<pid>/io` and `mincore(2)` |
-| `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--trace] [--trace-out FILE]` |
-| `story` | the end-to-end test: the real binary on a real model; skipped when the model is absent |
+| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU; a Q8_0 matvec on the GPU through `cudarc` (CUDA loaded at run time) |
+| `lemur-trace` | the witness: timing stamped as tokens arrive on the stream; residency from `/proc/<pid>/smaps`, `/proc/<pid>/io` and `mincore(2)`; VRAM from NVML per process |
+| `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--vram N] [--trace] [--trace-out FILE]` |
+| `story` | the end-to-end tests: the real binary on a real model; skipped when the model or GPU is absent |
 
 The weights are memory-mapped and read in place, so "where they live" is the kernel's answer, and
 `lemur-trace` asks the kernel rather than the runtime.

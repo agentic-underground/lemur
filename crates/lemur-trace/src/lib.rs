@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 /// Written by the runtime after each generated token.
 pub const TOKEN: u8 = 0x1e;
-/// Written by the runtime once, when the model is mapped and generation is about to start.
+/// Written by the runtime once, when the model is mapped and placed and generation is about to start.
 pub const READY: u8 = 0x1d;
 
 #[derive(Debug, Serialize, Default, Clone, PartialEq)]
@@ -80,6 +80,41 @@ pub struct Report {
     pub tokens: Tokens,
     pub weights: Option<Weights>,
     pub process: Process,
+    /// None when NVML cannot be reached: VRAM was not witnessed, which is not the same as zero.
+    pub vram: Option<Vram>,
+}
+
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct Vram {
+    /// The most VRAM NVML reported for the process, over every GPU, at any reading.
+    pub peak_process_bytes: u64,
+    pub readings: usize,
+}
+
+/// NVML's per-process VRAM, summed over every device. The driver's account, not the runtime's.
+struct NvmlProbe {
+    nvml: nvml_wrapper::Nvml,
+}
+
+impl NvmlProbe {
+    fn open() -> Option<NvmlProbe> {
+        nvml_wrapper::Nvml::init().ok().map(|nvml| NvmlProbe { nvml })
+    }
+
+    fn process_bytes(&self, pid: u32) -> u64 {
+        use nvml_wrapper::enums::device::UsedGpuMemory;
+        let n = self.nvml.device_count().unwrap_or(0);
+        (0..n)
+            .filter_map(|i| self.nvml.device_by_index(i).ok())
+            .filter_map(|d| d.running_compute_processes().ok())
+            .flatten()
+            .filter(|p| p.pid == pid)
+            .map(|p| match p.used_gpu_memory {
+                UsedGpuMemory::Used(b) => b,
+                UsedGpuMemory::Unavailable => 0,
+            })
+            .sum()
+    }
 }
 
 /// `kB` lines of /proc/<pid>/status, in bytes.
@@ -172,18 +207,28 @@ fn take_sample(pid: u32, s: &mut Sample) {
 
 /// Run `cmd`, pass its text through to `out`, and witness it.
 pub fn witness(cmd: &mut Command, out: &mut dyn Write) -> std::io::Result<Report> {
+    // Opened before the clock starts: NVML's own start-up is not the run's.
+    let nvml = NvmlProbe::open();
     let t0 = Instant::now();
     let mut child = cmd.stdout(Stdio::piped()).process_group(0).spawn()?;
     let pid = child.id();
     let mut stdout = child.stdout.take().unwrap();
 
     let sample = Arc::new(Mutex::new(Sample::default()));
+    let vram = Arc::new(Mutex::new(nvml.as_ref().map(|_| Vram::default())));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sampler = {
-        let (sample, done) = (sample.clone(), done.clone());
+        let (sample, vram, done) = (sample.clone(), vram.clone(), done.clone());
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 take_sample(pid, &mut sample.lock().unwrap());
+                if let Some(probe) = &nvml {
+                    let b = probe.process_bytes(pid);
+                    if let Some(v) = vram.lock().unwrap().as_mut() {
+                        v.peak_process_bytes = v.peak_process_bytes.max(b);
+                        v.readings += 1;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         })
@@ -219,6 +264,7 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write) -> std::io::Result<Report
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = sampler.join();
 
+    let vram_reading = vram.lock().unwrap().clone();
     let s = sample.lock().unwrap();
     let (timing, toks) = timing(ready, &tokens, total);
     let weights = gguf_rss(&s.smaps).map(|(file, rss)| {
@@ -244,6 +290,7 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write) -> std::io::Result<Report
             rss_file_bytes: status_field(&s.status, "RssFile").unwrap_or(0),
             block_read_bytes: io_read_bytes(&s.io).unwrap_or(0),
         },
+        vram: vram_reading,
     })
 }
 
@@ -271,7 +318,7 @@ pub fn render(r: &Report) -> String {
         r.tokens.generated, r.tokens.decode_tokens_per_s
     );
     s += &format!(
-        " timing   weights mapped {:.2} s · first token {:.2} s · total {:.2} s\n",
+        " timing   model ready (mapped, placed) {:.2} s · first token {:.2} s · total {:.2} s\n",
         r.timing.load_s, r.timing.first_token_s, r.timing.total_s
     );
     match &r.weights {
@@ -303,6 +350,10 @@ pub fn render(r: &Report) -> String {
         mib(r.process.rss_file_bytes),
         mib(r.process.block_read_bytes)
     );
+    s += &match &r.vram {
+        Some(v) => format!(" vram     peak {} held by lemur, by NVML's account ({} readings)\n", mib(v.peak_process_bytes), v.readings),
+        None => " vram     not witnessed — NVML could not be reached\n".to_string(),
+    };
     s
 }
 

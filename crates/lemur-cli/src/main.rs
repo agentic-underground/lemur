@@ -10,6 +10,7 @@ const EXIT_NO_MODEL: u8 = 3;
 const EXIT_BAD_MODEL: u8 = 4;
 const EXIT_RUN_FAILED: u8 = 5;
 const EXIT_TRACE_FAILED: u8 = 6;
+const EXIT_NO_VRAM: u8 = 7;
 
 #[derive(Parser)]
 #[command(name = "lemur", version, about = "An LLM runtime that places every tensor on purpose")]
@@ -34,6 +35,9 @@ struct RunArgs {
     prompt: String,
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
+    /// Put the first N layers' weights in VRAM (all of them also moves the output head). 0 = CPU only.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    vram: usize,
     /// Feed the prompt as-is, without the chat template.
     #[arg(long)]
     raw: bool,
@@ -99,13 +103,17 @@ fn run(a: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_NO_MODEL);
         }
     };
-    let model = match lemur::Model::open(&path) {
+    let mut model = match lemur::Model::open(&path) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("lemur: {e}");
             return ExitCode::from(EXIT_BAD_MODEL);
         }
     };
+    if let Err(e) = model.place_in_vram(a.vram) {
+        eprintln!("lemur: {e}");
+        return ExitCode::from(EXIT_NO_VRAM);
+    }
     let text = if a.raw { a.prompt.clone() } else { lemur::chat_prompt(&a.prompt) };
     let ids = model.tok.encode(&text);
     let mut out = std::io::stdout().lock();
@@ -142,7 +150,8 @@ fn traced(a: &RunArgs) -> ExitCode {
     };
     let mut cmd = Command::new(exe);
     cmd.args(["run", "--frames", "--model", &a.model, "--prompt", &a.prompt])
-        .args(["--max-tokens", &a.max_tokens.to_string()]);
+        .args(["--max-tokens", &a.max_tokens.to_string()])
+        .args(["--vram", &a.vram.to_string()]);
     if a.raw {
         cmd.arg("--raw");
     }

@@ -9,3 +9,4 @@ description = "The witness: what the kernel says a lemur run did — timing from
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
+nvml-wrapper = "0.13"

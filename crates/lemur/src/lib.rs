@@ -3,6 +3,7 @@
 //! The walking skeleton: a Qwen3 GGUF, mapped from the SSD, generating on the CPU.
 
 pub mod gguf;
+pub mod gpu;
 pub mod quant;
 pub mod qwen3;
 pub mod tokenizer;
@@ -16,6 +17,7 @@ pub struct Model {
     pub gguf: gguf::Gguf,
     pub net: qwen3::Qwen3,
     pub tok: tokenizer::Tokenizer,
+    gpu: Option<gpu::Gpu>,
 }
 
 impl Model {
@@ -27,7 +29,23 @@ impl Model {
         let gguf = gguf::parse(&map).map_err(|e| format!("{}: {e}", path.display()))?;
         let net = qwen3::Qwen3::from_gguf(&gguf)?;
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
-        Ok(Model { path: path.to_path_buf(), map, gguf, net, tok })
+        Ok(Model { path: path.to_path_buf(), map, gguf, net, tok, gpu: None })
+    }
+
+    /// Put the first `n` layers' weight matrices in VRAM (and the output head, when `n` covers
+    /// every layer). Returns the bytes copied. `n = 0` places nothing and touches no GPU.
+    pub fn place_in_vram(&mut self, n: usize) -> Result<u64, String> {
+        if n > self.net.cfg.n_layer {
+            return Err(format!("--vram {n}: this model has {} layers", self.net.cfg.n_layer));
+        }
+        if n == 0 {
+            self.gpu = None;
+            return Ok(0);
+        }
+        let g = gpu::Gpu::place(&self.map, &self.net.vram_plan(n), self.net.max_vec_len())?;
+        let b = g.placed_bytes;
+        self.gpu = Some(g);
+        Ok(b)
     }
 
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
@@ -36,7 +54,7 @@ impl Model {
         let mut s = self.net.session(prompt_ids.len() + max_new);
         let mut logits = Vec::new();
         for &t in prompt_ids {
-            logits = self.net.forward(&self.map, &mut s, t)?;
+            logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, t)?;
         }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
@@ -50,7 +68,7 @@ impl Model {
             if n == max_new {
                 break;
             }
-            logits = self.net.forward(&self.map, &mut s, next)?;
+            logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, next)?;
         }
         Ok(n)
     }

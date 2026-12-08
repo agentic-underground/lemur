@@ -5,6 +5,7 @@
 //! and lemur-trace is what reports it.
 
 use crate::gguf::{DType, Gguf, TensorInfo, Value};
+use crate::gpu::Gpu;
 use crate::quant;
 use rayon::prelude::*;
 
@@ -38,6 +39,9 @@ impl Mat {
         let rows = t.dims.get(1).copied().unwrap_or(1) as usize;
         let (be, bb) = t.dtype.block();
         Mat { offset: t.offset, rows, cols, dtype: t.dtype, row_bytes: cols / be * bb }
+    }
+    pub fn bytes(&self) -> usize {
+        self.row_bytes * self.rows
     }
     fn row<'a>(&self, file: &'a [u8], r: usize) -> &'a [u8] {
         let s = self.offset + r * self.row_bytes;
@@ -133,8 +137,36 @@ impl Qwen3 {
         }
     }
 
+    /// The weight matrices a plan of `n` GPU layers puts in VRAM: layers 0..n, and the output head
+    /// once every layer is there.
+    pub fn vram_plan(&self, n: usize) -> Vec<Mat> {
+        let mut v: Vec<Mat> = self.layers[..n.min(self.layers.len())]
+            .iter()
+            .flat_map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down])
+            .collect();
+        if n >= self.layers.len() {
+            v.push(self.lm_head);
+        }
+        v
+    }
+
+    /// The longest vector a matvec reads or writes.
+    pub fn max_vec_len(&self) -> usize {
+        let c = &self.cfg;
+        [c.d_model, c.d_ff, c.n_head * c.head_dim, self.lm_head.rows].into_iter().max().unwrap()
+    }
+
     /// Feed one token at `s.pos`; returns logits over the vocabulary.
-    pub fn forward(&self, file: &[u8], s: &mut Session, token: u32) -> Result<Vec<f32>, String> {
+    pub fn forward(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32) -> Result<Vec<f32>, String> {
+        let mv = |m: Mat, x: &[f32], out: &mut [f32]| -> Result<(), String> {
+            match gpu {
+                Some(g) if g.holds(&m) => g.matvec(&m, x, out),
+                _ => {
+                    matvec(file, m, x, out);
+                    Ok(())
+                }
+            }
+        };
         let c = &self.cfg;
         if s.pos >= s.cap {
             return Err(format!("context full at {} tokens", s.cap));
@@ -154,9 +186,9 @@ impl Qwen3 {
 
         for (li, l) in self.layers.iter().enumerate() {
             rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
-            matvec(file, l.q, &h, &mut q);
-            matvec(file, l.k, &h, &mut k);
-            matvec(file, l.v, &h, &mut v);
+            mv(l.q, &h, &mut q)?;
+            mv(l.k, &h, &mut k)?;
+            mv(l.v, &h, &mut v)?;
             let qn = vec_of(file, l.q_norm);
             let kn = vec_of(file, l.k_norm);
             for hq in q.chunks_exact_mut(hd) {
@@ -190,25 +222,25 @@ impl Qwen3 {
                     }
                 }
             });
-            matvec(file, l.o, &att, &mut h);
+            mv(l.o, &att, &mut h)?;
             for (a, b) in x.iter_mut().zip(&h) {
                 *a += b;
             }
 
             rmsnorm(&mut h, &x, &vec_of(file, l.ffn_norm), c.eps);
-            matvec(file, l.gate, &h, &mut g);
-            matvec(file, l.up, &h, &mut up);
+            mv(l.gate, &h, &mut g)?;
+            mv(l.up, &h, &mut up)?;
             for (a, b) in g.iter_mut().zip(&up) {
                 *a = *a / (1.0 + (-*a).exp()) * b;
             }
-            matvec(file, l.down, &g, &mut h);
+            mv(l.down, &g, &mut h)?;
             for (a, b) in x.iter_mut().zip(&h) {
                 *a += b;
             }
         }
         rmsnorm(&mut h, &x, &vec_of(file, self.out_norm), c.eps);
         let mut logits = vec![0.0f32; self.lm_head.rows];
-        matvec(file, self.lm_head, &h, &mut logits);
+        mv(self.lm_head, &h, &mut logits)?;
         s.pos += 1;
         Ok(logits)
     }
