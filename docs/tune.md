@@ -80,11 +80,36 @@ Each candidate records:
   the card busy, the clock's ceiling (`sm_clock_max_mhz`), the clock's minimum, median and maximum
   over the busy samples, and the throttle reasons those samples gave. It is a record for now: no
   verdict reads it yet.
+- `use_tok_s`: `runs`, the decode rates of traced runs that used this row (below). Absent until one
+  does.
 
-A `lemur run --trace` whose placement came from this file (`--placement FILE`, or the file beside
-the model) prints `lemur: added this run to <file>` and records its decode rate in that file, as
-`use_tok_s` in the row of the placement it ran. How that rate is weighed against tune's own runs is
-still being settled.
+### The file learns from use
+
+A run with `--trace` whose placement came from a placement file (`--placement FILE`, or
+`<model>.placement.json` beside the model) adds what its witness measured to that file. Its decode
+rate joins the row it ran as `use_tok_s`. Then every verdict, the winner and the fastest are judged
+again by the rule above, on tune's scored runs and the use runs together. So a placement that keeps
+running slower in use than it did under tune can lose the win to one that does not.
+
+A run teaches the file nothing when:
+
+- the file was measured by a different `lemur_sha` than the binary running, because its rows and
+  this run did not run the same code;
+- `--vram-experts` or `--vram-head` changed what runs, so it is not the row's placement;
+- the file has no row with exactly this placement, thread count included;
+- the run did not exit 0, or its witness reported no decode rate;
+- the run's context was unlike tune's: its mean context, the prompt's tokens plus half the tokens it
+  generated, is more than twice tune's (the file's `workload`, by the same sum) or less than half.
+  The prompt is counted in the model's own tokens after the chat template, as tune counts its own
+  (the raw prompt under `--raw`).
+
+The last rule is there because decode slows as the context grows, and a rate behind a long prompt
+measures the prompt as much as the placement. On one RTX 3090 of a server with two, Qwen3-0.6B decoding 128 tokens,
+three runs each, at `78d67a8`: fully on the card it made 680.6 tok/s behind tune's short prompt
+and 371.2 behind about 2,000 tokens; on the CPU alone, 72.2 and 24.8.
+
+`lemur run` says `lemur: added this run to <file>` when a run joins its row. The file is written
+whole to a sibling and renamed over the original, so a reader never sees half of one.
 
 `bench/placement_svg.py` draws a placement file as a picture, and reads every value from the file:
 

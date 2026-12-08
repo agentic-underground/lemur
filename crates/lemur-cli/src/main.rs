@@ -374,7 +374,17 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
         cmd.arg("--vram-head");
     }
     // The expert map comes from the file's tensor table — a fact about the file, not about the run.
-    let experts = lemur::Model::open(&model).ok().and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {
+    // The prompt's length in tokens, as the child will see it: what the placement file compares
+    // with the prompt tune measured before it learns from this run.
+    let opened = lemur::Model::open(&model).ok();
+    let prompt_tokens = opened.as_ref().map_or(0, |m| {
+        if a.raw {
+            m.tok.encode(&a.prompt).len()
+        } else {
+            m.tok.encode(&lemur::chat_prompt(&a.prompt)).len()
+        }
+    });
+    let experts = opened.and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {
         lemur_trace::ExpertMap { used_per_token, layers }
     });
     let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold, experts };
@@ -395,7 +405,7 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
     }
     // A run that finished teaches the placement file it ran from what its witness measured.
     if let (Some(file), Some(0)) = (learns, report.exit_code) {
-        let learned = serde_json::from_str(&json).map_err(|e| e.to_string()).and_then(|r| tune::learn(file, place, &r));
+        let learned = serde_json::from_str(&json).map_err(|e| e.to_string()).and_then(|r| tune::learn(file, place, &r, prompt_tokens));
         match learned {
             Ok(true) => eprintln!("lemur: added this run to {}", file.display()),
             Ok(false) => {}

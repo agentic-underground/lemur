@@ -680,14 +680,35 @@ pub fn read_winner(path: &Path) -> Result<Placement, String> {
     row_placement(&doc["candidates"][w]).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The context a decode rate was measured across, on average: the prompt and half the decode.
+pub fn mean_context(prompt_tokens: usize, decoded: usize) -> f64 {
+    prompt_tokens as f64 + decoded as f64 / 2.0
+}
+
+/// Is a run's mean context close enough to tune's that its rate measures the placement and not
+/// the context? Within a factor of two either way. On the server's 3090 at 78d67a8 the 0.6B
+/// decoded 680 tok/s fully on the card behind tune's prompt and 371 behind about 2000 tokens;
+/// on the CPU, 72 and 25.
+pub fn comparable_context(run: f64, tune: f64) -> bool {
+    run <= 2.0 * tune && tune <= 2.0 * run
+}
+
 /// What a traced run from a placement file teaches it: the run's decode rate, from its witness,
 /// joins the row of the placement it ran as `use_tok_s`, and every verdict, the winner and the
 /// fastest are judged again on tune's runs and use's runs together, by the rule tune judged them.
 /// A file measured by other code learns nothing: its rows and this run did not run the same code.
+/// Nor does a run at a context unlike tune's ([`comparable_context`]): its rate is the context's.
 /// Returns whether the file changed. Written whole to a sibling file and renamed over the original.
-pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String> {
+pub fn learn(path: &Path, ran: Placement, report: &Value, prompt_tokens: usize) -> Result<bool, String> {
     let mut doc = read_doc(path)?;
     if doc["lemur_sha"] != env!("LEMUR_SHA") {
+        return Ok(false);
+    }
+    // Decode slows as context grows, so a run counts only at a context like tune's.
+    let generated = report.pointer("/tokens/generated").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let tune_context = |k: &str| doc.pointer(&format!("/workload/{k}")).and_then(Value::as_u64).map(|n| n as usize);
+    let (Some(p), Some(d)) = (tune_context("prompt_tokens"), tune_context("decode_tokens")) else { return Ok(false) };
+    if !comparable_context(mean_context(prompt_tokens, generated), mean_context(p, d)) {
         return Ok(false);
     }
     let rate = report.pointer("/tokens/decode_tokens_per_s").and_then(Value::as_f64).filter(|r| *r > 0.0);
@@ -786,28 +807,53 @@ mod tests {
         // Tune measured the CPU a little slower than one layer on the card, so the card won.
         let doc = |sha: &str| {
             json!({"lemur_sha": sha, "vram_budget_mib": null, "winner": 1, "fastest": 1,
+                   "workload": {"prompt_tokens": 20, "decode_tokens": 128, "reps": 2},
                    "candidates": [row(vec!["ram", "ram"], [10.0, 10.0], 0.0), row(vec!["vram", "ram"], [10.5, 10.5], 400.0)]})
         };
         let cpu = Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
-        let trace = |rate: f64| json!({"tokens": {"decode_tokens_per_s": rate}});
+        let trace = |rate: f64| json!({"tokens": {"generated": 128, "decode_tokens_per_s": rate}});
         std::fs::write(&path, doc(env!("LEMUR_SHA")).to_string()).unwrap();
 
         // In use the CPU decoded at 12: it reaches the card's slowest run and holds no VRAM, so it wins.
-        assert_eq!(learn(&path, cpu, &trace(12.0)), Ok(true));
-        assert_eq!(learn(&path, cpu, &trace(11.0)), Ok(true));
+        assert_eq!(learn(&path, cpu, &trace(12.0), 20), Ok(true));
+        assert_eq!(learn(&path, cpu, &trace(11.0), 24), Ok(true));
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["candidates"][0]["use_tok_s"]["runs"], json!([12.0, 11.0]), "each run joins the row it ran");
         assert_eq!(v["candidates"][0]["decode_tok_s"]["runs"], json!([10.0, 10.0]), "tune's own runs are kept as tune measured them");
         assert_eq!((v["winner"].clone(), v["candidates"][0]["verdict"].clone(), v["candidates"][1]["verdict"].clone()), (json!(0), json!("winner"), json!("ok")));
 
         // A placement the file has no row for, and a run that decoded nothing, teach it nothing.
-        assert_eq!(learn(&path, Placement { vram: 2, ..cpu }, &trace(50.0)), Ok(false));
-        assert_eq!(learn(&path, cpu, &json!({"tokens": {}})), Ok(false));
+        assert_eq!(learn(&path, Placement { vram: 2, ..cpu }, &trace(50.0), 20), Ok(false));
+        assert_eq!(learn(&path, cpu, &json!({"tokens": {}}), 20), Ok(false));
         // A file another build measured is not this build's to judge: it is left byte for byte.
         let other = doc("0000000").to_string();
         std::fs::write(&path, &other).unwrap();
-        assert_eq!(learn(&path, cpu, &trace(12.0)), Ok(false));
+        assert_eq!(learn(&path, cpu, &trace(12.0), 20), Ok(false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_at_a_context_tune_did_not_measure_teaches_the_file_nothing() {
+        let dir = std::env::temp_dir().join(format!("lemur-learn-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("placement.json");
+        let row = |layers: Vec<&str>, runs: [f64; 2], mib: f64| {
+            json!({"layers": layers, "threads": null, "decode_tok_s": {"runs": runs}, "peak_vram_mib": mib,
+                   "answer_matches_reference": true, "host": {"foreign_cpu_cores": 0.0}, "verdict": "ok"})
+        };
+        // Tune measured 20 prompt tokens and 128 decoded; one layer on the card won by a little.
+        let doc = json!({"lemur_sha": env!("LEMUR_SHA"), "vram_budget_mib": null, "winner": 1, "fastest": 1,
+                         "workload": {"prompt_tokens": 20, "decode_tokens": 128, "reps": 2},
+                         "candidates": [row(vec!["ram", "ram"], [10.0, 10.0], 0.0), row(vec!["vram", "ram"], [10.5, 10.5], 400.0)]})
+        .to_string();
+        std::fs::write(&path, &doc).unwrap();
+        let card = Placement { vram: 1, ssd: 0, experts_gib: 0, threads: 0 };
+        // The card decoding at 5 tok/s behind 2000 tokens of prompt is the context's cost, not the
+        // placement's: counted, its floor would fall to 5 and hand the CPU the win.
+        let long = json!({"tokens": {"generated": 128, "decode_tokens_per_s": 5.0}});
+        assert_eq!(learn(&path, card, &long, 2000), Ok(false), "a long-context run joined tune's short ones");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc, "the file changed for a run at another context");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
