@@ -26,6 +26,8 @@ file or the GPU is absent.
 | tune a mixture of experts and run it at the expert budget where it is fastest | `tune.rs` |
 | tune while another run holds the model, and have tune wait its turn | `tune.rs` |
 | put the output head in VRAM beside some of the layers (`--vram-head`) | `head.rs` |
+| give a long prompt and get the same answer sooner: the prompt is read in chunks, on the CPU and with the model wholly in VRAM | `prefill.rs` |
+| hand lemur a prompt too long for a command line as a file (`--prompt-file`), and be told in one line when a context is more than the model holds (`--ctx`) | `long_context.rs` |
 
 ## Being built
 

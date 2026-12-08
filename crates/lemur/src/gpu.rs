@@ -492,9 +492,22 @@ impl ExpertCache {
 
     /// Count a choice of expert `ex` of layer `li`, and bring it to VRAM if it has earned a place.
     fn chosen(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<(), String> {
-        let i = li * self.per_layer + ex;
-        self.uses[i] += 1;
+        self.count(li, ex);
+        self.place(stream, file, li, ex, m)
+    }
+
+    /// Count a choice of expert `ex` of layer `li`. Every choice is counted, in the order tokens make
+    /// them, however it is then placed.
+    fn count(&mut self, li: usize, ex: usize) {
+        self.uses[li * self.per_layer + ex] += 1;
         self.stats.chosen += 1;
+    }
+
+    /// Run a counted choice of expert `ex` of layer `li` where it now belongs: in VRAM if resident,
+    /// copied in if the budget has room or it has been chosen SWAP_MARGIN more times than the coldest
+    /// resident, on the CPU otherwise.
+    fn place(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<(), String> {
+        let i = li * self.per_layer + ex;
         if self.mats.contains_key(&(li, ex)) {
             self.stats.in_vram += 1;
             return Ok(());
