@@ -144,5 +144,5 @@
 <rect class="tune" x="20" y="586" width="920" height="66" rx="10"/>
 <path class="arrow spin" d="M914,619 A14,14 0 1 1 900,605" stroke="#ff3f7a" stroke-width="2" fill="none" marker-end="url(#ah)"/>
 <text class="lab" x="36" y="612">lemur tune</text><text class="tiny" x="144" y="612" fill="#ff3f7a">being built</text>
-<text class="sub" x="36" y="634">try a placement → measure it with lemur-trace → keep the fastest one that fits and gives the same answer</text>
+<text class="sub" x="36" y="634">try a placement → measure it with lemur-trace → keep the smallest as fast as the fastest, that fits and gives the same answer</text>
 </svg>

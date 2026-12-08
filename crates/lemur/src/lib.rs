@@ -186,15 +186,14 @@ impl Model {
         if let Some(g) = &self.gpu {
             g.begin(prompt_ids.len() + max_new)?;
         }
-        let mut logits = Vec::new();
+        let mut next = 0;
         for &t in prompt_ids {
-            logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, t)?;
+            next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;
             self.release_ssd_layers();
         }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
         while n < max_new {
-            let next = qwen3::argmax(&logits);
             if !ignore_eos && self.tok.eos.contains(&next) {
                 break;
             }
@@ -203,7 +202,7 @@ impl Model {
             if n == max_new {
                 break;
             }
-            logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, next)?;
+            next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, next)?;
             self.release_ssd_layers();
         }
         Ok(n)

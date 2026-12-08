@@ -17,7 +17,25 @@ compare numbers only within a table.
 
 Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, greedy decoding,
 256 tokens, decode tok/s as the median of five runs. On the desktop, all three runtimes in one
-session, load average between 5 and 10 from the desktop's own apps. 2026-12-08.
+session, load average between 4 and 9 from the desktop's own apps. 2026-12-08.
+
+| | all layers on the GPU | CPU only |
+|---|---|---|
+| lemur (`fa3f7e4`) | **363.6** (366.1 · 363.6 · 353.8 · 370.2 · 355.0) | 53.4 (53.3 · 53.4 · 53.5 · 54.4 · 50.9) |
+| llama.cpp (`llama-server`, build `aa16847`) | 297.7 (302.4 · 292.3 · 298.2 · 297.7 · 297.2) | 62.9 (63.2 · 64.6 · 62.4 · 62.9 · 61.7) |
+| Ollama 0.18.2 | 271.1 (269.4 · 263.9 · 273.0 · 271.1 · 271.4) | **69.9** (71.0 · 69.9 · 71.4 · 65.8 · 68.5) |
+
+Every runtime produced 256 tokens, and each runtime's five texts were byte-identical. The three
+agree for their first 80 characters. VRAM with every layer on the GPU: lemur's rise about 790 MiB,
+llama.cpp 874 MiB, Ollama 912 MiB.
+
+Between `baa56b8` and `fa3f7e4` only lemur's GPU code changed: Q, K and V in one matvec launch and
+gate and up in another; each residual add inside the RMSNorm after it; q and k normed, rotated
+and written to the KV cache in one launch; every load of the Q8_0 matvec contiguous across the
+warp; and the greedy next token picked on the card. lemur's text on the GPU is byte-identical to
+its text at `baa56b8`, and so are llama.cpp's and Ollama's to theirs.
+
+Earlier the same day, with lemur at `baa56b8`:
 
 | | all layers on the GPU | CPU only |
 |---|---|---|
@@ -25,11 +43,7 @@ session, load average between 5 and 10 from the desktop's own apps. 2026-12-08.
 | llama.cpp (`llama-server`, build `aa16847`) | 299.0 (299.0 · 299.0 · 294.6 · 292.7 · 299.5) | 64.0 (61.1 · 64.0 · 64.0 · 64.0 · 61.8) |
 | Ollama 0.18.2 | 270.1 (270.1 · 271.8 · 269.6 · 270.4 · 264.7) | **71.1** (70.0 · 71.1 · 71.5 · 70.5 · 72.3) |
 
-Every runtime produced 256 tokens, and each runtime's five texts were byte-identical. The three
-agree for their first 80 characters. VRAM with every layer on the GPU: lemur's rise about 790 MiB,
-llama.cpp 874 MiB, Ollama 912 MiB.
-
-The same day, earlier, with lemur at `407fed4`:
+Earlier still, with lemur at `407fed4`:
 
 | | all layers on the GPU | CPU only |
 |---|---|---|

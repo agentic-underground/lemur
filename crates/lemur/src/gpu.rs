@@ -1,6 +1,7 @@
 //! The VRAM tier: the first N layers run on the GPU — norms, QK-norm and RoPE, attention over
 //! a KV cache held in VRAM, SwiGLU, residuals — so the hidden state crosses the bus once on the way
-//! in and once on the way out (or, with every layer and the head placed, only the logits come back).
+//! in and once on the way out (or, with every layer and the head placed, only the greedy next token
+//! comes back).
 //!
 //! A mixture-of-experts layer splits: attention, norms and the router run here, and its experts —
 //! too many for the card — run on the CPU from RAM. Given an expert budget, the card holds the
@@ -55,27 +56,39 @@ __device__ float block_max(float v, float* red) {
 }
 
 // A Q8_0 matrix as `dev_mat` lays it out: every row's quants, rows*cols signed bytes, then every
-// block's f16 scale, rows*cols/32 of them. One warp per row; each lane takes sixteen quants in one
-// 16-byte load, so a warp reads 512 neighbouring bytes per step.
+// block's f16 scale, rows*cols/32 of them. One warp per row; lane l takes the four quants at
+// 4l + 128k, so every load of a step — 128 bytes of quants, 512 of x — is contiguous across the warp.
+__device__ void q8_0_row(const unsigned char* w, const float* x, float* y, int rows, int cols, int row, int lane);
 extern "C" __global__ void q8_0_matvec(const unsigned char* w, const float* x, float* y, int rows, int cols) {
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row < rows) q8_0_row(w, x, y, rows, cols, row, threadIdx.x & 31);
+}
+
+// Up to three Q8_0 matrices of the same input in one launch — Q, K and V; gate and up — their rows
+// numbered on in order across the grid. Each row is computed exactly as q8_0_matvec computes it.
+extern "C" __global__ void q8_0_matvec3(const float* x, int cols,
+                                        const unsigned char* w0, float* y0, int r0,
+                                        const unsigned char* w1, float* y1, int r1,
+                                        const unsigned char* w2, float* y2, int r2) {
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31;
-    if (row >= rows) return;
+    if (row < r0) { q8_0_row(w0, x, y0, r0, cols, row, lane); return; }
+    row -= r0;
+    if (row < r1) { q8_0_row(w1, x, y1, r1, cols, row, lane); return; }
+    row -= r1;
+    if (row < r2) q8_0_row(w2, x, y2, r2, cols, row, lane);
+}
+
+__device__ void q8_0_row(const unsigned char* w, const float* x, float* y, int rows, int cols, int row, int lane) {
     const signed char* q = (const signed char*)w + (size_t)row * cols;
     const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols) + (size_t)row * (cols / 32);
     float acc = 0.0f;
-    for (int c = 16 * lane; c < cols; c += 512) {
-        int4 p = *(const int4*)(q + c);
-        const float4* xv = (const float4*)(x + c);
-        int ws[4] = {p.x, p.y, p.z, p.w};
-        float s = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 4; k++) {
-            float4 a = xv[k];
-            int v = ws[k];
-            s += (float)(signed char)v * a.x + (float)(signed char)(v >> 8) * a.y
-               + (float)(signed char)(v >> 16) * a.z + (float)(signed char)(v >> 24) * a.w;
-        }
+    #pragma unroll 4
+    for (int c = 4 * lane; c < cols; c += 128) {
+        int v = *(const int*)(q + c);
+        float4 a = *(const float4*)(x + c);
+        float s = (float)(signed char)v * a.x + (float)(signed char)(v >> 8) * a.y
+                + (float)(signed char)(v >> 16) * a.z + (float)(signed char)(v >> 24) * a.w;
         float sc;
         asm("cvt.f32.f16 %0, %1;" : "=f"(sc) : "h"(d[c >> 5]));
         acc += sc * s;
@@ -106,15 +119,72 @@ extern "C" __global__ void rmsnorm(float* out, const float* x, const float* w, i
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * r * w[i];
 }
 
+// The index of the largest of x[0..n], as qwen3::argmax picks it: the first index of the maximum,
+// NaN never chosen, 0 when nothing exceeds -inf. argmax_part: each block takes a strided share and
+// writes its best (value, index); argmax_final: one block picks the best of those. A share with
+// nothing above -inf carries index INT_MAX, which never wins a tie.
+__device__ bool am_better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
+// The block's best (v, idx), left in thread 0.
+__device__ void am_block(float& v, int& idx) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    const float ninf = __int_as_float(0xff800000);
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, v, o);
+        int oi = __shfl_down_sync(0xffffffffu, idx, o);
+        if (am_better(ov, oi, v, idx)) { v = ov; idx = oi; }
+    }
+    int w = threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (lane == 0) { sv[w] = v; si[w] = idx; }
+    __syncthreads();
+    if (w == 0) {
+        int nw = blockDim.x / 32;
+        v = lane < nw ? sv[lane] : ninf;
+        idx = lane < nw ? si[lane] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, v, o);
+            int oi = __shfl_down_sync(0xffffffffu, idx, o);
+            if (am_better(ov, oi, v, idx)) { v = ov; idx = oi; }
+        }
+    }
+}
+extern "C" __global__ void argmax_part(const float* x, int n, float* pv, int* pi) {
+    float v = __int_as_float(0xff800000);
+    int idx = 0x7fffffff;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        if (x[i] > v) { v = x[i]; idx = i; }
+    am_block(v, idx);
+    if (threadIdx.x == 0) { pv[blockIdx.x] = v; pi[blockIdx.x] = idx; }
+}
+extern "C" __global__ void argmax_final(const float* pv, const int* pi, int nb, int* out) {
+    float v = __int_as_float(0xff800000);
+    int idx = 0x7fffffff;
+    for (int i = threadIdx.x; i < nb; i += blockDim.x)
+        if (am_better(pv[i], pi[i], v, idx)) { v = pv[i]; idx = pi[i]; }
+    am_block(v, idx);
+    if (threadIdx.x == 0) out[0] = idx == 0x7fffffff ? 0 : idx;
+}
+
+// x += h, then h = rmsnorm(x) * w: the residual add and the next norm in one block. Each thread
+// reads and writes only its own indices, so h may be both the addend and the output, and every
+// value is what add followed by rmsnorm computes.
+extern "C" __global__ void add_rmsnorm(float* x, float* h, const float* w, int n, float eps) {
+    __shared__ float red[32];
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { float a = x[i] + h[i]; x[i] = a; s += a * a; }
+    s = block_sum(s, red);
+    float r = 1.0f / sqrtf(s / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = x[i] * r * w[i];
+}
+
 // The position is read from device memory, here and below, so a captured graph replays every token.
 
-// Per head (one block each, hd threads): RMSNorm with w, then NeoX RoPE at *posp.
-extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, const int* posp, float theta, float eps) {
+// One head, hd threads: RMSNorm with w, then NeoX RoPE at pos, written to h and, when `also` is not
+// null, to `also` as well.
+__device__ void head_norm_rope(float* h, float* also, const float* w, int hd, int pos, float theta, float eps) {
     __shared__ float red[32];
     __shared__ float buf[256];
-    float* h = v + blockIdx.x * hd;
     int i = threadIdx.x;
-    int pos = *posp;
     float a = h[i];
     float s = block_sum(a * a, red);
     float r = 1.0f / sqrtf(s / (float)hd + eps);
@@ -126,9 +196,25 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, const 
         float sn, cs;
         sincosf((float)pos * freq, &sn, &cs);
         float x0 = buf[i], x1 = buf[i + half];
-        h[i] = x0 * cs - x1 * sn;
-        h[i + half] = x0 * sn + x1 * cs;
+        float y0 = x0 * cs - x1 * sn, y1 = x0 * sn + x1 * cs;
+        h[i] = y0;
+        h[i + half] = y1;
+        if (also) { also[i] = y0; also[i + half] = y1; }
     }
+}
+
+// One launch per layer, nh + nkv blocks of hd threads: the query heads are normed and rotated in
+// place; each KV head's k is normed and rotated into the cache at *posp, and its v copied beside it.
+extern "C" __global__ void qk_rope_store(float* q, float* k, const float* v, const float* qw, const float* kw,
+                                         float* kc, float* vc, int nh, int hd, const int* posp, float theta, float eps) {
+    int pos = *posp;
+    int b = blockIdx.x;
+    if (b < nh) { head_norm_rope(q + b * hd, 0, qw, hd, pos, theta, eps); return; }
+    int kh = b - nh;
+    int kvd = (gridDim.x - nh) * hd;
+    float* kcs = kc + (size_t)pos * kvd + kh * hd;
+    head_norm_rope(k + kh * hd, kcs, kw, hd, pos, theta, eps);
+    vc[(size_t)pos * kvd + kh * hd + threadIdx.x] = v[kh * hd + threadIdx.x];
 }
 
 // Split-K attention. attn_partial: one block per (KV head, run of ATT_SPLIT positions) serves every
@@ -137,12 +223,6 @@ extern "C" __global__ void qk_norm_rope(float* v, const float* w, int hd, const 
 // per (query head, split): the run's max score m, its sum of exp l, and its unnormalised V sum.
 // attn_combine rescales the runs to one softmax.
 #define ATT_SPLIT 16
-// The cache at *posp gets this token's k and v.
-extern "C" __global__ void kv_store(float* kc, float* vc, const float* k, const float* v, int kvd, const int* posp) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t at = (size_t)*posp * kvd;
-    if (i < kvd) { kc[at + i] = k[i]; vc[at + i] = v[i]; }
-}
 
 // S runs are launched, enough for the whole cache; a run starting past *posp has nothing to do.
 extern "C" __global__ void attn_partial(float* part, const float* q, const float* kc, const float* vc,
@@ -287,10 +367,13 @@ struct DevHead {
 
 struct Kernels {
     matvec: CudaFunction,
+    matvec3: CudaFunction,
     f32_matvec: CudaFunction,
     rmsnorm: CudaFunction,
-    qk_norm_rope: CudaFunction,
-    kv_store: CudaFunction,
+    add_rmsnorm: CudaFunction,
+    argmax_part: CudaFunction,
+    argmax_final: CudaFunction,
+    qk_rope_store: CudaFunction,
     attn_partial: CudaFunction,
     attn_combine: CudaFunction,
     swiglu: CudaFunction,
@@ -367,6 +450,11 @@ struct State {
     vc: Vec<CudaSlice<f32>>,
     /// The position being computed, for the kernels to read.
     pos: CudaSlice<i32>,
+    /// The greedy next token, picked from the logits on the device, and the per-block bests it is
+    /// picked from.
+    next: CudaSlice<i32>,
+    am_v: CudaSlice<f32>,
+    am_i: CudaSlice<i32>,
     /// A dense forward captured once and replayed each token; dropped when the caches move.
     graph: Option<Graph>,
     /// Positions the caches hold room for now; grown a chunk at a time, never past `cap`.
@@ -385,6 +473,8 @@ const KV_CHUNK: usize = 512;
 
 /// Positions per attention run; must match `ATT_SPLIT` in the kernel source.
 const ATT_SPLIT: usize = 16;
+/// Blocks in the first pass of the device argmax; the second pass is one block of this many threads.
+const AM_BLOCKS: u32 = 128;
 
 pub struct Gpu {
     stream: Arc<CudaStream>,
@@ -422,10 +512,13 @@ impl Gpu {
         let k = |name: &str| module.load_function(name).map_err(|err| format!("GPU: kernel {name}: {err}"));
         let f = Kernels {
             matvec: k("q8_0_matvec")?,
+            matvec3: k("q8_0_matvec3")?,
             f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
-            qk_norm_rope: k("qk_norm_rope")?,
-            kv_store: k("kv_store")?,
+            add_rmsnorm: k("add_rmsnorm")?,
+            argmax_part: k("argmax_part")?,
+            argmax_final: k("argmax_final")?,
+            qk_rope_store: k("qk_rope_store")?,
             attn_partial: k("attn_partial")?,
             attn_combine: k("attn_combine")?,
             swiglu: k("swiglu")?,
@@ -515,9 +608,9 @@ impl Gpu {
         self.layers.len()
     }
 
-    /// The logits for the final hidden state `x`, when the head is in VRAM and the last layers ran on
-    /// the CPU: `x` crosses to the card once. None without the head placed.
-    pub fn head_logits(&self, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
+    /// The greedy next token for the final hidden state `x`, when the head is in VRAM and the last
+    /// layers ran on the CPU: `x` crosses to the card once. None without the head placed.
+    pub fn head_next(&self, x: &[f32]) -> Result<Option<u32>, String> {
         let Some(hd_) = &self.head else { return Ok(None) };
         let mut guard = self.state.lock().unwrap();
         let st = guard.as_mut().ok_or("GPU: head before begin")?;
@@ -525,9 +618,32 @@ impl Gpu {
         self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
         self.rmsnorm(&mut st.h, &st.x, &hd_.norm, d)?;
         self.matvec(&hd_.w, &st.h, &mut st.logits)?;
-        let logits = self.stream.clone_dtoh(&st.logits).map_err(e("download logits"))?;
+        self.argmax(&st.logits, &mut st.am_v, &mut st.am_i, &mut st.next)?;
+        self.download_next(st).map(Some)
+    }
+
+    /// Queue the argmax of the logits into `next`, on the device: AM_BLOCKS partial bests into
+    /// `pv`/`pi`, then one block over those.
+    fn argmax(&self, logits: &CudaSlice<f32>, pv: &mut CudaSlice<f32>, pi: &mut CudaSlice<i32>, next: &mut CudaSlice<i32>) -> Result<(), String> {
+        let (n, nb) = (self.cfg.vocab as i32, AM_BLOCKS as i32);
+        let cfg = LaunchConfig { grid_dim: (AM_BLOCKS, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.argmax_part);
+        l.arg(logits).arg(&n).arg(&mut *pv).arg(&mut *pi);
+        // SAFETY: logits holds vocab floats when the head is placed; pv and pi hold AM_BLOCKS each.
+        unsafe { l.launch(cfg) }.map_err(e("argmax_part"))?;
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (AM_BLOCKS, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.argmax_final);
+        l.arg(&*pv).arg(&*pi).arg(&nb).arg(next);
+        // SAFETY: pv and pi hold AM_BLOCKS each, all written above; next holds one int.
+        unsafe { l.launch(cfg) }.map_err(e("argmax_final")).map(|_| ())
+    }
+
+    /// The four bytes of the token the last argmax picked, after the stream has drained.
+    fn download_next(&self, st: &State) -> Result<u32, String> {
+        let mut t = [0i32; 1];
+        self.stream.memcpy_dtoh(&st.next, &mut t).map_err(e("download next token"))?;
         self.stream.synchronize().map_err(e("sync"))?;
-        Ok(Some(logits))
+        Ok(t[0] as u32)
     }
 
     /// Fresh activations and a zeroed KV cache for a sequence of up to `cap` positions.
@@ -552,6 +668,9 @@ impl Gpu {
             kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
+            next: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
+            am_v: z(AM_BLOCKS as usize)?,
+            am_i: self.stream.alloc_zeros::<i32>(AM_BLOCKS as usize).map_err(e("alloc activations"))?,
             graph: None,
             held: KV_CHUNK.min(cap),
             cap,
@@ -569,12 +688,57 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("matvec")).map(|_| ())
     }
 
+    /// Two or three matrices of the same input `x` in one launch, when all are Q8_0 of one width;
+    /// otherwise one launch each. Every row is computed as `matvec` computes it.
+    fn matvec_group(&self, x: &CudaSlice<f32>, mats: &mut [(&DevMat, &mut CudaSlice<f32>)]) -> Result<(), String> {
+        let cols = mats[0].0.cols;
+        if mats.len() > 3 || mats.iter().any(|(m, _)| m.f32 || m.cols != cols) {
+            for (m, y) in mats.iter_mut() {
+                self.matvec(m, x, y)?;
+            }
+            return Ok(());
+        }
+        let rows: Vec<i32> = (0..3).map(|i| mats.get(i).map_or(0, |(m, _)| m.rows)).collect();
+        let wpb = 8u32;
+        let total: u32 = rows.iter().map(|&r| r as u32).sum();
+        let cfg = LaunchConfig { grid_dim: (total.div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.matvec3);
+        l.arg(x).arg(&cols);
+        let n = mats.len();
+        let (head, tail) = mats.split_at_mut(1);
+        let (m0, y0) = &mut head[0];
+        l.arg(&m0.w).arg(&mut **y0).arg(&rows[0]);
+        match tail {
+            [(m1, y1)] => {
+                l.arg(&m1.w).arg(&mut **y1).arg(&rows[1]);
+                // An absent third: no row reaches it (r2 = 0), so its pointers are never read.
+                l.arg(&m1.w).arg(&m1.w).arg(&rows[2]);
+            }
+            [(m1, y1), (m2, y2)] => {
+                l.arg(&m1.w).arg(&mut **y1).arg(&rows[1]);
+                l.arg(&m2.w).arg(&mut **y2).arg(&rows[2]);
+            }
+            _ => return Err(format!("GPU: matvec_group takes two or three matrices, not {n}")),
+        }
+        // SAFETY: each w holds its rows*cols/32 Q8_0 blocks; x has cols floats; each y has its rows.
+        unsafe { l.launch(cfg) }.map_err(e("matvec3")).map(|_| ())
+    }
+
     fn rmsnorm(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, w: &CudaSlice<f32>, n: i32) -> Result<(), String> {
         let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(&self.f.rmsnorm);
         l.arg(out).arg(x).arg(w).arg(&n).arg(&self.cfg.eps);
         // SAFETY: out, x and w each hold n floats.
         unsafe { l.launch(cfg) }.map_err(e("rmsnorm")).map(|_| ())
+    }
+
+    /// `x += h`, then `h = rmsnorm(x) * w`, in one launch.
+    fn add_rmsnorm(&self, x: &mut CudaSlice<f32>, h: &mut CudaSlice<f32>, w: &CudaSlice<f32>, n: i32) -> Result<(), String> {
+        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.add_rmsnorm);
+        l.arg(x).arg(h).arg(w).arg(&n).arg(&self.cfg.eps);
+        // SAFETY: x, h and w each hold n floats.
+        unsafe { l.launch(cfg) }.map_err(e("add_rmsnorm")).map(|_| ())
     }
 
     fn elementwise(&self, f: &CudaFunction, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>, n: i32) -> Result<(), String> {
@@ -585,10 +749,11 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("elementwise")).map(|_| ())
     }
 
-    /// Run the placed layers on `x` at position `pos`. With the head placed, returns the logits;
-    /// otherwise writes the hidden state back into `x` and returns None. A MoE layer's experts run
-    /// here when cached in VRAM, and on the CPU from `file` otherwise.
-    pub fn forward(&self, x: &mut [f32], pos: usize, net: &Qwen3, file: &[u8]) -> Result<Option<Vec<f32>>, String> {
+    /// Run the placed layers on `x` at position `pos`. With the head placed, returns the greedy next
+    /// token, picked on the device so only its four bytes come back; otherwise writes the hidden
+    /// state back into `x` and returns None. A MoE layer's experts run here when cached in VRAM, and
+    /// on the CPU from `file` otherwise.
+    pub fn forward(&self, x: &mut [f32], pos: usize, net: &Qwen3, file: &[u8]) -> Result<Option<u32>, String> {
         let c = &self.cfg;
         let kvd = c.n_kv * c.head_dim;
         let mut guard = self.state.lock().unwrap();
@@ -627,15 +792,12 @@ impl Gpu {
         } else {
             self.layers_on(st, net, file)?;
         }
-        let out = match head {
-            Some(_) => Some(self.stream.clone_dtoh(&st.logits).map_err(e("download logits"))?),
-            None => {
-                self.stream.memcpy_dtoh(&st.x, x).map_err(e("download x"))?;
-                None
-            }
-        };
+        if head.is_some() {
+            return self.download_next(st).map(Some);
+        }
+        self.stream.memcpy_dtoh(&st.x, x).map_err(e("download x"))?;
         self.stream.synchronize().map_err(e("sync"))?;
-        Ok(out)
+        Ok(None)
     }
 
     /// Queue every placed layer, and the head when it is placed with every layer, on the stream. The
@@ -643,32 +805,28 @@ impl Gpu {
     fn layers_on(&self, st: &mut State, net: &Qwen3, file: &[u8]) -> Result<(), String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
-        let kvd = (c.n_kv * c.head_dim) as i32;
         let runs = st.held.div_ceil(ATT_SPLIT) as i32;
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, .. } = st;
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, next, am_v, am_i, .. } = st;
         let (mut hv, mut sv, mut ev, mut yv) =
             (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model], vec![0.0f32; c.d_model]);
         let mut cache = self.cache.lock().unwrap();
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
+        // Each residual add is folded into the norm after it; the first layer's norm has none before it.
+        if let Some(l0) = self.layers.first() {
+            self.rmsnorm(h, dx, &l0.attn_norm, d)?;
+        }
         for (li, l) in self.layers.iter().enumerate() {
-            self.rmsnorm(h, dx, &l.attn_norm, d)?;
-            self.matvec(&l.q, h, q)?;
-            self.matvec(&l.k, h, k)?;
-            self.matvec(&l.v, h, v)?;
-            for (vec, w, heads) in [(&mut *q, &l.q_norm, nh), (&mut *k, &l.k_norm, nkv)] {
-                let cfg = LaunchConfig { grid_dim: (heads as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
-                let mut b = self.stream.launch_builder(&self.f.qk_norm_rope);
-                b.arg(vec).arg(w).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
-                // SAFETY: vec holds heads*hd floats, w holds hd; hd ≤ 256 was checked at placement.
-                unsafe { b.launch(cfg) }.map_err(e("qk_norm_rope"))?;
-            }
+            self.matvec_group(h, &mut [(&l.q, &mut *q), (&l.k, &mut *k), (&l.v, &mut *v)])?;
             {
-                let cfg = LaunchConfig { grid_dim: ((kvd as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let (kcl, vcl) = (&mut kc[li], &mut vc[li]);
-                let mut b = self.stream.launch_builder(&self.f.kv_store);
-                b.arg(kcl).arg(vcl).arg(&*k).arg(&*v).arg(&kvd).arg(&*p);
-                // SAFETY: the caches hold held*kvd floats and the position is below held; k and v hold kvd.
-                unsafe { b.launch(cfg) }.map_err(e("kv_store"))?;
+                let mut b = self.stream.launch_builder(&self.f.qk_rope_store);
+                b.arg(&mut *q).arg(&mut *k).arg(&*v).arg(&l.q_norm).arg(&l.k_norm).arg(kcl).arg(vcl);
+                b.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
+                // SAFETY: q holds nh*hd floats, k and v nkv*hd = kvd, each norm hd; the caches hold
+                // held*kvd floats and the position is below held; hd ≤ 256 was checked at placement.
+                unsafe { b.launch(cfg) }.map_err(e("qk_rope_store"))?;
             }
             {
                 let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -684,12 +842,10 @@ impl Gpu {
                 unsafe { b.launch(cfg) }.map_err(e("attn_combine"))?;
             }
             self.matvec(&l.o, att, h)?;
-            self.elementwise(&self.f.add, dx, h, d)?;
-            self.rmsnorm(h, dx, &l.ffn_norm, d)?;
+            self.add_rmsnorm(dx, h, &l.ffn_norm, d)?;
             match &l.ffn {
                 DevFfn::Dense { gate, up, down } => {
-                    self.matvec(gate, h, g)?;
-                    self.matvec(up, h, u)?;
+                    self.matvec_group(h, &mut [(gate, &mut *g), (up, &mut *u)])?;
                     self.elementwise(&self.f.swiglu, g, u, dff)?;
                     self.matvec(down, g, h)?;
                 }
@@ -732,11 +888,15 @@ impl Gpu {
                     self.elementwise(&self.f.add, h, moe, d)?;
                 }
             }
-            self.elementwise(&self.f.add, dx, h, d)?;
+            match (self.layers.get(li + 1), head) {
+                (Some(next), _) => self.add_rmsnorm(dx, h, &next.attn_norm, d)?,
+                (None, Some(hd_)) => self.add_rmsnorm(dx, h, &hd_.norm, d)?,
+                (None, None) => self.elementwise(&self.f.add, dx, h, d)?,
+            }
         }
-        if let Some(hd_) = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer) {
-            self.rmsnorm(h, dx, &hd_.norm, d)?;
+        if let Some(hd_) = head {
             self.matvec(&hd_.w, h, logits)?;
+            self.argmax(logits, am_v, am_i, next)?;
         }
         Ok(())
     }

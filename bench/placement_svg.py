@@ -4,7 +4,8 @@ speed, with a strip showing where each of its layers lived and the measurements 
     python3 -I bench/placement_svg.py Qwen3-0.6B-Q8_0.placement.json > tune-qwen3-0.6b.svg
 
 Everything drawn comes from the file: the strip from "layers" and "head", the bar from
-decode_tok_s.median, the whisker from the spread of decode_tok_s.runs. Standard library only.
+decode_tok_s.median, the whisker from the spread of decode_tok_s.runs, and the marks from "winner" and
+"fastest". Standard library only.
 """
 import json, sys
 from html import escape
@@ -40,6 +41,7 @@ def main(path):
     n_layers = max(len(c["layers"]) for c in cands)
     top = max(max(c["decode_tok_s"]["runs"] + [first_run(c) or 0]) for c in cands)
     moe = any(first_run(c) is not None for c in cands)
+    fastest = d["candidates"][d["fastest"]] if d.get("fastest") is not None else None
 
     cell, gap = 9, 2
     strip_w = n_layers * (cell + gap) + 6 + 18
@@ -89,6 +91,8 @@ def main(path):
         vram = f'{c["peak_vram_mib"]:.0f} MiB' if c["peak_vram_mib"] else "—"
         ssd = f'{c["ssd_mib_per_token"]:.0f} MiB' if c["ssd_mib_per_token"] else "—"
         mark = "★ kept" if win else ("" if c["verdict"] == "ok" else f'✗ {c["verdict"]}')
+        if c is fastest and not win:
+            mark = "fastest · ★ is as fast, on less VRAM"
         o.append(f'<text x="{x_txt}" y="{y + 15}" font-size="11" fill="#b9a7e8">{vram:>8} · {ssd:>7} · '
                  f'{escape(c["flags"])}<tspan dx="12" fill="#ffb21a">{mark}</tspan></text>')
 

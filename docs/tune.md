@@ -10,7 +10,8 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
 
 ## The rule
 
-> **The fastest median decode among the placements that give the CPU's answer and fit the budget.**
+> **The smallest placement that runs as fast as the fastest, among those that give the CPU's answer
+> and fit the budget.**
 
 1. **The candidates.** CPU only first, as the reference; then the first ¼, ½, ¾ and all of the
    layers in VRAM; then the last quarter on the SSD, once with the rest on the CPU and once with
@@ -18,10 +19,14 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
 2. **Each is run for real.** Through the real `lemur` binary with [`lemur-trace`](trace.md)
    watching: `--reps` times (default 3), `--max-tokens` tokens each (default 128), always the same
    prompt.
-3. **Disqualified:** a placement whose text differs from the CPU reference's (`wrong_answer`), and
-   one whose peak VRAM by NVML's account is over `--vram-budget` (`over_budget`).
-4. **The winner** has the highest median decode rate of the rest, and `lemur run` uses it whenever
-   no placement flag is given.
+3. **Disqualified:** a placement that did not run (`failed`), one whose text differs from the CPU
+   reference's (`wrong_answer`), and one whose peak VRAM by NVML's account is over `--vram-budget`
+   (`over_budget`).
+4. **The fastest** is the one with the highest median decode rate of the rest.
+5. **The winner.** A placement whose best run reaches the fastest one's slowest run is the same
+   speed, within the noise between runs. Of those, the winner holds the least VRAM, and the faster
+   median breaks a tie. So when more VRAM buys no measurable speed, the card is left free.
+   `lemur run` uses the winner whenever no placement flag is given.
 
 | flag | default | meaning |
 |---|---|---|
@@ -40,7 +45,8 @@ One JSON file holds everything needed to check the decision:
 - `machine`: CPU threads, RAM, and every GPU with its VRAM. No hostname.
 - `workload`: prompt tokens, decode tokens, reps.
 - `vram_budget_mib`.
-- `winner`: an index into `candidates`.
+- `winner` and `fastest`: indexes into `candidates`, or null when nothing qualified. The table
+  `lemur tune` prints, and the picture below, mark the fastest when it is not the winner.
 
 Each candidate records:
 
@@ -72,4 +78,15 @@ never writes your `<model>.experts.json`.
 Each candidate in the placement file then carries `experts`: `vram_gib` and `first_run_tok_s`. A
 `lemur run` with no placement flags takes the winner's expert budget as well as its layers, and an
 explicit `--vram-experts` still wins. `bench/placement_svg.py` marks each candidate's first run
-beside its bar.
+beside its bar:
+
+<p align="center">
+  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 20 GiB of experts on the card kept at 79.0 tok/s, against 7.5 on the CPU alone" width="100%">
+</p>
+
+Qwen3-30B-A3B Q8_0 (31 GB), `e0363bd`, one RTX 3090 24 GB of a two-card machine with 32 CPU
+threads, no `--vram-budget`, three runs of 128 tokens per candidate, 2026-12-08. All eight gave the
+CPU's answer. Every 4 GiB of experts the card holds buys speed, up to 20 GiB at 79.0 tok/s: ten
+times the CPU alone, and seven times every layer on the card with its experts left in RAM. The
+first run at 20 GiB, before any use counts existed, made 43.8 tok/s. This is one tuning run, and its
+numbers move a few percent from run to run.

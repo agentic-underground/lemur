@@ -14,6 +14,28 @@ fn n(v: &serde_json::Value, k: &str) -> f64 {
     v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"))
 }
 
+fn runs(c: &serde_json::Value) -> Vec<f64> {
+    c["decode_tok_s"]["runs"].as_array().expect("runs").iter().map(|x| x.as_f64().unwrap()).collect()
+}
+
+/// The winner is right-sized: among the placements that fit and answer right, its best run reaches
+/// the slowest run of the fastest, and nothing holding less VRAM also does.
+fn assert_right_sized(v: &serde_json::Value) {
+    let cands = v["candidates"].as_array().expect("candidates");
+    let w = &cands[v["winner"].as_u64().expect("winner") as usize];
+    let f = &cands[v["fastest"].as_u64().unwrap_or_else(|| panic!("no fastest in {v}")) as usize];
+    let qualified = |c: &&serde_json::Value| c["verdict"] == "ok" || c["verdict"] == "winner";
+    for c in cands.iter().filter(qualified) {
+        assert!(n(f, "/decode_tok_s/median") >= n(c, "/decode_tok_s/median"), "{c} is faster than the fastest {f}");
+    }
+    let floor = runs(f).into_iter().fold(f64::INFINITY, f64::min);
+    let best = |c: &serde_json::Value| runs(c).into_iter().fold(f64::NEG_INFINITY, f64::max);
+    assert!(best(w) >= floor, "the winner {w} never reaches the fastest {f}");
+    for c in cands.iter().filter(qualified).filter(|c| n(c, "/peak_vram_mib") < n(w, "/peak_vram_mib")) {
+        assert!(best(c) < floor, "{c} reaches the fastest {f} in less VRAM than the winner {w}");
+    }
+}
+
 #[test]
 fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() {
     if let Err(skip) = model(MODEL_FILE) {
@@ -79,10 +101,7 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     assert_eq!(w["answer_matches_reference"], true, "{w}");
     assert!(n(w, "/peak_vram_mib") <= BUDGET_MIB, "the winner is over budget: {w}");
     assert!(n(w, "/peak_vram_mib") > 0.0, "the winner placed nothing in VRAM though some fits: {w}");
-    // Fastest of those that fit and answer right.
-    for c in cands.iter().filter(|c| c["verdict"] == "ok") {
-        assert!(n(w, "/decode_tok_s/median") >= n(c, "/decode_tok_s/median"), "{c} beat the winner {w}");
-    }
+    assert_right_sized(&v);
     assert!(stdout.contains(w["flags"].as_str().unwrap()), "the table does not show the winner:\n{stdout}");
 
     // Which cards a placement used is the witness's account: the CPU reference used none, and the
@@ -192,9 +211,7 @@ fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastes
     assert_eq!(w["answer_matches_reference"], true, "{w}");
     assert!(n(w, "/peak_vram_mib") <= MOE_BUDGET_MIB, "the winner is over budget: {w}");
     assert!(n(w, "/experts/vram_gib") > 0.0, "the winner keeps no experts in VRAM though they fit: {w}");
-    for c in cands.iter().filter(|c| c["verdict"] == "ok") {
-        assert!(n(w, "/decode_tok_s/median") >= n(c, "/decode_tok_s/median"), "{c} beat the winner {w}");
-    }
+    assert_right_sized(&v);
     assert!(stdout.contains(w["flags"].as_str().unwrap()), "the table does not show the winner:\n{stdout}");
 
     // Run it with no placement flags: the experts come back into VRAM at the winner's budget.

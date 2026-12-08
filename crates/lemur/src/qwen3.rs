@@ -194,8 +194,9 @@ impl Qwen3 {
         self.layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m) } else { None }).collect()
     }
 
-    /// Feed one token at `s.pos`; returns logits over the vocabulary.
-    pub fn forward(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32) -> Result<Vec<f32>, String> {
+    /// Feed one token at `s.pos`; returns the greedy next token, the argmax of the logits. With the
+    /// head in VRAM the argmax is taken there, so the logits never cross to the host.
+    pub fn next_token(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32) -> Result<u32, String> {
         let mv = |m: Mat, x: &[f32], out: &mut [f32]| -> Result<(), String> {
             matvec(file, m, x, out);
             Ok(())
@@ -220,9 +221,9 @@ impl Qwen3 {
         // The GPU layers come first and run whole on the device.
         let on_gpu = gpu.map_or(0, Gpu::n_layers);
         if let Some(g) = gpu.filter(|_| on_gpu > 0) {
-            if let Some(logits) = g.forward(&mut x, pos, self, file)? {
+            if let Some(next) = g.forward(&mut x, pos, self, file)? {
                 s.pos += 1;
-                return Ok(logits);
+                return Ok(next);
             }
         }
 
@@ -297,15 +298,15 @@ impl Qwen3 {
                 }
             }
         }
-        if let Some(logits) = gpu.map(|g| g.head_logits(&x)).transpose()?.flatten() {
+        if let Some(next) = gpu.map(|g| g.head_next(&x)).transpose()?.flatten() {
             s.pos += 1;
-            return Ok(logits);
+            return Ok(next);
         }
         rmsnorm(&mut h, &x, &vec_of(file, self.out_norm), c.eps);
         let mut logits = vec![0.0f32; self.lm_head.rows];
         mv(self.lm_head, &h, &mut logits)?;
         s.pos += 1;
-        Ok(logits)
+        Ok(argmax(&logits))
     }
 }
 

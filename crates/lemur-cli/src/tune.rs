@@ -141,8 +141,10 @@ pub struct Measured {
     pub first_run_tok_s: Option<f64>,
 }
 
-/// The verdict on each candidate, and the winner: the fastest median decode among those that ran,
-/// answered as the CPU reference did, and stayed within the VRAM budget.
+/// The verdict on each candidate, and the winner. A candidate qualifies when it ran, answered as
+/// the CPU reference did, and stayed within the VRAM budget. Among those, a candidate whose best
+/// run reaches the slowest run of the fastest (by median) is the same speed within run-to-run
+/// noise; the winner is the one of these that holds the least VRAM, the faster median on a tie.
 pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<usize>) {
     let mut v: Vec<&'static str> = ms
         .iter()
@@ -158,11 +160,27 @@ pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<
             }
         })
         .collect();
-    let winner = (0..ms.len()).filter(|&i| v[i] == "ok").max_by(|&a, &b| median(&ms[a].rates).total_cmp(&median(&ms[b].rates)));
+    let winner = fastest(ms, &v).and_then(|f| {
+        let floor = ms[f].rates.iter().copied().fold(f64::INFINITY, f64::min);
+        (0..ms.len())
+            .filter(|&i| v[i] == "ok" && ms[i].rates.iter().copied().fold(f64::NEG_INFINITY, f64::max) >= floor)
+            .min_by(|&a, &b| {
+                ms[a].peak_vram_mib
+                    .total_cmp(&ms[b].peak_vram_mib)
+                    .then(median(&ms[b].rates).total_cmp(&median(&ms[a].rates)))
+            })
+    });
     if let Some(w) = winner {
         v[w] = "winner";
     }
     (v, winner)
+}
+
+/// The candidate with the fastest median decode among those that qualified (`ok` or `winner`).
+pub fn fastest(ms: &[Measured], verdicts: &[&str]) -> Option<usize> {
+    (0..ms.len())
+        .filter(|&i| matches!(verdicts[i], "ok" | "winner"))
+        .max_by(|&a, &b| median(&ms[a].rates).total_cmp(&median(&ms[b].rates)))
 }
 
 pub struct Args<'a> {
@@ -328,6 +346,7 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
         "vram_budget_mib": if a.budget_mib.is_finite() { json!(a.budget_mib) } else { Value::Null },
         "candidates": cands,
         "winner": winner,
+        "fastest": fastest(ms, &verdicts),
     });
     (doc, winner)
 }
@@ -356,10 +375,12 @@ pub fn table(doc: &Value) -> String {
         "answer",
         "verdict"
     );
+    let fastest = doc["fastest"].as_u64().map(|f| f as usize);
     for i in order {
         let c = &cands[i];
+        let mark = if fastest == Some(i) && c["verdict"] != "winner" { " · fastest, same speed as the winner within its runs" } else { "" };
         s += &format!(
-            " {:<36} {:>5.1} tok/s {:>6.0} MiB {:>7.1} MiB  {:<7} {}\n",
+            " {:<36} {:>5.1} tok/s {:>6.0} MiB {:>7.1} MiB  {:<7} {}{mark}\n",
             c["flags"].as_str().unwrap_or(""),
             num(c, "/decode_tok_s/median"),
             num(c, "/peak_vram_mib"),
@@ -479,6 +500,30 @@ mod tests {
         let mut failed = m(7, 999.0, 0.0, true);
         failed.ran = false;
         assert_eq!(verdicts(&[failed], 700.0), (vec!["failed"], None));
+    }
+
+    /// Runs of the 30B on a 3090 with 8, 12 and 16 GiB of experts, as tune measured them.
+    #[test]
+    fn the_winner_is_the_smallest_whose_runs_reach_the_fastest() {
+        let at = |gib: u32, runs: &[f64], mib: f64| Measured {
+            placement: Placement { vram: 48, ssd: 0, experts_gib: gib },
+            rates: runs.to_vec(),
+            ..m(48, 0.0, mib, true)
+        };
+        let ms = [
+            at(8, &[31.52, 33.09, 32.60], 9762.0),
+            at(12, &[37.94, 37.76, 38.42], 13858.0),
+            at(16, &[38.27, 39.21, 38.57], 17954.0),
+        ];
+        // 16 GiB has the fastest median, but 12 GiB's best run reaches 16's slowest: they are one
+        // speed, and 12 holds 4096 MiB less. 8 GiB is slower in every run.
+        let (v, w) = verdicts(&ms, f64::INFINITY);
+        assert_eq!(w, Some(1));
+        assert_eq!(v, ["ok", "winner", "ok"]);
+        assert_eq!(fastest(&ms, &v), Some(2));
+        // With one run each, nothing reaches the fastest but itself.
+        let single = [at(12, &[38.42], 13858.0), at(16, &[38.57], 17954.0)];
+        assert_eq!(verdicts(&single, f64::INFINITY).1, Some(1));
     }
 
     #[test]
