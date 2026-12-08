@@ -14,6 +14,14 @@ fn n(v: &serde_json::Value, k: &str) -> f64 {
     v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"))
 }
 
+/// One tune story at a time: the busy story loads the CPU on purpose, and every other story here
+/// measures CPU rows that load would read as slow.
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn runs(c: &serde_json::Value) -> Vec<f64> {
     c["decode_tok_s"]["runs"].as_array().expect("runs").iter().map(|x| x.as_f64().unwrap()).collect()
 }
@@ -38,6 +46,7 @@ fn assert_right_sized(v: &serde_json::Value) {
 
 #[test]
 fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() {
+    let _alone = alone();
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
     }
@@ -132,6 +141,7 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
 /// so, and measures only once it is alone with the file, so neither run's numbers are the other's.
 #[test]
 fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
+    let _alone = alone();
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
     }
@@ -159,12 +169,65 @@ fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
     assert!(stderr.contains("waiting"), "tune waited without saying so:\n{stderr}");
 }
 
+/// Something else keeps four cores busy for the whole tune — a build, another lane's benchmark. Tune
+/// says which placements ran beside it and by how much, and crowns none of them: a placement file
+/// measured on a busy machine would pass the machine's load off as the placement's speed.
+#[test]
+fn a_person_tunes_on_a_busy_machine_and_tune_says_so_instead_of_crowning_a_winner() {
+    let _alone = alone();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    const SPINNERS: usize = 4;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spinners: Vec<_> = (0..SPINNERS)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+                }
+            })
+        })
+        .collect();
+    let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-busy-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let placement = dir.0.join("placement.json");
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "16", "--reps", "1"])
+            .arg("--out")
+            .arg(&placement),
+    )
+    .wait();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    spinners.into_iter().for_each(|s| s.join().unwrap());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    // The person is told, in words, and the exit code says no placement was chosen.
+    assert!(!out.status.success(), "tune crowned a winner on a busy machine:\n{stdout}\n{stderr}");
+    assert!(stderr.contains("busy"), "tune did not say the machine was busy:\n{stderr}");
+    // The numbers are kept, each with what else was running beside it.
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&placement).expect("tune wrote no placement file")).unwrap();
+    assert!(v["winner"].is_null(), "a winner on a busy machine: {v}");
+    for c in v["candidates"].as_array().expect("candidates") {
+        // The spinners are 4 cores, but a short run that itself wants every core takes some of
+        // theirs: here they read 2.8 and up, beside 64-token runs 4.1-5.0. At rest: 0.5-1.0.
+        assert!(n(c, "/host/foreign_cpu_cores") >= 2.0, "the spinners went unseen: {c}");
+        assert_eq!(c["verdict"], "disturbed", "{c}");
+    }
+    assert!(stdout.contains("disturbed"), "the table does not mark the disturbed rows:\n{stdout}");
+}
+
 const MOE_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
 /// Attention, router and head hold ~1570 MiB; this budget leaves room for 0, 2 and 4 GiB of experts.
 const MOE_BUDGET_MIB: f64 = 6000.0;
 
 #[test]
 fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastest() {
+    let _alone = alone();
     if let Err(skip) = model(MOE_FILE) {
         return println!("{skip}");
     }

@@ -20,8 +20,12 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
    watching: `--reps` times (default 3), `--max-tokens` tokens each (default 128), always the same
    prompt.
 3. **Disqualified:** a placement that did not run (`failed`), one whose text differs from the CPU
-   reference's (`wrong_answer`), and one whose peak VRAM by NVML's account is over `--vram-budget`
-   (`over_budget`).
+   reference's (`wrong_answer`), one whose peak VRAM by NVML's account is over `--vram-budget`
+   (`over_budget`), and one measured on a busy machine (`disturbed`). Around every run, tune reads
+   the machine's busy CPU time from `/proc/stat` and subtracts the run's own, from `getrusage`.
+   If, during the worst of its runs, other processes used more than 1.75 CPU cores, the placement's
+   numbers are kept in the file, but it cannot win: its speed is partly the machine's load. Tune
+   says so in words, and exits non-zero when no placement qualifies.
 4. **The fastest** is the one with the highest median decode rate of the rest.
 5. **The winner.** A placement whose best run reaches the fastest one's slowest run is the same
    speed, within the noise between runs. Of those, the winner holds the least VRAM, and the faster
@@ -53,6 +57,7 @@ Each candidate records:
 - `flags`, and `layers` (one tier per layer), and `head`.
 - `decode_tok_s` (the median and every run), `first_token_s` and `peak_vram_mib`.
 - `ssd_mib_per_token`, `gpus_used` (from NVML), `answer_matches_reference` and `verdict`.
+- `host`: `foreign_cpu_cores`, the most CPU cores other processes used during any of its runs.
 
 `bench/placement_svg.py` draws a placement file as a picture, and reads every value from the file:
 

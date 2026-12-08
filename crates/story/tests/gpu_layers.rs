@@ -87,3 +87,31 @@ fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
     // 55 tok/s, about the AVX2 CPU's 54-58; on-device decodes ~180. It must clear 2.5x the CPU.
     assert!(ra >= 2.5 * rc, "all layers in VRAM decoded under 2.5x the CPU: {ra} vs {rc}");
 }
+
+fn paragraph(vram: &str) -> String {
+    let out = Run::spawn(Command::new(lemur_bin()).args([
+        "run", "--model", "qwen3-0.6b", "--max-tokens", "96", "--vram", vram,
+        "--prompt", "The history of the printing press begins",
+    ]))
+    .wait();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "lemur --vram {vram} exited {:?}\n{stdout}", out.status);
+    stdout
+}
+
+#[test]
+fn a_paragraph_decoded_on_the_gpu_reads_word_for_word_as_on_the_cpu() {
+    // A one-sentence answer has wide margins; a paragraph is long enough for any difference in the
+    // arithmetic to change a word, which is what makes the CPU an exact reference for the GPU.
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if Command::new("nvidia-smi").arg("-L").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let (cpu, gpu) = (paragraph("0"), paragraph("28"));
+    let at = cpu.chars().zip(gpu.chars()).take_while(|(a, b)| a == b).count();
+    assert!(cpu.len() > 300, "the CPU paragraph is too short to be a reference:\n{cpu}");
+    assert_eq!(gpu, cpu, "the GPU paragraph left the CPU's at char {at}");
+}

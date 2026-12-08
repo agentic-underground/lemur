@@ -210,13 +210,23 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         eprintln!("lemur: {}: {e}", out.display());
         return ExitCode::from(EXIT_RUN_FAILED);
     }
+    let cands = doc["candidates"].as_array().map_or(&[][..], Vec::as_slice);
+    let busy: Vec<f64> = cands.iter().filter(|c| c["verdict"] == "disturbed").filter_map(|c| c.pointer("/host/foreign_cpu_cores").and_then(|x| x.as_f64())).collect();
+    if !busy.is_empty() {
+        eprintln!(
+            "lemur tune: the machine was busy — {} of {} placements ran while other processes used up to {:.1} CPU cores, so their speed is partly the machine's load and none of them can win. Tune again when the machine is quiet.",
+            busy.len(),
+            cands.len(),
+            busy.iter().copied().fold(0.0, f64::max)
+        );
+    }
     match winner {
         Some(_) => {
             println!(" saved → {}", out.display());
             ExitCode::SUCCESS
         }
         None => {
-            eprintln!("lemur: no placement fit the budget and answered as the CPU did; the table is saved in {}", out.display());
+            eprintln!("lemur: no placement fit the budget, answered as the CPU did and ran on a quiet machine; the table is saved in {}", out.display());
             ExitCode::from(EXIT_BAD_PLACEMENT)
         }
     }

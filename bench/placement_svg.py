@@ -91,6 +91,8 @@ def main(path):
         vram = f'{c["peak_vram_mib"]:.0f} MiB' if c["peak_vram_mib"] else "—"
         ssd = f'{c["ssd_mib_per_token"]:.0f} MiB' if c["ssd_mib_per_token"] else "—"
         mark = "★ kept" if win else ("" if c["verdict"] == "ok" else f'✗ {c["verdict"]}')
+        if c["verdict"] == "disturbed" and "host" in c:
+            mark += f': others used {c["host"]["foreign_cpu_cores"]:.1f} CPU cores'
         if c is fastest and not win:
             mark = "fastest · ★ is as fast, on less VRAM"
         o.append(f'<text x="{x_txt}" y="{y + 15}" font-size="11" fill="#b9a7e8">{vram:>8} · {ssd:>7} · '
@@ -104,10 +106,14 @@ def main(path):
         o.append(f'<path d="M{x_bar + 4} {ly - 8} l-4 -4 h8 z" fill="{FIRST}"/>'
                  f'<text x="{x_bar + 12}" y="{ly - 8}" font-size="11" fill="#8f7fc4">first run, no expert use counts '
                  f'yet · the bar: later runs, most-used experts preloaded</text>')
-    o.append(f'<text x="300" y="{ly + 10}" font-size="11" fill="#8f7fc4">every candidate gave the reference answer '
-             f'unless marked ✗ · peak VRAM from NVML · SSD from /proc/&lt;pid&gt;/io</text>'
-             if all(c["answer_matches_reference"] for c in cands) else
-             f'<text x="300" y="{ly + 10}" font-size="11" fill="#8f7fc4">✗ marks a candidate that was disqualified</text>')
+    struck = any(c["verdict"] not in ("ok", "winner") for c in cands)
+    if not all(c["answer_matches_reference"] for c in cands):
+        legend = "✗ marks a candidate that was disqualified"
+    elif struck:
+        legend = "every candidate gave the reference answer · ✗ marks one that cannot win, and why"
+    else:
+        legend = "every candidate gave the reference answer unless marked ✗ · peak VRAM from NVML · SSD from /proc/&lt;pid&gt;/io"
+    o.append(f'<text x="300" y="{ly + 10}" font-size="11" fill="#8f7fc4">{legend}</text>')
     o.append("</g></svg>")
     sys.stdout.write("\n".join(o) + "\n")
 

@@ -139,10 +139,20 @@ pub struct Measured {
     /// With experts cached by use: the decode rate of the first run, which starts with no counts
     /// and fills the cache as tokens choose experts. `rates` are the runs after it, preloaded.
     pub first_run_tok_s: Option<f64>,
+    /// The most CPU, in cores, that other processes used while any of this candidate's runs was
+    /// running: the machine's busy time from `/proc/stat` less the run's own.
+    pub foreign_cpu_cores: f64,
 }
 
+/// Other processes using more than this many cores beside a run make its rate the machine's load as
+/// much as the placement's speed: on a 3090 the 30B split read 7.2 tok/s at load 19, 10.4-10.6 quiet.
+/// On the 32-core GPU server at rest (its VMs and services) others read 0.53-1.04 cores per run;
+/// beside 2 spinning loops 2.51-2.71, beside 4 4.11-5.00. The bar sits between the quiet and the busy.
+pub const DISTURBED_CORES: f64 = 1.75;
+
 /// The verdict on each candidate, and the winner. A candidate qualifies when it ran, answered as
-/// the CPU reference did, and stayed within the VRAM budget. Among those, a candidate whose best
+/// the CPU reference did, stayed within the VRAM budget, and ran with no more than
+/// [`DISTURBED_CORES`] of other processes' CPU beside it. Among those, a candidate whose best
 /// run reaches the slowest run of the fastest (by median) is the same speed within run-to-run
 /// noise; the winner is the one of these that holds the least VRAM, the faster median on a tie.
 pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<usize>) {
@@ -155,6 +165,8 @@ pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<
                 "wrong_answer"
             } else if m.peak_vram_mib > budget_mib {
                 "over_budget"
+            } else if m.foreign_cpu_cores > DISTURBED_CORES {
+                "disturbed"
             } else {
                 "ok"
             }
@@ -196,10 +208,38 @@ pub struct Args<'a> {
     pub moe: bool,
 }
 
-/// One traced run of the real CLI: its text, and the witness's report.
-/// `counts` is tune's own expert-use file, never the person's beside the model.
-fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(String, Value), String> {
+/// The machine's busy CPU time so far, in seconds: the `/proc/stat` cpu columns user, nice, system,
+/// irq, softirq and steal (guest time is already inside user and nice).
+fn machine_busy_s() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let cols: Vec<u64> = stat.lines().next()?.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    let busy: u64 = [0, 1, 2, 5, 6, 7].iter().filter_map(|&i| cols.get(i)).sum();
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then(|| busy as f64 / hz as f64)
+}
+
+/// CPU time, in seconds, that this process's finished children (and theirs) have used so far.
+fn children_cpu_s() -> f64 {
+    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut r) };
+    let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    s(r.ru_utime) + s(r.ru_stime)
+}
+
+/// Cores of CPU that other processes used across a run of `wall_s` seconds: the machine's busy
+/// time over the run, less the run's own.
+pub fn foreign_cores(machine_busy_s: f64, own_cpu_s: f64, wall_s: f64) -> f64 {
+    if wall_s <= 0.0 {
+        return 0.0;
+    }
+    ((machine_busy_s - own_cpu_s) / wall_s).max(0.0)
+}
+
+/// One traced run of the real CLI: its text, the witness's report, and the cores of CPU other
+/// processes used while it ran. `counts` is tune's own expert-use file, never the person's.
+fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(String, Value, f64), String> {
     let _ = std::fs::remove_file(out);
+    let (busy0, own0, start) = (machine_busy_s(), children_cpu_s(), std::time::Instant::now());
     let o = Command::new(a.exe)
         .args(["run", "--trace", "--ignore-eos", "--prompt", a.prompt])
         .arg("--model")
@@ -213,13 +253,18 @@ fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(Stri
         .arg(out)
         .output()
         .map_err(|e| format!("cannot start {}: {e}", a.exe.display()))?;
+    let wall_s = start.elapsed().as_secs_f64();
+    let foreign = match (busy0, machine_busy_s()) {
+        (Some(b0), Some(b1)) => foreign_cores(b1 - b0, children_cpu_s() - own0, wall_s),
+        _ => 0.0,
+    };
     if !o.status.success() {
         let err = String::from_utf8_lossy(&o.stderr);
         let first = err.lines().find(|l| l.starts_with("lemur")).unwrap_or("").to_string();
         return Err(format!("exited {:?} {first}", o.status.code()));
     }
     let report: Value = serde_json::from_slice(&std::fs::read(out).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok((String::from_utf8_lossy(&o.stdout).into_owned(), report))
+    Ok((String::from_utf8_lossy(&o.stdout).into_owned(), report, foreign))
 }
 
 fn num(v: &Value, k: &str) -> f64 {
@@ -247,13 +292,15 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
             answer_matches_reference: true,
             gpus_used: vec![],
             first_run_tok_s: None,
+            foreign_cpu_cores: 0.0,
         };
         let _ = std::fs::remove_file(&counts);
         let first = usize::from(p.experts_gib > 0);
         let mut firsts = vec![];
         for rep in 0..a.reps.max(1) + first {
             match traced_run(a, p, &tmp, &counts) {
-                Ok((text, r)) => {
+                Ok((text, r, foreign)) => {
+                    m.foreign_cpu_cores = m.foreign_cpu_cores.max(foreign);
                     let reference = reference.get_or_insert_with(|| text.clone());
                     m.answer_matches_reference &= text == *reference;
                     let rate = num(&r, "/tokens/decode_tokens_per_s");
@@ -282,7 +329,8 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
         m.first_token_s = median(&firsts);
         if m.ran {
             let first = m.first_run_tok_s.map_or(String::new(), |r| format!("  (first run {r:.1})"));
-            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}", p.flags(), median(&m.rates), m.peak_vram_mib));
+            let busy = if m.foreign_cpu_cores > DISTURBED_CORES { format!("  (busy: others used {:.1} cores)", m.foreign_cpu_cores) } else { String::new() };
+            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}{busy}", p.flags(), median(&m.rates), m.peak_vram_mib));
         }
         out.push(m);
     }
@@ -333,6 +381,7 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
                 "gpus_used": m.gpus_used,
                 "ssd_mib_per_token": m.ssd_mib_per_token,
                 "answer_matches_reference": m.answer_matches_reference,
+                "host": {"foreign_cpu_cores": m.foreign_cpu_cores},
                 "verdict": v,
             })
         })
@@ -358,9 +407,10 @@ pub fn table(doc: &Value) -> String {
     let rank = |v: &Value| match v["verdict"].as_str() {
         Some("winner") => 0,
         Some("ok") => 1,
-        Some("over_budget") => 2,
-        Some("wrong_answer") => 3,
-        _ => 4,
+        Some("disturbed") => 2,
+        Some("over_budget") => 3,
+        Some("wrong_answer") => 4,
+        _ => 5,
     };
     order.sort_by(|&a, &b| {
         rank(&cands[a]).cmp(&rank(&cands[b])).then(num(&cands[b], "/decode_tok_s/median").total_cmp(&num(&cands[a], "/decode_tok_s/median")))
@@ -486,7 +536,22 @@ mod tests {
             answer_matches_reference: same,
             gpus_used: vec![],
             first_run_tok_s: None,
+            foreign_cpu_cores: 0.0,
         }
+    }
+
+    #[test]
+    fn a_run_beside_other_work_is_disturbed_and_cannot_win() {
+        // 47 s of machine busy time over a 10 s run whose own CPU was 22 s: others used 2.5 cores.
+        assert!((foreign_cores(47.0, 22.0, 10.0) - 2.5).abs() < 1e-9);
+        // Busy time below the run's own (counter granularity) is no other work, not negative work.
+        assert_eq!(foreign_cores(9.9, 10.0, 10.0), 0.0);
+        // A machine's own services at rest (1.04 measured) do not disturb a run; two busy loops do.
+        let quiet = Measured { foreign_cpu_cores: 1.04, ..m(0, 44.0, 0.0, true) };
+        let busy = Measured { foreign_cpu_cores: 2.5, ..m(28, 300.0, 600.0, true) };
+        let (v, w) = verdicts(&[quiet, busy], f64::INFINITY);
+        assert_eq!(v, ["winner", "disturbed"]);
+        assert_eq!(w, Some(0));
     }
 
     #[test]
