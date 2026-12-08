@@ -32,11 +32,11 @@ pub struct Model {
     ssd_ranges: Vec<(usize, usize)>,
     /// What the CPU layers' KV cache stores.
     kv: qwen3::KvType,
-    /// How many prompt tokens a CPU run reads at once.
+    /// How many prompt tokens a run reads at once, on the CPU or wholly in VRAM.
     prompt_chunk: usize,
 }
 
-/// How many prompt tokens a CPU run reads at once unless told otherwise.
+/// How many prompt tokens a run reads at once unless told otherwise.
 pub const DEFAULT_PROMPT_CHUNK: u32 = 64;
 
 impl Model {
@@ -200,7 +200,8 @@ impl Model {
         self.kv = kv;
     }
 
-    /// Read a CPU run's prompt `n` tokens at a time (at least 1). The answer is the same at every `n`.
+    /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in
+    /// VRAM. The answer is the same at every `n`.
     pub fn set_prompt_chunk(&mut self, n: usize) {
         self.prompt_chunk = n.max(1);
     }
@@ -219,6 +220,9 @@ impl Model {
             // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
             let logits = self.net.prefill(&self.map, &mut s, prompt_ids, self.prompt_chunk)?;
             next = qwen3::argmax_on(&logits, threads::active_team());
+        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty()) {
+            // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
+            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.prompt_chunk)?;
         } else {
             for &t in prompt_ids {
                 next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;

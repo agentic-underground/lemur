@@ -320,6 +320,38 @@ The two tied; the race used no flags, whose better run was 0.1 tok/s faster. Eac
 texts across both races are byte-identical, and lemur's and llama.cpp's agree for their first 615
 characters. `lemur tune`'s run on this card the same day picked 20 GiB too; see [tune](tune.md).
 
+## `--kv-f16`, the attention cache in f16 — lemur at `7c7e52e`, the desktop, 2026-12-09
+
+**Opt-in.** lemur's default cache is f32, and every race on this page ran with the default.
+`--kv-f16` stores the CPU layers' attention cache in f16. That halves the memory each token of
+context costs, and the output can differ from the f32 cache's.
+
+**What it buys is memory.** The `kv_cache` story test runs lemur with each cache and reads how fast
+its anonymous memory grows per token: the f16 run grew at **0.445** of the f32 run's rate.
+
+**Speed changes little:** within noise to 5% faster. `just ab` ran lemur with and without the flag alternately, five runs each,
+on the CPU with the card hidden, on lemur's own clock and prompt:
+
+| tokens | f32 tok/s | f16 tok/s | f16 / f32 |
+|---|---|---|---|
+| 256 | 78.9 | 79.8 | 1.01× (0.99 to 1.02) |
+| 2048 | 58.4 | 57.8 | 0.99× (0.98 to 1.00) |
+
+The same comparison on the server, at `93bc3c2`, used `--vram 0` with a card visible to lemur, which
+placed nothing on it. Only at 8192 tokens did f16 come out more than 2% ahead:
+
+| tokens | f32 tok/s | f16 tok/s | f16 / f32 |
+|---|---|---|---|
+| 256 | 69.1 | 69.6 | 1.01× (0.99 to 1.03, 5 runs) |
+| 2048 | 50.4 | 51.1 | 1.01× (1.01 to 1.02, 5 runs) |
+| 8192 | 26.2 | 27.6 | 1.05× (1.05 to 1.05, 3 runs) |
+
+**The text can differ.** On `just ab`'s prompt the f16 text matched the f32 text in every row above. On the
+race prompt above, at 256 tokens, the two first differ at character 538, after *"…its screen
+flickering with a soft glow. As he"*. The f32 cache goes on *"approached, he noticed something
+strange"*, and the f16 cache goes on *"sat there, he felt a strange connection to the machine"*.
+Both are coherent stories from there on.
+
 ## Qwen3-0.6B placements — story tests, `962bae4`, the desktop, 2026-12-08
 
 | placement | decode tok/s |

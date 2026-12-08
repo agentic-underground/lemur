@@ -362,6 +362,29 @@ impl Qwen3 {
         Ok(self.head_logits(file, &last))
     }
 
+    /// Feed `tokens` from `s.pos` on with the whole model in VRAM, `chunk` at a time; return the
+    /// greedy token after the last. Needs `gpu.can_prefill()`. The tokens and the cache on the card
+    /// are `next_token`'s, one token at a time, bit for bit.
+    pub fn prefill_gpu(&self, file: &[u8], gpu: &Gpu, s: &mut Session, tokens: &[u32], chunk: usize) -> Result<u32, String> {
+        if tokens.is_empty() {
+            return Err("prefill: no tokens".into());
+        }
+        if s.pos + tokens.len() > s.cap {
+            return Err(format!("context full at {} tokens", s.cap));
+        }
+        let d = self.cfg.d_model;
+        let mut next = 0;
+        for part in tokens.chunks(chunk.max(1)) {
+            let mut xs = vec![0.0f32; part.len() * d];
+            for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
+                quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
+            }
+            next = gpu.prefill(&xs, s.pos, part.len())?;
+            s.pos += part.len();
+        }
+        Ok(next)
+    }
+
     /// `tokens` at positions `s.pos..`, through every layer: the hidden state of the last.
     fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32]) -> Vec<f32> {
         let c = &self.cfg;
@@ -1063,8 +1086,8 @@ mod tests {
     }
 
     /// A random Qwen3 small enough to run in a unit test: Q8_0 matrices and f32 norms in one buffer,
-    /// one dense layer and one MoE layer.
-    fn tiny_qwen3(rnd: &mut impl FnMut() -> u64) -> (Qwen3, Vec<u8>) {
+    /// a layer for each of `moe`, MoE where it is true.
+    fn tiny_qwen3(rnd: &mut impl FnMut() -> u64, moe: &[bool]) -> (Qwen3, Vec<u8>) {
         let (d, hd, nh, nkv, d_ff, vocab, experts) = (64, 32, 4, 2, 96, 50, 4);
         let mut file = Vec::new();
         let mut q8 = |file: &mut Vec<u8>, rows: usize, cols: usize| {
@@ -1084,7 +1107,7 @@ mod tests {
         };
         let embed = q8(&mut file, vocab, d);
         let mut layers = Vec::new();
-        for moe in [false, true] {
+        for &moe in moe {
             let (attn_norm, q, k, v, o) = (norm(&mut file, d), q8(&mut file, nh * hd, d), q8(&mut file, nkv * hd, d), q8(&mut file, nkv * hd, d), q8(&mut file, d, nh * hd));
             let (q_norm, k_norm, ffn_norm) = (norm(&mut file, hd), norm(&mut file, hd), norm(&mut file, d));
             let ffn = if moe {
@@ -1098,20 +1121,56 @@ mod tests {
         }
         let out_norm = norm(&mut file, d);
         let lm_head = q8(&mut file, vocab, d);
-        let cfg = Config { n_layer: 2, d_model: d, d_ff, n_head: nh, n_kv: nkv, head_dim: hd, rope_theta: 1e6, eps: 1e-6, vocab, ctx_max: 256 };
+        let cfg = Config { n_layer: layers.len(), d_model: d, d_ff, n_head: nh, n_kv: nkv, head_dim: hd, rope_theta: 1e6, eps: 1e-6, vocab, ctx_max: 256 };
         (Qwen3 { cfg, embed, layers, out_norm, lm_head }, file)
     }
 
-    #[test]
-    fn a_prompt_fed_in_chunks_leaves_the_logits_and_cache_of_one_token_at_a_time() {
-        let mut seed = 0xa54f_f53a_5f1d_36f1u64;
-        let mut rnd = move || {
+    fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
+        }
+    }
+
+    #[test]
+    fn a_prompt_fed_to_the_card_in_chunks_leaves_the_token_logits_and_cache_of_one_token_at_a_time() {
+        let mut rnd = xorshift(0x5eed_9a11_c0de_f00d);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
         };
-        let (net, file) = tiny_qwen3(&mut rnd);
+        assert!(gpu.can_prefill(), "a dense Q8_0 model wholly in VRAM");
+        let tokens: Vec<u32> = (0..37).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        // One token at a time, through the captured forward every decode step runs.
+        gpu.begin(64).unwrap();
+        let mut one = net.session(64, KvType::F32);
+        let mut want = 0;
+        for &t in &tokens {
+            want = net.next_token(&file, Some(&gpu), &mut one, t).unwrap();
+        }
+        let (logits, kc, vc) = gpu.on_card(tokens.len()).unwrap();
+        for chunk in [1, 5, 16, 64] {
+            gpu.begin(64).unwrap();
+            let mut s = net.session(64, KvType::F32);
+            let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap();
+            let (l2, k2, v2) = gpu.on_card(tokens.len()).unwrap();
+            assert_eq!((got, s.pos), (want, one.pos), "chunks of {chunk}: the next token and position");
+            assert!(bits(&l2) == bits(&logits), "chunks of {chunk}: the last logits differ from one token at a time");
+            for li in 0..kc.len() {
+                assert!(bits(&k2[li]) == bits(&kc[li]), "chunks of {chunk}: layer {li}'s keys differ from one token at a time");
+                assert!(bits(&v2[li]) == bits(&vc[li]), "chunks of {chunk}: layer {li}'s values differ from one token at a time");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_fed_in_chunks_leaves_the_logits_and_cache_of_one_token_at_a_time() {
+        let mut rnd = xorshift(0xa54f_f53a_5f1d_36f1);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, true]);
         let tokens: Vec<u32> = (0..37).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for kv in [KvType::F32, KvType::F16] {

@@ -97,6 +97,44 @@ __device__ void q8_0_row(const unsigned char* w, const float* x, float* y, int r
     if (lane == 0) y[row] = acc;
 }
 
+// A Q8_0 matrix times B columns of x, row after row in x and y: y[b * rows + row]. One warp per row
+// and MM_COLS columns, so a row's weights are read once for all of them; every column's sum is the
+// same operations in the same order as q8_0_row's, so each equals q8_0_matvec of that column alone.
+#define MM_COLS 8
+extern "C" __global__ void q8_0_matmul(const unsigned char* w, const float* x, float* y, int rows, int cols, int B) {
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int lane = threadIdx.x & 31;
+    int b0 = blockIdx.y * MM_COLS;
+    if (row >= rows) return;
+    int nb = min(MM_COLS, B - b0);
+    const signed char* q = (const signed char*)w + (size_t)row * cols;
+    const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols) + (size_t)row * (cols / 32);
+    float acc[MM_COLS];
+    #pragma unroll
+    for (int j = 0; j < MM_COLS; j++) acc[j] = 0.0f;
+    #pragma unroll 4
+    for (int c = 4 * lane; c < cols; c += 128) {
+        int v = *(const int*)(q + c);
+        float sc;
+        asm("cvt.f32.f16 %0, %1;" : "=f"(sc) : "h"(d[c >> 5]));
+        #pragma unroll
+        for (int j = 0; j < MM_COLS; j++) {
+            if (j < nb) {
+                float4 a = *(const float4*)(x + (size_t)(b0 + j) * cols + c);
+                float s = (float)(signed char)v * a.x + (float)(signed char)(v >> 8) * a.y
+                        + (float)(signed char)(v >> 16) * a.z + (float)(signed char)(v >> 24) * a.w;
+                acc[j] += sc * s;
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < MM_COLS; j++) {
+        float a = acc[j];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+        if (lane == 0 && j < nb) y[(size_t)(b0 + j) * rows + row] = a;
+    }
+}
+
 // One warp per row of an F32 matrix.
 extern "C" __global__ void f32_matvec(const float* w, const float* x, float* y, int rows, int cols) {
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -109,9 +147,11 @@ extern "C" __global__ void f32_matvec(const float* w, const float* x, float* y, 
     if (lane == 0) y[row] = acc;
 }
 
-// out = x * rsqrt(mean(x^2) + eps) * w; one block.
+// out = x * rsqrt(mean(x^2) + eps) * w; one block per row of n.
 extern "C" __global__ void rmsnorm(float* out, const float* x, const float* w, int n, float eps) {
     __shared__ float red[32];
+    out += (size_t)blockIdx.x * n;
+    x += (size_t)blockIdx.x * n;
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i] * x[i];
     s = block_sum(s, red);
@@ -167,9 +207,11 @@ extern "C" __global__ void argmax_final(const float* pv, const int* pi, int nb, 
 
 // x += h, then h = rmsnorm(x) * w: the residual add and the next norm in one block. Each thread
 // reads and writes only its own indices, so h may be both the addend and the output, and every
-// value is what add followed by rmsnorm computes.
+// value is what add followed by rmsnorm computes. One block per row of n.
 extern "C" __global__ void add_rmsnorm(float* x, float* h, const float* w, int n, float eps) {
     __shared__ float red[32];
+    x += (size_t)blockIdx.x * n;
+    h += (size_t)blockIdx.x * n;
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) { float a = x[i] + h[i]; x[i] = a; s += a * a; }
     s = block_sum(s, red);
@@ -205,13 +247,17 @@ __device__ void head_norm_rope(float* h, float* also, const float* w, int hd, in
 
 // One launch per layer, nh + nkv blocks of hd threads: the query heads are normed and rotated in
 // place; each KV head's k is normed and rotated into the cache at *posp, and its v copied beside it.
+// blockIdx.y is a row of a chunk: position *posp + y, its q, k and v the y-th row of each.
 extern "C" __global__ void qk_rope_store(float* q, float* k, const float* v, const float* qw, const float* kw,
                                          float* kc, float* vc, int nh, int hd, const int* posp, float theta, float eps) {
-    int pos = *posp;
+    int pos = *posp + blockIdx.y;
     int b = blockIdx.x;
+    int kvd = (gridDim.x - nh) * hd;
+    q += (size_t)blockIdx.y * nh * hd;
+    k += (size_t)blockIdx.y * kvd;
+    v += (size_t)blockIdx.y * kvd;
     if (b < nh) { head_norm_rope(q + b * hd, 0, qw, hd, pos, theta, eps); return; }
     int kh = b - nh;
-    int kvd = (gridDim.x - nh) * hd;
     float* kcs = kc + (size_t)pos * kvd + kh * hd;
     head_norm_rope(k + kh * hd, kcs, kw, hd, pos, theta, eps);
     vc[(size_t)pos * kvd + kh * hd + threadIdx.x] = v[kh * hd + threadIdx.x];
@@ -225,12 +271,16 @@ extern "C" __global__ void qk_rope_store(float* q, float* k, const float* v, con
 #define ATT_SPLIT 16
 
 // S runs are launched, enough for the whole cache; a run starting past *posp has nothing to do.
+// blockIdx.z is a row of a chunk: position *posp + z, its query the z-th row of q, its runs the z-th
+// nh * S of part.
 extern "C" __global__ void attn_partial(float* part, const float* q, const float* kc, const float* vc,
                                         int nh, int nkv, int hd, const int* posp, float scale, int S) {
     __shared__ float qs[8 * 256];
     __shared__ float sc[8][ATT_SPLIT];
     __shared__ float ml[8][2];
-    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = *posp + 1;
+    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = *posp + blockIdx.z + 1;
+    q += (size_t)blockIdx.z * nh * hd;
+    part += (size_t)blockIdx.z * nh * S * (hd + 2);
     int t0 = s * ATT_SPLIT;
     if (t0 >= n) return;
     int L = min(n, t0 + ATT_SPLIT) - t0;
@@ -270,10 +320,13 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
 
 // One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
 // part holds S runs per head; the first (*posp + 1) / ATT_SPLIT, rounded up, were written.
+// blockIdx.y is a row of a chunk, as in attn_partial.
 extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S, const int* posp) {
-    int h = blockIdx.x, d = threadIdx.x;
+    int h = blockIdx.x, d = threadIdx.x, nh = gridDim.x;
+    part += (size_t)blockIdx.y * nh * S * (hd + 2);
+    out += (size_t)blockIdx.y * nh * hd;
     const float* p = part + (size_t)h * S * (hd + 2);
-    int used = (*posp + ATT_SPLIT) / ATT_SPLIT;
+    int used = (*posp + blockIdx.y + ATT_SPLIT) / ATT_SPLIT;
     float M = -3.0e38f;
     for (int s = 0; s < used; s++) M = fmaxf(M, p[s * (hd + 2)]);
     float num = 0.0f, den = 0.0f;
@@ -368,6 +421,7 @@ struct DevHead {
 struct Kernels {
     matvec: CudaFunction,
     matvec3: CudaFunction,
+    matmul: CudaFunction,
     f32_matvec: CudaFunction,
     rmsnorm: CudaFunction,
     add_rmsnorm: CudaFunction,
@@ -509,6 +563,8 @@ const KV_CHUNK: usize = 512;
 
 /// Positions per attention run; must match `ATT_SPLIT` in the kernel source.
 const ATT_SPLIT: usize = 16;
+/// Columns per warp of `q8_0_matmul`; must match `MM_COLS` in the kernel source.
+const MM_COLS: u32 = 8;
 /// Blocks in the first pass of the device argmax; the second pass is one block of this many threads.
 const AM_BLOCKS: u32 = 128;
 
@@ -549,6 +605,7 @@ impl Gpu {
         let f = Kernels {
             matvec: k("q8_0_matvec")?,
             matvec3: k("q8_0_matvec3")?,
+            matmul: k("q8_0_matmul")?,
             f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
             add_rmsnorm: k("add_rmsnorm")?,
@@ -768,20 +825,170 @@ impl Gpu {
     }
 
     fn rmsnorm(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, w: &CudaSlice<f32>, n: i32) -> Result<(), String> {
-        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        self.rmsnorm_rows(out, x, w, n, 1)
+    }
+
+    /// `rmsnorm` of each of `rows` rows of n.
+    fn rmsnorm_rows(&self, out: &mut CudaSlice<f32>, x: &CudaSlice<f32>, w: &CudaSlice<f32>, n: i32, rows: u32) -> Result<(), String> {
+        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(&self.f.rmsnorm);
         l.arg(out).arg(x).arg(w).arg(&n).arg(&self.cfg.eps);
-        // SAFETY: out, x and w each hold n floats.
+        // SAFETY: out and x each hold rows*n floats, w n.
         unsafe { l.launch(cfg) }.map_err(e("rmsnorm")).map(|_| ())
     }
 
     /// `x += h`, then `h = rmsnorm(x) * w`, in one launch.
     fn add_rmsnorm(&self, x: &mut CudaSlice<f32>, h: &mut CudaSlice<f32>, w: &CudaSlice<f32>, n: i32) -> Result<(), String> {
-        let cfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
+        self.add_rmsnorm_rows(x, h, w, n, 1)
+    }
+
+    /// `add_rmsnorm` of each of `rows` rows of n.
+    fn add_rmsnorm_rows(&self, x: &mut CudaSlice<f32>, h: &mut CudaSlice<f32>, w: &CudaSlice<f32>, n: i32, rows: u32) -> Result<(), String> {
+        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(&self.f.add_rmsnorm);
         l.arg(x).arg(h).arg(w).arg(&n).arg(&self.cfg.eps);
-        // SAFETY: x, h and w each hold n floats.
+        // SAFETY: x and h each hold rows*n floats, w n.
         unsafe { l.launch(cfg) }.map_err(e("add_rmsnorm")).map(|_| ())
+    }
+
+    /// `y = m · x` for `b` columns of x, row after row in x and in y. Q8_0 only.
+    fn matmul(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize) -> Result<(), String> {
+        let wpb = 4u32;
+        let cfg = LaunchConfig {
+            grid_dim: ((m.rows as u32).div_ceil(wpb), (b as u32).div_ceil(MM_COLS), 1),
+            block_dim: (32 * wpb, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bi = b as i32;
+        let mut l = self.stream.launch_builder(&self.f.matmul);
+        l.arg(&m.w).arg(x).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
+        // SAFETY: w holds rows*cols/32 Q8_0 blocks; x has b*cols floats; y has b*rows.
+        unsafe { l.launch(cfg) }.map_err(e("matmul")).map(|_| ())
+    }
+
+    /// Room in the KV caches for positions below `upto`, grown a chunk at a time.
+    fn grow(&self, st: &mut State, upto: usize) -> Result<(), String> {
+        let kvd = self.cfg.n_kv * self.cfg.head_dim;
+        while upto > st.held {
+            let grown = (st.held + KV_CHUNK).min(st.cap);
+            for cache in [&mut st.kc, &mut st.vc] {
+                for c in cache.iter_mut() {
+                    let mut bigger = self.stream.alloc_zeros::<f32>(grown * kvd).map_err(e("grow KV cache"))?;
+                    self.stream.memcpy_dtod(&*c, &mut bigger.slice_mut(0..st.held * kvd)).map_err(e("copy KV cache"))?;
+                    *c = bigger;
+                }
+            }
+            st.held = grown;
+            // The captured graph points at the caches just replaced.
+            st.graph = None;
+        }
+        Ok(())
+    }
+
+    /// What is on the card: the last logits, and every layer's K and V cache for the first `n`
+    /// positions.
+    #[cfg(test)]
+    pub(crate) fn on_card(&self, n: usize) -> Result<(Vec<f32>, Vec<Vec<f32>>, Vec<Vec<f32>>), String> {
+        let kvd = self.cfg.n_kv * self.cfg.head_dim;
+        let guard = self.state.lock().unwrap();
+        let st = guard.as_ref().ok_or("GPU: nothing begun")?;
+        let get = |s: &CudaSlice<f32>, len: usize| -> Result<Vec<f32>, String> {
+            let mut v = vec![0.0f32; s.len()];
+            self.stream.memcpy_dtoh(s, &mut v).map_err(e("download"))?;
+            v.truncate(len);
+            Ok(v)
+        };
+        let logits = get(&st.logits, self.cfg.vocab)?;
+        let kc = st.kc.iter().map(|c| get(c, n * kvd)).collect::<Result<_, _>>()?;
+        let vc = st.vc.iter().map(|c| get(c, n * kvd)).collect::<Result<_, _>>()?;
+        self.stream.synchronize().map_err(e("sync"))?;
+        Ok((logits, kc, vc))
+    }
+
+    /// Whether `prefill` can read a prompt on this placement: a dense model with every layer and the
+    /// head in VRAM, every matrix Q8_0.
+    pub fn can_prefill(&self) -> bool {
+        let q8 = |m: &DevMat| !m.f32;
+        self.experts == 0
+            && self.layers.len() == self.cfg.n_layer
+            && self.head.as_ref().is_some_and(|h| q8(&h.w))
+            && self.layers.iter().all(|l| {
+                [&l.q, &l.k, &l.v, &l.o].into_iter().all(q8)
+                    && matches!(&l.ffn, DevFfn::Dense { gate, up, down } if q8(gate) && q8(up) && q8(down))
+            })
+    }
+
+    /// Read `b` positions from `pos0` at once, `xs` their embeddings row after row, through every
+    /// layer and the head; returns the greedy token after the last. Every position's keys and values
+    /// land in the cache, and every value is the one `forward` computes for that position alone: each
+    /// kernel runs per row exactly as it runs for one. Needs `can_prefill`.
+    pub fn prefill(&self, xs: &[f32], pos0: usize, b: usize) -> Result<u32, String> {
+        let c = &self.cfg;
+        let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
+        let (qd, kvd) = (c.n_head * c.head_dim, c.n_kv * c.head_dim);
+        if !self.can_prefill() || b == 0 || xs.len() != b * c.d_model {
+            return Err("GPU: prefill needs a dense model wholly in VRAM, and one embedding per position".into());
+        }
+        let head = self.head.as_ref().expect("can_prefill");
+        let mut guard = self.state.lock().unwrap();
+        let st = guard.as_mut().ok_or("GPU: prefill before begin")?;
+        if pos0 + b > st.cap {
+            return Err(format!("GPU: context full at {} tokens", st.cap));
+        }
+        self.grow(st, pos0 + b)?;
+        let runs = st.held.div_ceil(ATT_SPLIT) as i32;
+        let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
+        let mut x = self.stream.clone_htod(xs).map_err(e("upload chunk"))?;
+        let (mut h, mut q, mut k, mut v, mut att) = (z(b * c.d_model)?, z(b * qd)?, z(b * kvd)?, z(b * kvd)?, z(b * qd)?);
+        let (mut g, mut u) = (z(b * c.d_ff)?, z(b * c.d_ff)?);
+        let mut part = z(b * c.n_head * runs as usize * (c.head_dim + 2))?;
+        self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
+        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let rows = b as u32;
+        let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, .. } = st;
+        self.rmsnorm_rows(&mut h, &x, &self.layers[0].attn_norm, d, rows)?;
+        for (li, l) in self.layers.iter().enumerate() {
+            self.matmul(&l.q, &h, &mut q, b)?;
+            self.matmul(&l.k, &h, &mut k, b)?;
+            self.matmul(&l.v, &h, &mut v, b)?;
+            {
+                let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+                let mut l2 = self.stream.launch_builder(&self.f.qk_rope_store);
+                l2.arg(&mut q).arg(&mut k).arg(&v).arg(&l.q_norm).arg(&l.k_norm).arg(&mut kc[li]).arg(&mut vc[li]);
+                l2.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
+                // SAFETY: q holds b*nh*hd floats, k and v b*kvd, each norm hd; the caches hold held*kvd
+                // floats and pos0 + b ≤ held; hd ≤ 256 was checked at placement.
+                unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
+            }
+            {
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, rows), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut l2 = self.stream.launch_builder(&self.f.attn_partial);
+                l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                // SAFETY: every position of the chunk was stored above, and attends below its own;
+                // part holds b*nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                unsafe { l2.launch(cfg) }.map_err(e("attn_partial"))?;
+                let cfg = LaunchConfig { grid_dim: (nh as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+                let mut l2 = self.stream.launch_builder(&self.f.attn_combine);
+                l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(&*p);
+                // SAFETY: part holds b*nh*runs runs, each position's written above; att holds b*nh*hd floats.
+                unsafe { l2.launch(cfg) }.map_err(e("attn_combine"))?;
+            }
+            self.matmul(&l.o, &att, &mut h, b)?;
+            self.add_rmsnorm_rows(&mut x, &mut h, &l.ffn_norm, d, rows)?;
+            let DevFfn::Dense { gate, up, down } = &l.ffn else { unreachable!("can_prefill") };
+            self.matmul(gate, &h, &mut g, b)?;
+            self.matmul(up, &h, &mut u, b)?;
+            self.elementwise(&self.f.swiglu, &mut g, &u, b as i32 * dff)?;
+            self.matmul(down, &g, &mut h, b)?;
+            let norm = self.layers.get(li + 1).map_or(&head.norm, |n| &n.attn_norm);
+            self.add_rmsnorm_rows(&mut x, &mut h, norm, d, rows)?;
+        }
+        // The head reads the last position's normed state only.
+        let dm = c.d_model;
+        self.stream.memcpy_dtod(&h.slice((b - 1) * dm..b * dm), h1).map_err(e("last row"))?;
+        self.matvec(&head.w, h1, logits)?;
+        self.argmax(logits, am_v, am_i, next)?;
+        self.download_next(st)
     }
 
     fn elementwise(&self, f: &CudaFunction, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>, n: i32) -> Result<(), String> {
@@ -798,25 +1005,12 @@ impl Gpu {
     /// on the CPU from `file` otherwise.
     pub fn forward(&self, x: &mut [f32], pos: usize, net: &Qwen3, file: &[u8]) -> Result<Option<u32>, String> {
         let c = &self.cfg;
-        let kvd = c.n_kv * c.head_dim;
         let mut guard = self.state.lock().unwrap();
         let st = guard.as_mut().ok_or("GPU: forward before begin")?;
         if pos >= st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
-        if pos >= st.held {
-            let grown = (st.held + KV_CHUNK).min(st.cap);
-            for cache in [&mut st.kc, &mut st.vc] {
-                for c in cache.iter_mut() {
-                    let mut bigger = self.stream.alloc_zeros::<f32>(grown * kvd).map_err(e("grow KV cache"))?;
-                    self.stream.memcpy_dtod(&*c, &mut bigger.slice_mut(0..st.held * kvd)).map_err(e("copy KV cache"))?;
-                    *c = bigger;
-                }
-            }
-            st.held = grown;
-            // The captured graph points at the caches just replaced.
-            st.graph = None;
-        }
+        self.grow(st, pos + 1)?;
         self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
         self.stream.memcpy_htod(&[pos as i32], &mut st.pos).map_err(e("upload position"))?;
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);

@@ -14,6 +14,8 @@ const EXIT_RUN_FAILED: u8 = 5;
 const EXIT_TRACE_FAILED: u8 = 6;
 const EXIT_NO_VRAM: u8 = 7;
 const EXIT_BAD_PLACEMENT: u8 = 8;
+/// The prompt and the answer it may grow do not fit the context asked for, or the model's.
+const EXIT_TOO_LONG: u8 = 9;
 
 #[derive(Parser)]
 #[command(name = "lemur", version, about = "An LLM runtime that places every tensor on purpose")]
@@ -59,10 +61,19 @@ struct RunArgs {
     #[arg(long)]
     model: String,
     /// The user's message; wrapped in the model's chat template unless --raw.
-    #[arg(long)]
-    prompt: String,
+    #[arg(long, required_unless_present = "prompt_file", conflicts_with = "prompt_file")]
+    prompt: Option<String>,
+    /// Read the user's message from this file instead: for a prompt too long for a command line,
+    /// where Linux caps one argument at 128 KiB.
+    #[arg(long, value_name = "PATH")]
+    prompt_file: Option<PathBuf>,
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
+    /// The most tokens this run may hold: the prompt plus --max-tokens. Checked before the model
+    /// runs; past it, or past the model's own context (the GGUF's context_length), the run is
+    /// refused in one line with exit code 9. Default: the model's context.
+    #[arg(long, value_name = "TOKENS")]
+    ctx: Option<usize>,
     /// Put the first N layers' weights in VRAM (all of them also moves the output head). 0 = CPU only.
     /// With neither --vram nor --ssd, the placement comes from the placement file, if there is one.
     #[arg(long, value_name = "N")]
@@ -97,8 +108,9 @@ struct RunArgs {
     /// differed at the 133rd token.
     #[arg(long)]
     kv_f16: bool,
-    /// How many prompt tokens a CPU run reads at once, each layer's weights read once per chunk;
-    /// 1 reads them one at a time. The answer is the same at every size.
+    /// How many prompt tokens a run reads at once, each layer's weights read once per chunk: on the
+    /// CPU, or with a dense model wholly in VRAM; 1 reads them one at a time. The answer is the same
+    /// at every size.
     #[arg(long, default_value_t = lemur::DEFAULT_PROMPT_CHUNK, value_parser = clap::value_parser!(u32).range(1..))]
     prompt_chunk: u32,
     /// Witness the run with lemur-trace and print its report on stderr.
@@ -117,7 +129,21 @@ struct RunArgs {
 
 fn main() -> ExitCode {
     match Cli::parse().cmd {
-        Cmd::Run(args) => {
+        Cmd::Run(mut args) => {
+            if let Some(f) = &args.prompt_file {
+                match std::fs::read_to_string(f) {
+                    Ok(t) => args.prompt = Some(t),
+                    Err(e) => {
+                        eprintln!("lemur: --prompt-file {}: {e}", f.display());
+                        return ExitCode::from(EXIT_RUN_FAILED);
+                    }
+                }
+            }
+            // Before anything runs, and before the witness: a refusal is one line on either path.
+            if let Err(e) = fits_context(&args) {
+                eprintln!("lemur: {e}");
+                return ExitCode::from(EXIT_TOO_LONG);
+            }
             let (place, from) = match placement(&args) {
                 Ok(p) => p,
                 Err(e) => {
@@ -318,6 +344,45 @@ fn resolve(model: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// The prompt text: --prompt, or the --prompt-file main has read into it.
+fn prompt(a: &RunArgs) -> &str {
+    a.prompt.as_deref().unwrap_or_default()
+}
+
+/// The tokens the run's input is: the prompt, in the chat template unless --raw.
+fn prompt_ids(m: &lemur::Model, a: &RunArgs) -> Vec<u32> {
+    if a.raw {
+        m.tok.encode(prompt(a))
+    } else {
+        m.tok.encode(&lemur::chat_prompt(prompt(a)))
+    }
+}
+
+/// Err with the refusal when the prompt and --max-tokens do not fit --ctx, or --ctx (or, without
+/// it, the prompt and answer) is past the model's context. A model that cannot be opened is not
+/// refused here: the run reports it with its own exit code.
+fn fits_context(a: &RunArgs) -> Result<(), String> {
+    let Ok(m) = resolve(&a.model).and_then(|p| lemur::Model::open(&p).map_err(|e| e.to_string())) else {
+        return Ok(());
+    };
+    let cap = m.net.cfg.ctx_max;
+    let n = prompt_ids(&m, a).len();
+    let need = n + a.max_tokens;
+    match a.ctx {
+        Some(c) if c > cap => Err(format!(
+            "--ctx {c} is past this model's context of {cap} tokens (its GGUF context_length), and lemur has no rope scaling to reach further"
+        )),
+        Some(c) if need > c => {
+            Err(format!("the prompt ({n} tokens) and --max-tokens {} need {need} tokens, past --ctx {c}", a.max_tokens))
+        }
+        None if need > cap => Err(format!(
+            "the prompt ({n} tokens) and --max-tokens {} need {need} tokens, past this model's context of {cap} tokens",
+            a.max_tokens
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     let path = match resolve(&a.model) {
         Ok(p) => p,
@@ -354,8 +419,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
-    let text = if a.raw { a.prompt.clone() } else { lemur::chat_prompt(&a.prompt) };
-    let ids = model.tok.encode(&text);
+    let ids = prompt_ids(&model, a);
     let mut out = std::io::stdout().lock();
     if a.frames {
         let _ = out.write_all(&[lemur_trace::READY]);
@@ -414,7 +478,13 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
         }
     };
     let mut cmd = Command::new(exe);
-    cmd.args(["run", "--frames", "--prompt", &a.prompt])
+    cmd.args(["run", "--frames"]);
+    // A prompt from a file goes to the child as the file: it may be past the argv cap.
+    match &a.prompt_file {
+        Some(f) => cmd.arg("--prompt-file").arg(f),
+        None => cmd.args(["--prompt", prompt(a)]),
+    };
+    cmd
         .arg("--model")
         .arg(&model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
@@ -437,17 +507,14 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
         cmd.arg("--kv-f16");
     }
     cmd.args(["--prompt-chunk", &a.prompt_chunk.to_string()]);
+    if let Some(c) = a.ctx {
+        cmd.args(["--ctx", &c.to_string()]);
+    }
     // The expert map comes from the file's tensor table — a fact about the file, not about the run.
     // The prompt's length in tokens, as the child will see it: what the placement file compares
     // with the prompt tune measured before it learns from this run.
     let opened = lemur::Model::open(&model).ok();
-    let prompt_tokens = opened.as_ref().map(|m| {
-        if a.raw {
-            m.tok.encode(&a.prompt).len()
-        } else {
-            m.tok.encode(&lemur::chat_prompt(&a.prompt)).len()
-        }
-    });
+    let prompt_tokens = opened.as_ref().map(|m| prompt_ids(m, a).len());
     let experts = opened.and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {
         lemur_trace::ExpertMap { used_per_token, layers }
     });
