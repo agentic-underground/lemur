@@ -11,6 +11,7 @@ const EXIT_BAD_MODEL: u8 = 4;
 const EXIT_RUN_FAILED: u8 = 5;
 const EXIT_TRACE_FAILED: u8 = 6;
 const EXIT_NO_VRAM: u8 = 7;
+const EXIT_BAD_PLACEMENT: u8 = 8;
 
 #[derive(Parser)]
 #[command(name = "lemur", version, about = "An LLM runtime that places every tensor on purpose")]
@@ -38,6 +39,9 @@ struct RunArgs {
     /// Put the first N layers' weights in VRAM (all of them also moves the output head). 0 = CPU only.
     #[arg(long, default_value_t = 0, value_name = "N")]
     vram: usize,
+    /// Leave the last N layers' weights on the SSD: released from RAM after every token. 0 = none.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    ssd: usize,
     /// Feed the prompt as-is, without the chat template.
     #[arg(long)]
     raw: bool,
@@ -113,6 +117,10 @@ fn run(a: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_BAD_MODEL);
         }
     };
+    if let Err(e) = model.place_on_ssd(a.ssd) {
+        eprintln!("lemur: {e}");
+        return ExitCode::from(EXIT_BAD_PLACEMENT);
+    }
     if let Err(e) = model.place_in_vram(a.vram) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
@@ -164,7 +172,8 @@ fn traced(a: &RunArgs) -> ExitCode {
         .arg("--model")
         .arg(&model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
-        .args(["--vram", &a.vram.to_string()]);
+        .args(["--vram", &a.vram.to_string()])
+        .args(["--ssd", &a.ssd.to_string()]);
     if a.raw {
         cmd.arg("--raw");
     }

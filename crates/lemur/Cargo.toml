@@ -10,5 +10,6 @@ memmap2 = "0.9"
 half = "2"
 rayon = "1"
 fancy-regex = "0.14"
+libc.workspace = true
 # Loaded at run time, so the crate builds on a machine with no CUDA and fails only if --vram is asked for.
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13020", "dynamic-loading"] }

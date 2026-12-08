@@ -274,6 +274,7 @@ dependencies = [
  "cudarc",
  "fancy-regex",
  "half",
+ "libc",
  "memmap2",
  "rayon",
 ]

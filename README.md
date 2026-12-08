@@ -61,14 +61,27 @@ cache.
 | warm, straight after | 100% | ~0 | 1.31 s |
 
 The bytes read come from the process's own `/proc/<pid>/io`, so they include every page fault on
-the memory-mapped weights. On the GPU path only the weight matrix–vector products run on the device; norms, RoPE,
+the memory-mapped weights.
+
+**Leaving layers on the SSD.** `--ssd N` keeps the last N layers out of RAM: after every token
+lemur unmaps their pages (`madvise(DONTNEED)`) and drops them from the page cache
+(`posix_fadvise(DONTNEED)`), so the next token reads them from the SSD again. `lemur-trace` reports
+the bytes read per token while decoding, from `/proc/<pid>/io` at the first and last token:
+
+| placement | decode tok/s | read off the SSD per token |
+|---|---|---|
+| all 28 layers in RAM | 21.6 | ~0 |
+| last 14 layers on the SSD | 1.4 | 222 MiB — the 14 layers' weights |
+
+On this SATA SSD a layer left on disk costs about 16 MiB of reads per token, and decoding drops
+fifteenfold — about 310 MB/s of weights read on demand, through page faults. On the GPU path only the weight matrix–vector products run on the device; norms, RoPE,
 attention and the KV cache are still on the CPU, so each GPU layer pays a small copy each way.
 
 | crate | what it is |
 |---|---|
 | `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU; a Q8_0 matvec on the GPU through `cudarc` (CUDA loaded at run time) |
 | `lemur-trace` | the witness: timing stamped as tokens arrive on the stream; residency from `/proc/<pid>/smaps`, `/proc/<pid>/io` and `mincore(2)`; VRAM from NVML per process |
-| `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--vram N] [--trace [--cold] [--trace-out FILE]]` |
+| `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--vram N] [--ssd N] [--trace [--cold] [--trace-out FILE]]` |
 | `story` | the end-to-end tests: the real binary on a real model; skipped when the model or GPU is absent |
 
 The weights are memory-mapped and read in place, so "where they live" is the kernel's answer, and

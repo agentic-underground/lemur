@@ -75,6 +75,21 @@ pub struct Process {
     pub rss_file_bytes: u64,
     /// /proc/<pid>/io read_bytes: what the process caused to be fetched from the block device.
     pub block_read_bytes: u64,
+    /// read_bytes between the first and the last token frame, over the tokens between them: what
+    /// one steady decode step costs in SSD reads. None with fewer than two tokens.
+    pub ssd_read_per_token_bytes: Option<f64>,
+}
+
+/// From two (read_bytes, tokens seen) readings: the bytes read per token between them.
+pub fn per_token(first: Option<(u64, usize)>, last: Option<(u64, usize)>) -> Option<f64> {
+    match (first, last) {
+        (Some((a, i)), Some((b, j))) if j > i && b >= a => Some((b - a) as f64 / (j - i) as f64),
+        _ => None,
+    }
+}
+
+fn io_now(pid: u32) -> Option<u64> {
+    io_read_bytes(&std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?)
 }
 
 #[derive(Debug, Serialize, Default, Clone)]
@@ -267,6 +282,8 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
 
     let mut ready = None;
     let mut tokens = Vec::new();
+    // (read_bytes, tokens seen) at the first and the latest chunk that carried a token frame
+    let (mut io_first, mut io_last) = (None, None);
     let mut buf = [0u8; 4096];
     loop {
         let n = stdout.read(&mut buf)?;
@@ -275,11 +292,19 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
         }
         let at = t0.elapsed().as_secs_f64();
         let mut text = Vec::with_capacity(n);
+        let had = tokens.len();
         for &b in &buf[..n] {
             match b {
                 TOKEN => tokens.push(at),
                 READY => ready = Some(at),
                 _ => text.push(b),
+            }
+        }
+        if tokens.len() > had {
+            if let Some(b) = io_now(pid) {
+                let r = Some((b, tokens.len()));
+                io_first = io_first.or(r);
+                io_last = r;
             }
         }
         if tokens.len() % 8 == 1 {
@@ -322,6 +347,7 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             rss_anon_bytes: status_field(&s.status, "RssAnon").unwrap_or(0),
             rss_file_bytes: status_field(&s.status, "RssFile").unwrap_or(0),
             block_read_bytes: io_read_bytes(&s.io).unwrap_or(0),
+            ssd_read_per_token_bytes: per_token(io_first, io_last),
         },
         vram: vram_reading,
     })
@@ -391,6 +417,10 @@ pub fn render(r: &Report) -> String {
         mib(r.process.rss_file_bytes),
         mib(r.process.block_read_bytes)
     );
+    s += &match r.process.ssd_read_per_token_bytes {
+        Some(b) => format!(" ssd      {} read from disk per token while decoding\n", mib(b as u64)),
+        None => " ssd      per token: not measured (fewer than two token frames)\n".to_string(),
+    };
     s += &match &r.vram {
         Some(v) => format!(" vram     peak {} held by lemur, by NVML's account ({} readings)\n", mib(v.peak_process_bytes), v.readings),
         None => " vram     not witnessed — NVML could not be reached\n".to_string(),
@@ -411,6 +441,13 @@ mod tests {
         assert_eq!(t.load_s, 0.1);
         let (_, one) = timing(None, &[1.0], 1.0);
         assert_eq!(one.decode_tokens_per_s, 0.0);
+    }
+
+    #[test]
+    fn per_token_reads_divide_by_tokens_between_the_readings() {
+        assert_eq!(per_token(Some((100, 1)), Some((700, 4))), Some(200.0));
+        assert_eq!(per_token(Some((100, 3)), Some((100, 3))), None);
+        assert_eq!(per_token(None, Some((1, 2))), None);
     }
 
     #[test]

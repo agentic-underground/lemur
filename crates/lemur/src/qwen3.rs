@@ -150,6 +150,12 @@ impl Qwen3 {
         v
     }
 
+    /// The weight matrices a plan of `n` SSD layers leaves on the SSD: the last `n` layers.
+    pub fn ssd_plan(&self, n: usize) -> Vec<Mat> {
+        let from = self.layers.len().saturating_sub(n);
+        self.layers[from..].iter().flat_map(|l| [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]).collect()
+    }
+
     /// The longest vector a matvec reads or writes.
     pub fn max_vec_len(&self) -> usize {
         let c = &self.cfg;

@@ -1,6 +1,7 @@
 //! lemur — an LLM runtime that decides where every tensor of a model lives.
 //!
-//! The walking skeleton: a Qwen3 GGUF, mapped from the SSD, generating on the CPU.
+//! Three tiers: VRAM (`place_in_vram`), RAM (the default — the mapped file, resident once read) and
+//! the SSD (`place_on_ssd` — released after every use, so every token reads it again).
 
 pub mod gguf;
 pub mod gpu;
@@ -9,43 +10,98 @@ pub mod qwen3;
 pub mod tokenizer;
 
 use memmap2::Mmap;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub struct Model {
     pub path: PathBuf,
+    file: std::fs::File,
     map: Mmap,
     pub gguf: gguf::Gguf,
     pub net: qwen3::Qwen3,
     pub tok: tokenizer::Tokenizer,
     gpu: Option<gpu::Gpu>,
+    vram_layers: usize,
+    ssd_layers: usize,
+    /// Byte ranges of the file released after every token, page-aligned inward.
+    ssd_ranges: Vec<(usize, usize)>,
 }
 
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
     pub fn open(path: &Path) -> Result<Model, String> {
-        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // SAFETY: the file is opened read-only and the map is never written through.
-        let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: mmap: {e}", path.display()))?;
+        let map = unsafe { Mmap::map(&file) }.map_err(|e| format!("{}: mmap: {e}", path.display()))?;
         let gguf = gguf::parse(&map).map_err(|e| format!("{}: {e}", path.display()))?;
         let net = qwen3::Qwen3::from_gguf(&gguf)?;
         let tok = tokenizer::Tokenizer::from_gguf(&gguf)?;
-        Ok(Model { path: path.to_path_buf(), map, gguf, net, tok, gpu: None })
+        Ok(Model {
+            path: path.to_path_buf(),
+            file,
+            map,
+            gguf,
+            net,
+            tok,
+            gpu: None,
+            vram_layers: 0,
+            ssd_layers: 0,
+            ssd_ranges: Vec::new(),
+        })
     }
 
     /// Put the first `n` layers' weight matrices in VRAM (and the output head, when `n` covers
     /// every layer). Returns the bytes copied. `n = 0` places nothing and touches no GPU.
     pub fn place_in_vram(&mut self, n: usize) -> Result<u64, String> {
-        if n > self.net.cfg.n_layer {
-            return Err(format!("--vram {n}: this model has {} layers", self.net.cfg.n_layer));
+        let layers = self.net.cfg.n_layer;
+        if n + self.ssd_layers > layers {
+            return Err(format!("--vram {n} with --ssd {}: this model has {layers} layers", self.ssd_layers));
         }
         if n == 0 {
             self.gpu = None;
+            self.vram_layers = 0;
             return Ok(0);
         }
         let g = gpu::Gpu::place(&self.map, &self.net.vram_plan(n), self.net.max_vec_len())?;
         let b = g.placed_bytes;
         self.gpu = Some(g);
+        self.vram_layers = n;
         Ok(b)
+    }
+
+    /// Leave the last `n` layers' weight matrices on the SSD: after every token their pages are
+    /// unmapped from this process and dropped from the page cache, so the next token reads them
+    /// again. Returns the bytes so placed.
+    pub fn place_on_ssd(&mut self, n: usize) -> Result<u64, String> {
+        let layers = self.net.cfg.n_layer;
+        if n + self.vram_layers > layers {
+            return Err(format!("--ssd {n} with --vram {}: this model has {layers} layers", self.vram_layers));
+        }
+        let page = page_size();
+        self.ssd_ranges = self
+            .net
+            .ssd_plan(n)
+            .iter()
+            .filter_map(|m| {
+                // inward, so a neighbouring tensor that is not on the SSD is never evicted
+                let start = m.offset.div_ceil(page) * page;
+                let end = (m.offset + m.bytes()) / page * page;
+                (end > start).then_some((start, end - start))
+            })
+            .collect();
+        self.ssd_layers = n;
+        Ok(self.ssd_ranges.iter().map(|r| r.1 as u64).sum())
+    }
+
+    fn release_ssd_layers(&self) {
+        for &(off, len) in &self.ssd_ranges {
+            // SAFETY: the range lies inside our read-only shared file mapping. MADV_DONTNEED on it
+            // drops our page-table entries only; the next read faults the page back in from the file.
+            unsafe {
+                libc::madvise(self.map.as_ptr().add(off) as *mut libc::c_void, len, libc::MADV_DONTNEED);
+                libc::posix_fadvise(self.file.as_raw_fd(), off as i64, len as i64, libc::POSIX_FADV_DONTNEED);
+            }
+        }
     }
 
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
@@ -55,6 +111,7 @@ impl Model {
         let mut logits = Vec::new();
         for &t in prompt_ids {
             logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, t)?;
+            self.release_ssd_layers();
         }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
@@ -69,9 +126,15 @@ impl Model {
                 break;
             }
             logits = self.net.forward(&self.map, self.gpu.as_ref(), &mut s, next)?;
+            self.release_ssd_layers();
         }
         Ok(n)
     }
+}
+
+fn page_size() -> usize {
+    // SAFETY: sysconf has no preconditions.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
 /// Qwen3's chat template for a single user turn, thinking switched off.
