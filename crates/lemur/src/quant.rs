@@ -21,6 +21,75 @@ pub fn dot(dtype: DType, row: &[u8], x: &[f32]) -> f32 {
     }
 }
 
+/// One stored row dotted with `out.len()` columns: `xs` holds them one after another, and
+/// `out[c]` is `dot(dtype, row, column c)`, bit for bit, with the row read once for all of them.
+pub fn dot_many(dtype: DType, row: &[u8], xs: &[f32], out: &mut [f32]) {
+    let n = xs.len() / out.len().max(1);
+    #[cfg(target_arch = "x86_64")]
+    if dtype == DType::Q8_0 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") {
+        let mut c = 0;
+        while c < out.len() {
+            let x = &xs[c * n..];
+            // SAFETY: the features these functions are compiled for were just detected.
+            unsafe {
+                match out.len() - c {
+                    1 => dot_q8_0_tile_avx2::<1>(row, x, n, &mut out[c..]),
+                    2 => dot_q8_0_tile_avx2::<2>(row, x, n, &mut out[c..]),
+                    3 => dot_q8_0_tile_avx2::<3>(row, x, n, &mut out[c..]),
+                    _ => dot_q8_0_tile_avx2::<4>(row, x, n, &mut out[c..]),
+                }
+            }
+            c += TILE;
+        }
+        return;
+    }
+    for (c, o) in out.iter_mut().enumerate() {
+        *o = dot(dtype, row, &xs[c * n..(c + 1) * n]);
+    }
+}
+
+/// Columns a Q8_0 tile dots at once: each block's weights are widened once for all of them.
+pub(crate) const TILE: usize = 4;
+
+/// `dot_q8_0_avx2` for `N` columns of `n` floats from `xs` on, into `out[..N]`: the same operations
+/// in the same order per column, so each result is that function's bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q8_0_tile_avx2<const N: usize>(row: &[u8], xs: &[f32], n: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = n / 32;
+    assert!(row.len() >= nb * 34 && xs.len() >= (N - 1) * n + nb * 32 && out.len() >= N);
+    let (rp, xp) = (row.as_ptr(), xs.as_ptr());
+    let mut acc = [_mm256_setzero_ps(); N];
+    for b in 0..nb {
+        // SAFETY: block b spans rp[b*34 .. b*34+34], and column c's xp[c*n + b*32 .. + 32]; all in
+        // bounds by the assert.
+        unsafe {
+            let blk = rp.add(b * 34);
+            let h = (blk as *const u16).read_unaligned();
+            let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+            let q = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+            let (lo, hi) = (_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+            let w = |v: __m128i| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+            let (w0, w1, w2, w3) = (w(lo), w(_mm_srli_si128::<8>(lo)), w(hi), w(_mm_srli_si128::<8>(hi)));
+            let dv = _mm256_set1_ps(d);
+            for (c, a) in acc.iter_mut().enumerate() {
+                let x = xp.add(c * n + b * 32);
+                let mut s = _mm256_mul_ps(w0, _mm256_loadu_ps(x));
+                s = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x.add(8)), s);
+                s = _mm256_fmadd_ps(w2, _mm256_loadu_ps(x.add(16)), s);
+                s = _mm256_fmadd_ps(w3, _mm256_loadu_ps(x.add(24)), s);
+                *a = _mm256_fmadd_ps(dv, s, *a);
+            }
+        }
+    }
+    for (o, a) in out.iter_mut().zip(acc) {
+        let v = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+        let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+        *o = _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps::<1>(v, v)));
+    }
+}
+
 /// Q8_0: blocks of 34 bytes — an f16 scale, then 32 signed bytes. AVX2 where the CPU has it.
 pub fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -136,6 +205,36 @@ mod tests {
         let x: Vec<f32> = (0..64 * 32).map(|i| ((i as f32) * 0.37).sin()).collect();
         let (fast, slow) = (dot_q8_0(&row, &x), dot_q8_0_scalar(&row, &x));
         assert!((fast - slow).abs() <= 1e-4 * slow.abs().max(1.0), "{fast} vs {slow}");
+    }
+
+    #[test]
+    fn one_row_dotted_with_many_columns_is_each_column_dotted_alone_bit_for_bit() {
+        let mut seed = 0x3c6e_f372_fe94_f82bu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let n = 40 * 32;
+        let mut q8 = Vec::new();
+        for _ in 0..40 {
+            let d = (rnd() % 1000) as f32 * 1e-4;
+            let qs: Vec<u8> = (0..32).map(|_| rnd() as u8).collect();
+            q8.extend(block(d, |i| qs[i] as i8));
+        }
+        let f32row: Vec<u8> = (0..n).flat_map(|_| ((rnd() % 2001) as f32 * 1e-3 - 1.0).to_le_bytes()).collect();
+        for (dtype, row) in [(DType::Q8_0, &q8), (DType::F32, &f32row)] {
+            for cols in 1..=11 {
+                let xs: Vec<f32> = (0..cols * n).map(|_| (rnd() % 20001) as f32 * 1e-4 - 1.0).collect();
+                let mut out = vec![f32::NAN; cols];
+                dot_many(dtype, row, &xs, &mut out);
+                for (c, o) in out.iter().enumerate() {
+                    let alone = dot(dtype, row, &xs[c * n..(c + 1) * n]);
+                    assert_eq!(o.to_bits(), alone.to_bits(), "{dtype:?}, column {c} of {cols}: {o} against {alone} alone");
+                }
+            }
+        }
     }
 
     #[test]

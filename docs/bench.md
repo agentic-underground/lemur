@@ -19,13 +19,22 @@ Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, gree
 256 tokens, decode tok/s as the median of five runs, each runtime on its own default thread count
 unless the section says otherwise.
 
-### CPU only, each rival at its fastest thread count — lemur at `78d67a8`, the desktop, 2026-12-08
+### CPU only, GPU hidden, each rival at its fastest thread count — lemur at `cc08633`, the desktop, 2026-12-09
 
 llama.cpp is `llama-server` build `aa16847`, Ollama 0.18.2, the same versions as every table below.
 lemur ran with no flags, on its default pool: 10 threads of the desktop's 12 performance threads.
+lemur at `43bc0f9`, which reads a long prompt in chunks, decodes at the same rate as `cc08633`:
+`just ab` ran the two alternately, five runs each on the CPU with the card hidden, 256 tokens on
+lemur's own clock and prompt, and measured 1.01× (1.00 to 1.02) with byte-identical text.
 
-**The sweep.** First, in the same session, llama.cpp and Ollama ran at each thread count below, three
-rounds of 128 tokens, every setting once a round, in an order rotated every round:
+**The GPU is hidden.** llama.cpp's CUDA build can send large prompt batches to a visible card even
+at `-ngl 0`, so lemur and llama-server were started with `CUDA_VISIBLE_DEVICES` empty, and the
+harness refuses a result in which any rival held GPU memory. In every round llama-server held 0 MiB
+and Ollama none.
+
+**The sweep.** The thread counts come from a sweep on 2026-12-08, with lemur at `78d67a8` and the
+card still visible to llama.cpp: llama.cpp and Ollama ran at each thread count below, three rounds of
+128 tokens, every setting once a round, in an order rotated every round:
 
 | setting | three runs, tok/s | median |
 |---|---|---|
@@ -42,68 +51,80 @@ Ollama at 12 threads collapsed on this desktop in two of its three runs. Each ru
 fastest setting.
 
 **The race.** Five rounds of 256 tokens, each running all three once, one untimed run and then one
-timed run each, in an order rotated every round. The last column is the disk's I/O pressure, the
-kernel's `/proc/pressure/io` full avg60, sampled every 2 s, at the round's start and end:
+timed run each, in an order rotated every round. The load column is the 1-minute load average at
+the round's start; the last column is the disk's I/O pressure, the kernel's `/proc/pressure/io` full
+avg60, at the round's start and end:
 
-| round | order | lemur | llama.cpp `-t 8` | Ollama `num_thread 10` | I/O pressure |
-|---|---|---|---|---|---|
-| 1 | lemur → llama.cpp → Ollama | 78.8 | 62.7 | 77.1 | 39.9 → 37.5 |
-| 2 | llama.cpp → Ollama → lemur | 78.1 | 64.1 | 75.6 | 37.5 → 34.7 |
-| 3 | Ollama → lemur → llama.cpp | 78.6 | 62.8 | 76.2 | 34.7 → 32.5 |
-| 4 | lemur → llama.cpp → Ollama | 79.1 | 63.2 | 75.6 | 32.5 → 30.8 |
-| 5 | llama.cpp → Ollama → lemur | 78.7 | 63.4 | 76.4 | 30.8 → 29.7 |
-| **median** | | **78.7** | 63.2 | 76.2 | |
+| round | order | lemur | llama.cpp `-t 8` | Ollama `num_thread 10` | load | I/O pressure |
+|---|---|---|---|---|---|---|
+| 1 | lemur → llama.cpp → Ollama | 82.1 | 65.4 | 78.6 | 4.0 | 26.4 → 22.4 |
+| 2 | llama.cpp → Ollama → lemur | 82.6 | 63.8 | 77.6 | 4.9 | 22.4 → 19.0 |
+| 3 | Ollama → lemur → llama.cpp | 72.6 | 66.2 | 77.2 | 5.7 | 19.0 → 16.0 |
+| 4 | lemur → llama.cpp → Ollama | 82.2 | 65.0 | 78.4 | 6.4 | 16.0 → 14.2 |
+| 5 | llama.cpp → Ollama → lemur | 82.4 | 65.5 | 76.3 | 6.9 | 14.2 → 12.9 |
+| **median** | | **82.2** | 65.4 | 77.6 | | |
 
-lemur is 1.25× llama.cpp and 1.03× Ollama, and its slowest round (78.1) beat Ollama's fastest
-(77.1). No runtime's five rounds spread more than 2.1%. Each runtime's five texts are
-byte-identical.
+lemur is 1.26× llama.cpp and 1.06× Ollama. Four of lemur's rounds (82.1 to 82.6) beat Ollama's
+fastest (78.6); its third round, 72.6, was below every Ollama round, and a sampler that saw lemur
+busy on 10 threads and nothing else above 13% of a core does not explain it. llama.cpp's rounds
+spread 3.8% and Ollama's 3.0%. Each runtime's five texts are byte-identical.
 
-The desktop was carrying its user's session. Through the race the load average was 7.4 to 9.2, a
-browser used 25 to 50% of a core and the compositor 24 to 44%, and the disk was under steady I/O
-pressure that fell from about 40 to about 30 while every runtime ran under each part of it.
+The desktop was carrying its user's session, more lightly than in the tables below: the load
+average was 4.0 to 7.4, no other process used more than about a quarter of a core (the compositor
+12 to 27%), and the disk's I/O pressure fell from 26 to 13 while every runtime ran under each part
+of it.
 
 What ran at what thread count: llama-server logged `n_threads = 8` in all five rounds, and a
-sampler of each runtime's busy threads, once a second, saw lemur at 10 and llama-server at 8.
-Ollama's thread count is set in its Modelfile and was not seen by the sampler, which mostly caught
-its server loading or idle; what shows the setting takes effect is the sweep, where it changes
-Ollama's rate.
+sampler of each runtime's busy threads, every 5 s, saw lemur at 10 and llama-server at 8. Ollama's
+thread count is set in its Modelfile and was not seen by the sampler, which caught its server
+loading or idle; what shows the setting takes effect is the sweep, where it changes Ollama's rate.
 
-### CPU only, 2048 tokens — lemur at `df9eaa5`, the desktop, 2026-12-08
+The race this replaces, at `78d67a8`, left the card visible to llama.cpp; the next section says
+what that changed. There llama.cpp made 63.2 and Ollama 76.2, and with the card hidden neither was
+slower.
+
+### CPU only, GPU hidden, 2048 tokens — lemur at `cc08633`, the desktop, 2026-12-09
 
 The same race as above at 2048 tokens: the same Q8_0 file, prompt and versions, lemur with no flags,
-llama.cpp at `-t 8` and Ollama at `num_thread 10` from the sweep above, and llama-server's and
-Ollama's context set to 4096 so it holds the prompt and every token asked for. Five rounds, each
-running all three once, one untimed run and then one timed run each, in an order rotated every
-round. The I/O pressure is `/proc/pressure/io` full avg60 at the round's start and end:
+llama.cpp at `-t 8` and Ollama at `num_thread 10` from the sweep above, the card hidden from every
+runtime as above, and llama-server's and Ollama's context set to 4096 so it holds the prompt and
+every token asked for. Five rounds, each running all three once, one untimed run and then one timed
+run each, in an order rotated every round. The load is the 1-minute load average at the round's
+start, and the I/O pressure is `/proc/pressure/io` full avg60 at the round's start and end:
 
-| round | order | lemur | llama.cpp `-t 8` | I/O pressure |
-|---|---|---|---|---|
-| 1 | lemur → llama.cpp → Ollama | 57.5 | 46.6 | 63.0 → 30.1 |
-| 2 | llama.cpp → Ollama → lemur | 57.5 | 46.1 | 30.1 → 20.1 |
-| 3 | Ollama → lemur → llama.cpp | 57.8 | 46.8 | 20.1 → 26.6 |
-| 4 | lemur → llama.cpp → Ollama | 57.5 | 46.7 | 26.6 → 27.9 |
-| 5 | llama.cpp → Ollama → lemur | 57.6 | 47.0 | 27.9 → 22.4 |
-| **median** | | **57.5** | 46.7 | |
+| round | order | lemur | llama.cpp `-t 8` | load | I/O pressure |
+|---|---|---|---|---|---|
+| 1 | lemur → llama.cpp → Ollama | 60.6 | 48.3 | 4.1 | 29.1 → 10.5 |
+| 2 | llama.cpp → Ollama → lemur | 60.9 | 46.7 | 8.6 | 10.5 → 6.9 |
+| 3 | Ollama → lemur → llama.cpp | 61.1 | 48.1 | 10.3 | 6.9 → 8.0 |
+| 4 | lemur → llama.cpp → Ollama | 60.7 | 48.2 | 10.0 | 8.0 → 8.1 |
+| 5 | llama.cpp → Ollama → lemur | 61.2 | 47.7 | 8.9 | 8.1 → 6.4 |
+| **median** | | **60.9** | 48.1 | | |
 
-lemur is 1.23× llama.cpp, against 1.25× at 256 tokens. lemur's five rounds spread 0.6% and
-llama.cpp's 1.8%. lemur's first round began with the I/O pressure at 63 and made the same 57.5 as
-its rounds at 20. Each runtime's five texts are byte-identical, and as at 256 tokens, lemur's text
-and the others' agree for their first 80 characters, and llama.cpp's and Ollama's for 512.
+lemur is 1.27× llama.cpp, against 1.26× at 256 tokens. lemur's five rounds spread 1.0% and
+llama.cpp's 3.4%. Each runtime's five texts are byte-identical; lemur's text and the others' agree
+for their first 80 characters, and llama.cpp's and Ollama's for 261.
 
 **What the tokens are.** To reach 2048, lemur and llama.cpp are told to ignore the end-of-turn
 token, so they keep decoding after the story ends. lemur ends its first turn 28% of the way through
-its text (in characters) and goes on into new turns of its own; llama.cpp writes `*End of Story.*` 80% of
-the way through its text and then repeats an emoji pair. The rate is a cost per token,
-which does not depend on which token it is, so it still measures attention over a 2048-token
-context.
+its text (in characters) and goes on into new turns of its own; llama.cpp ends its story, adds a
+paragraph about it and an offer to expand it, and from 82% of the way through its text repeats one
+emoji. The rate is a cost per token, which does not depend on which token it is, so it still
+measures attention over a 2048-token context.
 
 **Ollama.** Its API has no ignore-eos, so with greedy decoding it ends its turn at 740 tokens every
 run, and it is not in the table.
 
-Through the race the load average was 4.1 to 11.2, and a browser and the compositor each used up to
-about 45% of a core in every sample. llama-server logged
-`n_threads = 8` in all five rounds, and the thread sampler saw lemur at 10 busy threads and
-llama-server at 8.
+Through the race the load average was 4.8 to 11.3 in the samples, most of it the race's own
+threads: no other process used more than 36% of a core, the compositor at most. llama-server logged
+`n_threads = 8` in all five rounds.
+
+**The card and llama.cpp's text.** This section and the one above replace races at `df9eaa5` and
+`78d67a8` in which the card was visible to llama.cpp, which held 186 to 194 MiB on it. Hiding it
+changed llama.cpp's text from its 261st character, at both lengths, so with the card visible part
+of its work ran on the GPU; lemur's and Ollama's texts were byte-identical either way. llama.cpp's
+decode was not slower with the card hidden: 48.1 against 46.7 here, and 65.4 against 63.2 at 256
+tokens. The CPU-only tables further down ran with the card visible to llama.cpp in the same way.
 
 ### CPU only, interleaved — lemur at `db87b73`, the desktop, 2026-12-08
 

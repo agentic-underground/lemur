@@ -163,12 +163,12 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
         }
     }
 
-    // Run it with no placement flags: the witness sees the winner's VRAM.
+    // Run it with no placement flags: the witness sees the winner's VRAM. The prompt is tune's own.
     let trace = dir.0.join("run.json");
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "16", "--trace"])
-            .args(["--prompt", "What is the capital of France? Answer in one short sentence."])
+            .args(["--prompt", "Explain how a CPU cache works."])
             .arg("--placement")
             .arg(&placement)
             .arg("--trace-out")
@@ -180,6 +180,10 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
     println!("tune winner {} · run with no flags held {held:.0} MiB", w["flags"]);
     assert!(held > 0.0 && held <= BUDGET_MIB, "a run from the placement file held {held} MiB: {r}");
+    // The trace records how many prompt tokens the run fed the model, so a row learned from it can be
+    // audited: for tune's prompt it is the count tune recorded as its workload.
+    assert_eq!(r["tokens"]["prompt"], v["workload"]["prompt_tokens"], "the trace's prompt tokens are not tune's count of the same prompt: {}", r["tokens"]);
+    assert!(n(&r, "/tokens/prompt") > 0.0, "{}", r["tokens"]);
 
     // A traced run from the file adds what its witness measured to the row it ran, so the file keeps
     // learning in use: the winner's row holds the run's rate, the trace's own number, while the file
@@ -332,6 +336,14 @@ fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastes
     // Every GPU candidate holds the whole split and some budget of experts; each budget is a candidate.
     let budgets: Vec<f64> = cands.iter().filter_map(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64())).collect();
     assert!(budgets.contains(&0.0) && budgets.iter().filter(|b| **b > 0.0).count() >= 2, "expert budgets measured: {budgets:?}\n{v}");
+    // The file says what the largest budget was fitted to, so a smaller grid on a busier card reads
+    // as the card's, not tune's: the split, other processes' VRAM, the card, the context and the top.
+    let fit = &v["expert_fit"];
+    for k in ["split_mib", "others_mib", "card_mib", "context", "top_gib"] {
+        assert!(fit[k].is_number(), "the placement file does not record {k} of the expert fit: {fit}");
+    }
+    let top = budgets.iter().copied().fold(0.0, f64::max);
+    assert_eq!(fit["top_gib"].as_f64(), Some(top), "the recorded top is not the largest budget measured: {fit}");
     for c in cands.iter().filter(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64()).is_some_and(|b| b > 0.0)) {
         // A first run fills the cache as tokens choose experts; the runs after it start preloaded.
         assert!(n(c, "/experts/first_run_tok_s") > 0.0, "no first run kept: {c}");

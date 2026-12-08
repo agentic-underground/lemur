@@ -64,37 +64,37 @@ applied once, greedy decoding, 256 tokens, five runs each. The clock belongs to 
 timestamps the first and last chunk each runtime streams back. No runtime's own speed report is
 used. All three wrote the same opening sentence before their kernels' rounding sent them apart.
 
-| decode tok/s, median of 5 | all layers on the GPU, lemur at `3e9d9f6` | CPU only, lemur at `78d67a8`, each rival at its fastest thread count |
+| decode tok/s, median of 5 | all layers on the GPU, lemur at `3e9d9f6` | CPU only, GPU hidden, lemur at `cc08633`, each rival at its fastest thread count |
 |---|---|---|
-| lemur | **372.2** | **78.7** (no flags: its default 10 threads) |
-| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 63.2 (`-t 8`) |
-| Ollama 0.18.2 | 265.6 | 76.2 (`num_thread 10`) |
+| lemur | **372.2** | **82.2** (no flags: its default 10 threads) |
+| llama.cpp (`llama-server`, build `aa16847`) | 291.7 | 65.4 (`-t 8`) |
+| Ollama 0.18.2 | 265.6 | 77.6 (`num_thread 10`) |
 
-An RTX 3060 12 GB and a 16-thread desktop CPU, 2026-12-08, and each runtime's five texts
-byte-identical. Each column was measured in one session. The GPU column ran each runtime's five
-runs together, each on its own default thread count, with load average under 2 before it.
+An RTX 3060 12 GB and a 16-thread desktop CPU, and each runtime's five texts byte-identical. Each
+column was measured in one session. The GPU column, on 2026-12-08, ran each runtime's five runs
+together, each on its own default thread count, with load average under 2 before it.
 
-For the CPU column, llama.cpp and Ollama were first swept over thread counts on the same machine,
-three runs of 128 tokens at each, and each raced at its fastest: llama.cpp at `-t 8` (65.1, against
-63.4 at 6, 64.6 at 10 and 62.4 at 12), and Ollama at `num_thread 10` (77.9, against 72.9 at its
-default, 75.8 at 8 and 38.9 at 12). lemur ran with no flags. The race was five rounds, each running
-all three once in a rotated order, while the desktop carried its user's session: a load average of
-7 to 9, a browser and the compositor each using a quarter to a half of a core, and the disk under
-steady I/O pressure (`/proc/pressure/io`, full avg60, falling from about 40 to about 30 across the
-race, the same for all three runtimes). There lemur is 1.25× llama.cpp and 1.03× Ollama, and
-lemur's slowest round (78.1) beat Ollama's fastest (77.1). llama-server logged the 8 threads it ran
-with in every round. Ollama's thread count is set in its Modelfile and was not seen by our thread
-sampler; the sweep shows the setting changing its rate. [bench](docs/bench.md) has every round.
+The CPU column, on 2026-12-09, hides the card from every runtime: lemur and llama-server start with
+`CUDA_VISIBLE_DEVICES` empty, because llama.cpp's CUDA build can use a visible card even at `-ngl 0`,
+and the harness refuses a result in which any rival held GPU memory. The thread counts come from a
+sweep on the same machine, three runs of 128 tokens at each, and each rival raced at its fastest:
+llama.cpp at `-t 8` (65.1, against 63.4 at 6, 64.6 at 10 and 62.4 at 12), and Ollama at
+`num_thread 10` (77.9, against 72.9 at its default, 75.8 at 8 and 38.9 at 12). lemur ran with no
+flags. The race was five rounds, each running all three once in a rotated order, at a load average
+of 4 to 7. There lemur is 1.26× llama.cpp and 1.06× Ollama. Four of lemur's rounds (82.1 to 82.6)
+beat Ollama's fastest (78.6), and one, 72.6, was below all of Ollama's. llama-server logged the 8
+threads it ran with in every round. [bench](docs/bench.md) has every round, and what changed when
+the card was hidden: llama.cpp's text, from its 261st character, and not its decode rate.
 
-**At 2048 tokens the lead holds.** The same race at 2048 tokens, lemur at `df9eaa5`, at the same
-thread counts: lemur **57.5** tok/s and llama.cpp 46.7, 1.23× (against 1.25× at 256 tokens). To
-reach 2048, both are told to ignore the end-of-turn token, so they keep decoding after the story
-ends: lemur goes on into new turns of its own, and llama.cpp repeats an emoji pair. The rate is a
-cost per token, which does not depend on which token it is, so it still measures attention over a
+**At 2048 tokens the lead holds.** The same race at 2048 tokens, the card hidden, lemur at
+`cc08633`: lemur **60.9** tok/s and llama.cpp 48.1, 1.27× (against 1.26× at 256 tokens). To reach
+2048, both are told to ignore the end-of-turn token, so they keep decoding after the story ends:
+lemur goes on into new turns of its own, and llama.cpp repeats an emoji. The rate is a cost per
+token, which does not depend on which token it is, so it still measures attention over a
 2048-token context. Ollama's API has no ignore-eos, so with greedy decoding it ends its turn at 740
 tokens every run, and it is not in this row.
-Every runtime gets one untimed run before each timed one. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
-llama.cpp still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
+Every runtime gets one untimed run before each timed one. All three held under 0.9 GiB of VRAM with
+every layer on the GPU, and in the CPU column llama.cpp and Ollama held none. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and
 `lemur-trace`'s clock, so their numbers differ a little from these.
 
@@ -161,8 +161,7 @@ the same text), took the 0.6B on the CPU from 56.2 to 64.5 tok/s (1.14×) and th
 13.2 (1.09×). Since `941d874`, on a hybrid chip with eight or more performance threads, the pool
 leaves one performance core to the machine: 10 threads of the desktop's 12. Measured with lemur's
 thread count set by hand, interleaved on the desktop while it carried its user's session, five runs
-each, 10 threads ran the 0.6B on the CPU at 70.9 tok/s against 68.4 at 12. By `78d67a8`, which made
-78.7 in the race above, attention ran one task per shared key/value head, one table of rotary angles
+each, 10 threads ran the 0.6B on the CPU at 70.9 tok/s against 68.4 at 12. By `78d67a8`, attention ran one task per shared key/value head, one table of rotary angles
 per token served every head of every layer, the activation and the greedy pick of the next token ran
 across the pool, and attention's score pass read keys stored eight positions to a block. A placement that is
 measured is only as good as the kernels it chooses

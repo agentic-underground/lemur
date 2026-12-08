@@ -9,6 +9,7 @@ use crate::gguf::{DType, Gguf, TensorInfo, Value};
 use crate::gpu::Gpu;
 use crate::quant;
 use crate::threads::Team;
+use half::{f16, slice::HalfFloatSliceExt, vec::HalfBitsVecExt};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -100,12 +101,68 @@ pub struct Qwen3 {
     pub(crate) lm_head: Mat,
 }
 
-/// Per-sequence state: the KV cache, in f32, in RAM.
+/// What the CPU layers' KV cache stores: f32, the default and the reference, or f16 — half the
+/// bytes a token of context reads, and output that may differ from f32's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvType {
+    #[default]
+    F32,
+    F16,
+}
+
+/// The KV cache of every layer, per layer, in RAM, in one element type.
+enum Cache {
+    F32 { k: Vec<Vec<f32>>, v: Vec<Vec<f32>> },
+    F16 { k: Vec<Vec<f16>>, v: Vec<Vec<f16>> },
+}
+
+/// Per-sequence state: the KV cache and the next position.
 pub struct Session {
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    cache: Cache,
     pub pos: usize,
     cap: usize,
+}
+
+/// An element of the KV cache. Attention reads every element as f32, so the two types run the same
+/// arithmetic on the same values: an f16 cache gives what an f32 cache holding its values would.
+pub(crate) trait KvElem: Copy + Send + Sync + 'static {
+    fn narrow(x: f32) -> Self;
+    /// `len` zeros from zeroed memory, so a page of cache is resident only once a position is
+    /// written to it, as RAM is in use only for the context reached.
+    fn zeroed(len: usize) -> Vec<Self>;
+    /// `src` as f32: itself for f32, and widened into `buf` for f16.
+    fn widen<'a>(src: &'a [Self], buf: &'a mut Vec<f32>) -> &'a [f32];
+}
+
+impl KvElem for f32 {
+    fn narrow(x: f32) -> f32 {
+        x
+    }
+    fn zeroed(len: usize) -> Vec<f32> {
+        vec![0.0; len]
+    }
+    fn widen<'a>(src: &'a [f32], _: &'a mut Vec<f32>) -> &'a [f32] {
+        src
+    }
+}
+
+impl KvElem for f16 {
+    fn narrow(x: f32) -> f16 {
+        f16::from_f32(x)
+    }
+    fn zeroed(len: usize) -> Vec<f16> {
+        // As bits: `vec!` of a zero integer is zeroed memory, of an `f16` a write to every element.
+        vec![0u16; len].reinterpret_into()
+    }
+    fn widen<'a>(src: &'a [f16], buf: &'a mut Vec<f32>) -> &'a [f32] {
+        buf.resize(src.len(), 0.0);
+        src.convert_to_f32_slice(buf);
+        buf
+    }
+}
+
+fn kv_cache<E: KvElem>(layers: usize, len: usize) -> Vec<Vec<E>> {
+    (0..layers).map(|_| E::zeroed(len)).collect()
 }
 
 impl Qwen3 {
@@ -164,15 +221,15 @@ impl Qwen3 {
         Ok(Qwen3 { embed, layers, out_norm: t("output_norm.weight")?, lm_head, cfg })
     }
 
-    pub fn session(&self, cap: usize) -> Session {
-        let kv = self.cfg.n_kv * self.cfg.head_dim;
+    pub fn session(&self, cap: usize, kv: KvType) -> Session {
+        let kvd = self.cfg.n_kv * self.cfg.head_dim;
         let cap = cap.min(self.cfg.ctx_max);
-        Session {
-            k: (0..self.cfg.n_layer).map(|_| vec![0.0; k_cache_len(cap, kv)]).collect(),
-            v: (0..self.cfg.n_layer).map(|_| vec![0.0; cap * kv]).collect(),
-            pos: 0,
-            cap,
-        }
+        let (n, kl, vl) = (self.cfg.n_layer, k_cache_len(cap, kvd), cap * kvd);
+        let cache = match kv {
+            KvType::F32 => Cache::F32 { k: kv_cache(n, kl), v: kv_cache(n, vl) },
+            KvType::F16 => Cache::F16 { k: kv_cache(n, kl), v: kv_cache(n, vl) },
+        };
+        Session { cache, pos: 0, cap }
     }
 
     /// The weight matrices a plan of `n` SSD layers leaves on the SSD: the last `n` layers.
@@ -232,20 +289,13 @@ impl Qwen3 {
         for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
             rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
             matvec_group(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
-            let qn = vec_of(file, l.q_norm);
-            let kn = vec_of(file, l.k_norm);
-            for hq in q.chunks_exact_mut(hd) {
-                rmsnorm_inplace(hq, &qn, c.eps);
-                rope_apply(hq, &rope);
+            let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
+            let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: c.eps };
+            let (heads, team) = (Heads { hd, nh, nkv }, crate::threads::active_team());
+            match &mut s.cache {
+                Cache::F32 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
+                Cache::F16 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
             }
-            for hk in k.chunks_exact_mut(hd) {
-                rmsnorm_inplace(hk, &kn, c.eps);
-                rope_apply(hk, &rope);
-            }
-            k_put(&mut s.k[li], pos, &k);
-            v_put(&mut s.v[li], pos, &v, hd);
-
-            attention(&q, &s.k[li], &s.v[li], pos, Heads { hd, nh, nkv }, &mut att, crate::threads::active_team());
             mv(l.o, &att, &mut h)?;
             for (a, b) in x.iter_mut().zip(&h) {
                 *a += b;
@@ -280,11 +330,104 @@ impl Qwen3 {
             s.pos += 1;
             return Ok(next);
         }
-        rmsnorm(&mut h, &x, &vec_of(file, self.out_norm), c.eps);
-        let mut logits = vec![0.0f32; self.lm_head.rows];
-        mv(self.lm_head, &h, &mut logits)?;
+        let logits = self.head_logits(file, &x);
         s.pos += 1;
         Ok(argmax_on(&logits, crate::threads::active_team()))
+    }
+
+    /// The logits of the hidden state `x` that leaves the last layer.
+    fn head_logits(&self, file: &[u8], x: &[f32]) -> Vec<f32> {
+        let mut h = vec![0.0f32; self.cfg.d_model];
+        rmsnorm(&mut h, x, &vec_of(file, self.out_norm), self.cfg.eps);
+        let mut logits = vec![0.0f32; self.lm_head.rows];
+        matvec(file, self.lm_head, &h, &mut logits);
+        logits
+    }
+
+    /// Feed `tokens` from `s.pos` on, every layer on the CPU, `chunk` at a time; return the logits
+    /// after the last. Each chunk reads every layer's weights once for all its tokens, attends
+    /// causally, and stores every position's keys and values. The logits and the cache are
+    /// `next_token`'s, one token at a time, bit for bit.
+    pub fn prefill(&self, file: &[u8], s: &mut Session, tokens: &[u32], chunk: usize) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("prefill: no tokens".into());
+        }
+        if s.pos + tokens.len() > s.cap {
+            return Err(format!("context full at {} tokens", s.cap));
+        }
+        let mut last = Vec::new();
+        for part in tokens.chunks(chunk.max(1)) {
+            last = self.forward_chunk(file, s, part);
+        }
+        Ok(self.head_logits(file, &last))
+    }
+
+    /// `tokens` at positions `s.pos..`, through every layer: the hidden state of the last.
+    fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let (hd, nh, nkv, d, b) = (c.head_dim, c.n_head, c.n_kv, c.d_model, tokens.len());
+        let (qd, kvd) = (nh * hd, nkv * hd);
+        let pos0 = s.pos;
+        let team = crate::threads::active_team();
+        let mut x = vec![0.0f32; b * d];
+        for (xi, &t) in x.chunks_exact_mut(d).zip(tokens) {
+            quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), xi);
+        }
+        let (mut h, mut out) = (vec![0.0f32; b * d], vec![0.0f32; b * d]);
+        let (mut q, mut k, mut v, mut att) = (vec![0.0f32; b * qd], vec![0.0f32; b * kvd], vec![0.0f32; b * kvd], vec![0.0f32; b * qd]);
+        let (mut g, mut up) = (vec![0.0f32; b * c.d_ff], vec![0.0f32; b * c.d_ff]);
+        let ropes: Vec<Vec<(f32, f32)>> = (0..b).map(|i| rope_table(hd, pos0 + i, c.rope_theta)).collect();
+        let heads = Heads { hd, nh, nkv };
+        let norm_all = |h: &mut [f32], x: &[f32], w: &[f32]| {
+            for (hi, xi) in h.chunks_exact_mut(d).zip(x.chunks_exact(d)) {
+                rmsnorm(hi, xi, w, c.eps);
+            }
+        };
+        for (li, l) in self.layers.iter().enumerate() {
+            norm_all(&mut h, &x, &vec_of(file, l.attn_norm));
+            matmul_group_on(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])], b, team);
+            let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
+            for i in 0..b {
+                let p = Prep { qn: &qn, kn: &kn, rope: &ropes[i], eps: c.eps };
+                let (qi, ki, vi) = (&mut q[i * qd..(i + 1) * qd], &mut k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
+                match &mut s.cache {
+                    Cache::F32 { k: kc, v: vc } => prep_and_put(qi, ki, vi, &p, &mut kc[li], &mut vc[li], pos0 + i, heads, team),
+                    Cache::F16 { k: kc, v: vc } => prep_and_put(qi, ki, vi, &p, &mut kc[li], &mut vc[li], pos0 + i, heads, team),
+                }
+            }
+            for i in 0..b {
+                let (qi, ai) = (&q[i * qd..(i + 1) * qd], &mut att[i * qd..(i + 1) * qd]);
+                match &s.cache {
+                    Cache::F32 { k: kc, v: vc } => attention(qi, &kc[li], &vc[li], pos0 + i, heads, ai, team),
+                    Cache::F16 { k: kc, v: vc } => attention(qi, &kc[li], &vc[li], pos0 + i, heads, ai, team),
+                }
+            }
+            matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], b, team);
+            for (a, hv) in x.iter_mut().zip(&h) {
+                *a += hv;
+            }
+
+            norm_all(&mut h, &x, &vec_of(file, l.ffn_norm));
+            match &l.ffn {
+                Ffn::Dense { gate, up: u, down } => {
+                    matmul_group_on(file, &mut [(*gate, &h[..], &mut g[..]), (*u, &h[..], &mut up[..])], b, team);
+                    silu_mul_on(&mut g, &up, team);
+                    matmul_group_on(file, &mut [(*down, &g[..], &mut out[..])], b, team);
+                }
+                Ffn::Moe(m) => {
+                    for (hi, oi) in h.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+                        let mut score = vec![0.0f32; m.experts];
+                        matvec(file, m.router, hi, &mut score);
+                        moe_ffn(file, m, c.d_ff, hi, &mut score, oi);
+                    }
+                }
+            }
+            for (a, o) in x.iter_mut().zip(&out) {
+                *a += o;
+            }
+        }
+        s.pos += b;
+        x.split_off((b - 1) * d)
     }
 }
 
@@ -410,6 +553,53 @@ pub(crate) fn matvec_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
     });
 }
 
+/// One task's share of a matrix product: rows `r0..r0 + len` of `m` for all `b` columns of `x`,
+/// written into the `b` columns of the output from `out` on, `m.rows` apart.
+struct ColRows<'a> {
+    m: Mat,
+    x: &'a [f32],
+    r0: usize,
+    len: usize,
+    out: *mut f32,
+}
+
+// SAFETY: every task writes its own rows of every column of a `&mut [f32]` borrowed for the dispatch.
+unsafe impl Sync for ColRows<'_> {}
+
+/// Several matrix products in one parallel region, each `(matrix, inputs, outputs)` with `b`
+/// columns: `inputs` holds `b` vectors of `m.cols` one after another, `outputs` `b` of `m.rows`.
+/// Column `c` of every output is `matvec` of column `c` of its input, bit for bit. Sixteen rows a
+/// task, as `matvec_group_on`; each task dots its rows with `quant::TILE` columns at a time, so the
+/// columns stay in cache while the rows are read.
+pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])], b: usize, team: Option<&Team>) {
+    let mut tasks: Vec<ColRows> = Vec::new();
+    for (m, x, out) in jobs.iter_mut() {
+        debug_assert_eq!(x.len(), b * m.cols);
+        debug_assert_eq!(out.len(), b * m.rows);
+        for r0 in (0..m.rows).step_by(16) {
+            tasks.push(ColRows { m: *m, x, r0, len: 16.min(m.rows - r0), out: out.as_mut_ptr() });
+        }
+    }
+    let one = |t: &ColRows| {
+        let (m, n) = (t.m, t.m.cols);
+        let mut tile = [0.0f32; quant::TILE];
+        for c0 in (0..b).step_by(quant::TILE) {
+            let cols = quant::TILE.min(b - c0);
+            for r in t.r0..t.r0 + t.len {
+                quant::dot_many(m.dtype, m.row(file, r), &t.x[c0 * n..(c0 + cols) * n], &mut tile[..cols]);
+                for (j, &val) in tile[..cols].iter().enumerate() {
+                    // SAFETY: row r of column c0 + j is this task's alone, inside the output.
+                    unsafe { *t.out.add((c0 + j) * m.rows + r) = val };
+                }
+            }
+        }
+    };
+    match team {
+        Some(team) => team.run(tasks.len(), &|i| one(&tasks[i])),
+        None => tasks.par_iter().for_each(one),
+    }
+}
+
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let r = 1.0 / (ms + eps).sqrt();
@@ -472,21 +662,81 @@ pub(crate) fn k_cache_len(cap: usize, kvd: usize) -> usize {
 /// reads: blocks of STEPS positions, and inside a block key element `e` of every position side by
 /// side, at `block * kvd * STEPS + e * STEPS + pos % STEPS`. A score pass then reads one contiguous
 /// row of STEPS floats per key element, one lane per position.
-pub(crate) fn k_put(kc: &mut [f32], pos: usize, k: &[f32]) {
+#[cfg(test)]
+pub(crate) fn k_put<E: KvElem>(kc: &mut [E], pos: usize, k: &[f32]) {
     let block = &mut kc[pos / STEPS * k.len() * STEPS..(pos / STEPS + 1) * k.len() * STEPS];
     for (e, &v) in k.iter().enumerate() {
-        block[e * STEPS + pos % STEPS] = v;
+        block[e * STEPS + pos % STEPS] = E::narrow(v);
     }
 }
 
 /// Store position `pos`'s values `v` (`nkv * hd`) into the value cache `vc` of `cap` positions, in
 /// the layout `attention` reads: head-major, `[kvh][pos][hd]`, so one head's values over every
 /// position are one contiguous run.
-pub(crate) fn v_put(vc: &mut [f32], pos: usize, v: &[f32], hd: usize) {
+#[cfg(test)]
+pub(crate) fn v_put<E: KvElem>(vc: &mut [E], pos: usize, v: &[f32], hd: usize) {
     let cap = vc.len() / v.len();
     for (kvh, x) in v.chunks_exact(hd).enumerate() {
-        vc[(kvh * cap + pos) * hd..(kvh * cap + pos + 1) * hd].copy_from_slice(x);
+        for (c, &e) in vc[(kvh * cap + pos) * hd..(kvh * cap + pos + 1) * hd].iter_mut().zip(x) {
+            *c = E::narrow(e);
+        }
     }
+}
+
+/// What the queries and keys of one layer are normed and rotated by.
+pub(crate) struct Prep<'a> {
+    pub qn: &'a [f32],
+    pub kn: &'a [f32],
+    pub rope: &'a [(f32, f32)],
+    pub eps: f32,
+}
+
+/// Norm and rotate position `pos`'s queries `q` and keys `k`, and store its keys and values in the
+/// cache, as `k_put` and `v_put` do.
+#[allow(clippy::too_many_arguments)]
+///
+/// One task per key/value head: its query heads, its key head, its column of the key block and its
+/// row of the value cache, all disjoint from every other task's. Each element gets the same
+/// arithmetic as one head after another, so the result is bit-identical to it.
+fn prep_and_put<E: KvElem>(q: &mut [f32], k: &mut [f32], v: &[f32], p: &Prep, kc: &mut [E], vc: &mut [E], pos: usize, s: Heads, team: Option<&Team>) {
+    let (hd, kvd) = (s.hd, s.nkv * s.hd);
+    let cap = vc.len() / kvd;
+    let block = &mut kc[pos / STEPS * kvd * STEPS..(pos / STEPS + 1) * kvd * STEPS];
+    let one = |(qh, kh, vh, kb, vrow): (&mut [f32], &mut [f32], &[f32], &mut [E], &mut [E])| {
+        for hq in qh.chunks_exact_mut(hd) {
+            rmsnorm_inplace(hq, p.qn, p.eps);
+            rope_apply(hq, p.rope);
+        }
+        rmsnorm_inplace(kh, p.kn, p.eps);
+        rope_apply(kh, p.rope);
+        for (e, &x) in kh.iter().enumerate() {
+            kb[e * STEPS + pos % STEPS] = E::narrow(x);
+        }
+        for (c, &x) in vrow[pos * hd..(pos + 1) * hd].iter_mut().zip(vh) {
+            *c = E::narrow(x);
+        }
+    };
+    let tasks = q
+        .chunks_exact_mut(s.nh / s.nkv * hd)
+        .zip(k.chunks_exact_mut(hd))
+        .zip(v.chunks_exact(hd))
+        .zip(block.chunks_exact_mut(hd * STEPS))
+        .zip(vc.chunks_exact_mut(cap * hd))
+        .map(|((((qh, kh), vh), kb), vrow)| (qh, kh, vh, kb, vrow));
+    match team {
+        Some(team) => {
+            let tasks: Vec<_> = tasks.map(|t| std::sync::Mutex::new(Some(t))).collect();
+            team.run(tasks.len(), &|i| one(tasks[i].lock().unwrap_or_else(|p| p.into_inner()).take().expect("each task runs once")));
+        }
+        None => tasks.collect::<Vec<_>>().into_par_iter().for_each(one),
+    }
+}
+
+/// Prepare position `pos` and store it in one layer's cache, then attend over it.
+#[allow(clippy::too_many_arguments)]
+fn put_and_attend<E: KvElem>(q: &mut [f32], k: &mut [f32], v: &[f32], p: &Prep, kc: &mut [E], vc: &mut [E], pos: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+    prep_and_put(q, k, v, p, kc, vc, pos, s, team);
+    attention(q, kc, vc, pos, s, att, team);
 }
 
 /// One decode step's attention over positions `0..=pos` of the cache `kc`/`vc` (`nkv * hd` per
@@ -499,7 +749,7 @@ pub(crate) fn v_put(vc: &mut [f32], pos: usize, v: &[f32], hd: usize) {
 /// head, reading that head's values (`vc` in `v_put`'s head-major layout) as one contiguous run. A
 /// task serves every query head that shares its key/value head, so the cache is read once per
 /// key/value head, and each output element still sums over the positions in order.
-pub(crate) fn attention(q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+pub(crate) fn attention<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
     let Heads { hd, nh, nkv } = s;
     let (grp, kvd, n) = (nh / nkv, nkv * hd, pos + 1);
     let scale = 1.0 / (hd as f32).sqrt();
@@ -509,9 +759,10 @@ pub(crate) fn attention(q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads,
         let sc = Shared(sc.as_mut_ptr());
         run_on(team, nkv * spans, &|task| {
             let (kvh, span) = (task / spans, task % spans);
+            let mut buf = Vec::new();
             for t0 in (span * SCORE_SPAN..((span + 1) * SCORE_SPAN).min(n)).step_by(STEPS) {
                 let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
-                let block = &kc[b..b + hd * STEPS];
+                let block = E::widen(&kc[b..b + hd * STEPS], &mut buf);
                 for h in kvh * grp..(kvh + 1) * grp {
                     let qh = &q[h * hd..(h + 1) * hd];
                     let mut acc = [-0.0f32; STEPS];
@@ -535,12 +786,19 @@ pub(crate) fn attention(q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads,
     }
     let cap = vc.len() / kvd;
     let vsum = |kvh: usize, out: &mut [f32]| {
-        let vk = &vc[kvh * cap * hd..(kvh + 1) * cap * hd];
-        for (h, o) in (kvh * grp..).zip(out.chunks_exact_mut(hd)) {
-            o.fill(0.0);
-            for (w, v) in sc[h * n..(h + 1) * n].iter().zip(vk.chunks_exact(hd)) {
-                for (o, vv) in o.iter_mut().zip(v) {
-                    *o += w * vv;
+        let vk = &vc[kvh * cap * hd..(kvh * cap + n) * hd];
+        let mut buf = Vec::new();
+        out.fill(0.0);
+        // VSUM_RUN positions at a time, each widened once for every head of the group; each output
+        // element still sums over the positions in order.
+        for t0 in (0..n).step_by(VSUM_RUN) {
+            let t1 = (t0 + VSUM_RUN).min(n);
+            let run = E::widen(&vk[t0 * hd..t1 * hd], &mut buf);
+            for (h, o) in (kvh * grp..).zip(out.chunks_exact_mut(hd)) {
+                for (w, v) in sc[h * n + t0..h * n + t1].iter().zip(run.chunks_exact(hd)) {
+                    for (o, vv) in o.iter_mut().zip(v) {
+                        *o += w * vv;
+                    }
                 }
             }
         }
@@ -553,6 +811,8 @@ pub(crate) fn attention(q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads,
 
 /// Positions per score task.
 const SCORE_SPAN: usize = 64;
+/// Positions of values the weighted sum widens at a time: 16 KiB of f32 at the 0.6B's head size.
+const VSUM_RUN: usize = 32;
 
 /// A pointer tasks write through, each to its own disjoint part.
 #[derive(Clone, Copy)]
@@ -797,6 +1057,172 @@ mod tests {
                     attention(&q, &kc, &vc, pos, s, &mut att, t);
                     let got: Vec<u32> = att.iter().map(|x| x.to_bits()).collect();
                     assert!(got == want, "{} query heads on {} at pos {pos}, on {how}: not bit-identical", s.nh, s.nkv);
+                }
+            }
+        }
+    }
+
+    /// A random Qwen3 small enough to run in a unit test: Q8_0 matrices and f32 norms in one buffer,
+    /// one dense layer and one MoE layer.
+    fn tiny_qwen3(rnd: &mut impl FnMut() -> u64) -> (Qwen3, Vec<u8>) {
+        let (d, hd, nh, nkv, d_ff, vocab, experts) = (64, 32, 4, 2, 96, 50, 4);
+        let mut file = Vec::new();
+        let mut q8 = |file: &mut Vec<u8>, rows: usize, cols: usize| {
+            let offset = file.len();
+            for _ in 0..rows * cols / 32 {
+                file.extend(f16::from_f32((rnd() % 100) as f32 * 2e-3 + 1e-3).to_le_bytes());
+                file.extend((0..32).map(|_| rnd() as u8));
+            }
+            Mat { offset, rows, cols, dtype: DType::Q8_0, row_bytes: cols / 32 * 34 }
+        };
+        let norm = |file: &mut Vec<u8>, n: usize| {
+            let offset = file.len();
+            for i in 0..n {
+                file.extend((1.0 + (i as f32 * 0.37).sin() * 0.25).to_le_bytes());
+            }
+            Mat { offset, rows: 1, cols: n, dtype: DType::F32, row_bytes: 4 * n }
+        };
+        let embed = q8(&mut file, vocab, d);
+        let mut layers = Vec::new();
+        for moe in [false, true] {
+            let (attn_norm, q, k, v, o) = (norm(&mut file, d), q8(&mut file, nh * hd, d), q8(&mut file, nkv * hd, d), q8(&mut file, nkv * hd, d), q8(&mut file, d, nh * hd));
+            let (q_norm, k_norm, ffn_norm) = (norm(&mut file, hd), norm(&mut file, hd), norm(&mut file, d));
+            let ffn = if moe {
+                let router = q8(&mut file, experts, d);
+                let (gate, up, down) = (q8(&mut file, experts * d_ff, d), q8(&mut file, experts * d_ff, d), q8(&mut file, experts * d, d_ff));
+                Ffn::Moe(Moe { router, gate, up, down, experts, used: 2 })
+            } else {
+                Ffn::Dense { gate: q8(&mut file, d_ff, d), up: q8(&mut file, d_ff, d), down: q8(&mut file, d, d_ff) }
+            };
+            layers.push(Layer { attn_norm, q, k, v, o, q_norm, k_norm, ffn_norm, ffn });
+        }
+        let out_norm = norm(&mut file, d);
+        let lm_head = q8(&mut file, vocab, d);
+        let cfg = Config { n_layer: 2, d_model: d, d_ff, n_head: nh, n_kv: nkv, head_dim: hd, rope_theta: 1e6, eps: 1e-6, vocab, ctx_max: 256 };
+        (Qwen3 { cfg, embed, layers, out_norm, lm_head }, file)
+    }
+
+    #[test]
+    fn a_prompt_fed_in_chunks_leaves_the_logits_and_cache_of_one_token_at_a_time() {
+        let mut seed = 0xa54f_f53a_5f1d_36f1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (net, file) = tiny_qwen3(&mut rnd);
+        let tokens: Vec<u32> = (0..37).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for kv in [KvType::F32, KvType::F16] {
+            // One token at a time, as next_token feeds it; the last token's logits by hand.
+            let mut one = net.session(64, kv);
+            for &t in &tokens[..tokens.len() - 1] {
+                net.next_token(&file, None, &mut one, t).unwrap();
+            }
+            let want = net.prefill(&file, &mut one, &tokens[tokens.len() - 1..], 1).unwrap();
+            for chunk in [1, 5, 16, 64] {
+                let mut s = net.session(64, kv);
+                let got = net.prefill(&file, &mut s, &tokens, chunk).unwrap();
+                assert_eq!(s.pos, one.pos, "{kv:?}, chunks of {chunk}: position");
+                assert!(bits(&got) == bits(&want), "{kv:?}, chunks of {chunk}: the logits differ from one token at a time");
+                let same = match (&s.cache, &one.cache) {
+                    (Cache::F32 { k, v }, Cache::F32 { k: k1, v: v1 }) => k.iter().zip(k1).chain(v.iter().zip(v1)).all(|(a, b)| bits(a) == bits(b)),
+                    (Cache::F16 { k, v }, Cache::F16 { k: k1, v: v1 }) => k == k1 && v == v1,
+                    _ => false,
+                };
+                assert!(same, "{kv:?}, chunks of {chunk}: the cache differs from one token at a time");
+            }
+        }
+    }
+
+    /// The serial order `prep_and_put` must equal: every query and key head normed and rotated, then
+    /// the keys and values stored.
+    fn prep_one_by_one<E: KvElem>(q: &mut [f32], k: &mut [f32], v: &[f32], p: &Prep, kc: &mut [E], vc: &mut [E], pos: usize, hd: usize) {
+        for hq in q.chunks_exact_mut(hd) {
+            rmsnorm_inplace(hq, p.qn, p.eps);
+            rope_apply(hq, p.rope);
+        }
+        for hk in k.chunks_exact_mut(hd) {
+            rmsnorm_inplace(hk, p.kn, p.eps);
+            rope_apply(hk, p.rope);
+        }
+        k_put(kc, pos, k);
+        v_put(vc, pos, v, hd);
+    }
+
+    fn prep_matches_one_by_one<E: KvElem + PartialEq + std::fmt::Debug>(team: &Team, rnd: &mut impl FnMut() -> f32) {
+        for (s, cap) in [(Heads { hd: 128, nh: 16, nkv: 8 }, 70), (Heads { hd: 128, nh: 32, nkv: 4 }, 19)] {
+            let kvd = s.nkv * s.hd;
+            let qn: Vec<f32> = (0..s.hd).map(|_| 1.0 + rnd()).collect();
+            let kn: Vec<f32> = (0..s.hd).map(|_| 1.0 + rnd()).collect();
+            for (how, t) in [("the pool", None), ("a team", Some(team))] {
+                let (mut kc, mut vc) = (E::zeroed(k_cache_len(cap, kvd)), E::zeroed(cap * kvd));
+                let (mut kr, mut vr) = (E::zeroed(k_cache_len(cap, kvd)), E::zeroed(cap * kvd));
+                for pos in 0..cap {
+                    let rope = rope_table(s.hd, pos, 1e6);
+                    let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: 1e-6 };
+                    let q0: Vec<f32> = (0..s.nh * s.hd).map(|_| 4.0 * rnd()).collect();
+                    let k0: Vec<f32> = (0..kvd).map(|_| 4.0 * rnd()).collect();
+                    let v: Vec<f32> = (0..kvd).map(|_| rnd()).collect();
+                    let (mut q, mut k, mut qr, mut kr0) = (q0.clone(), k0.clone(), q0, k0);
+                    prep_and_put(&mut q, &mut k, &v, &p, &mut kc, &mut vc, pos, s, t);
+                    prep_one_by_one(&mut qr, &mut kr0, &v, &p, &mut kr, &mut vr, pos, s.hd);
+                    let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                    assert!(bits(&q) == bits(&qr), "{} on {} at pos {pos}, on {how}: queries differ", s.nh, s.nkv);
+                    assert!(bits(&k) == bits(&kr0), "{} on {} at pos {pos}, on {how}: keys differ", s.nh, s.nkv);
+                    assert!(kc == kr && vc == vr, "{} on {} at pos {pos}, on {how}: the cache differs", s.nh, s.nkv);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preparing_a_position_head_by_head_is_bit_identical_to_one_after_another() {
+        let mut seed = 0xbb67_ae85_84ca_a73bu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        prep_matches_one_by_one::<f32>(&team, &mut rnd);
+        prep_matches_one_by_one::<f16>(&team, &mut rnd);
+    }
+
+    #[test]
+    fn attention_over_an_f16_cache_is_attention_over_its_values_in_f32() {
+        let mut seed = 0x6a09_e667_f3bc_c908u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        for (s, cap) in [(Heads { hd: 128, nh: 16, nkv: 8 }, 300), (Heads { hd: 128, nh: 32, nkv: 4 }, 70)] {
+            let kvd = s.nkv * s.hd;
+            let (mut k16, mut v16) = (vec![f16::ZERO; k_cache_len(cap, kvd)], vec![f16::ZERO; cap * kvd]);
+            let (mut k32, mut v32) = (vec![0.0f32; k_cache_len(cap, kvd)], vec![0.0f32; cap * kvd]);
+            let rounded = |x: &[f32]| -> Vec<f32> { x.iter().map(|&e| f16::from_f32(e).to_f32()).collect() };
+            for t in 0..cap {
+                let k: Vec<f32> = (0..kvd).map(|_| rnd()).collect();
+                let v: Vec<f32> = (0..kvd).map(|_| rnd()).collect();
+                k_put(&mut k16, t, &k);
+                v_put(&mut v16, t, &v, s.hd);
+                k_put(&mut k32, t, &rounded(&k));
+                v_put(&mut v32, t, &rounded(&v), s.hd);
+            }
+            // Across a score span, a weighted-sum run, and the end of the cache.
+            for pos in [0, 7, 8, 31, 32, 33, 63, 64, 65, cap - 1] {
+                let q: Vec<f32> = (0..s.nh * s.hd).map(|_| rnd()).collect();
+                for (how, t) in [("the pool", None), ("a team", Some(&team))] {
+                    let (mut a16, mut a32) = (vec![f32::NAN; s.nh * s.hd], vec![f32::NAN; s.nh * s.hd]);
+                    attention(&q, &k16, &v16, pos, s, &mut a16, t);
+                    attention(&q, &k32, &v32, pos, s, &mut a32, t);
+                    let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                    assert!(bits(&a16) == bits(&a32), "{} query heads on {} at pos {pos}, on {how}: f16 differs from f32 of its values", s.nh, s.nkv);
                 }
             }
         }

@@ -24,7 +24,7 @@ from pathlib import Path
 
 USER = "Write a long story about a lemur who learns to run a language model on an old computer."
 PROMPT = f"<|im_start|>user\n{USER}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-CTX = 1024
+CTX = 1024  # the servers' context, unless --ctx; it must hold the prompt and every token asked for
 
 
 def model_lock(model):
@@ -84,11 +84,29 @@ def llama_placement(a):
     return ["-ngl", "999" if a.where == "gpu" else "0"]
 
 
+def rival_env(where):
+    """The environment lemur and llama-server start in. A CPU race hides every card: llama.cpp's CUDA build
+    offloads large prompt batches to a visible card even at -ngl 0."""
+    env = dict(os.environ)
+    if where == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    return env
+
+
+def check_off_the_card(where, runs):
+    """The witness for rival_env: in a CPU race no rival may hold GPU memory, as read while its model was
+    loaded. Ollama runs as a service started elsewhere, so its environment is not ours to set and this
+    check is all a CPU race has for it."""
+    held = {k: runs[k] for k in ("llama.cpp_vram_mib", "ollama_vram_mib") if runs.get(k)}
+    if where == "cpu" and held:
+        raise SystemExit(f"a rival held GPU memory during a CPU race: {held}")
+
+
 def run_lemur(a, tokens):
     cmd = [a.lemur, "run", "--model", a.model, "--raw", "--prompt", PROMPT, "--max-tokens", str(tokens),
            "--ignore-eos", *lemur_placement(a)]
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=rival_env(a.where))
     first = last = None
     text = b""
     while chunk := p.stdout.read1(4096):
@@ -126,7 +144,7 @@ def run_llama(port, tokens):
 def run_ollama(a, tokens):
     num_gpu = 999 if a.where == "gpu" else 0
     body = dict(model=a.ollama_model, prompt=PROMPT, raw=True, stream=True,
-                options=dict(temperature=0, top_k=1, num_predict=tokens, num_ctx=CTX, num_gpu=num_gpu))
+                options=dict(temperature=0, top_k=1, num_predict=tokens, num_ctx=a.ctx, num_gpu=num_gpu))
     t0 = time.monotonic()
     first = last = None
     n, text = 0, ""
@@ -151,8 +169,9 @@ def ollama_unload(a):
 
 def start_llama_server(a, port):
     log = open(Path(a.out).with_suffix(".llama-server.log") if a.out else "/dev/null", "w")
-    p = subprocess.Popen([a.llama_server, "-m", a.model, *llama_placement(a), "-c", str(CTX), "--port", str(port),
-                          "--host", "127.0.0.1", "-np", "1"], stdout=log, stderr=subprocess.STDOUT)
+    p = subprocess.Popen([a.llama_server, "-m", a.model, *llama_placement(a), "-c", str(a.ctx), "--port", str(port),
+                          "--host", "127.0.0.1", "-np", "1"], stdout=log, stderr=subprocess.STDOUT,
+                         env=rival_env(a.where))
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         if p.poll() is not None:
@@ -180,8 +199,11 @@ def main():
     ap.add_argument("--llama-args", help="llama-server's placement flags, replacing the -ngl that --where picks")
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--ctx", type=int, default=CTX, help="llama-server's -c and Ollama's num_ctx")
     ap.add_argument("--out")
     a = ap.parse_args()
+    if a.ctx < a.tokens + 64:
+        raise SystemExit(f"--ctx {a.ctx} cannot hold the prompt and {a.tokens} tokens; give at least {a.tokens + 64}")
     lock = model_lock(a.model)  # noqa: F841 — held until the process exits
 
     runs = {}
@@ -216,8 +238,9 @@ def main():
             runs["ollama_vram_mib"] = vram_of_ollama()
         finally:
             ollama_unload(a)
+    runs["rival_cuda_visible_devices"] = rival_env(a.where).get("CUDA_VISIBLE_DEVICES")
 
-    print(f"\nwhere={a.where}  tokens={a.tokens}  reps={a.reps}  ctx={CTX}")
+    print(f"\nwhere={a.where}  tokens={a.tokens}  reps={a.reps}  ctx={a.ctx}")
     print(f"lemur: {' '.join(lemur_placement(a))}  ·  llama-server: {' '.join(llama_placement(a))}\n")
     print("| runtime | decode tok/s (median) | runs | tokens |")
     print("|---|---|---|---|")
@@ -233,6 +256,7 @@ def main():
         print(f"lemur vram rise: {[r['vram_rise_mib'] for r in runs['lemur']]}")
     if a.out:
         Path(a.out).write_text(json.dumps(dict(args=vars(a), prompt=PROMPT, runs=runs), indent=1))
+    check_off_the_card(a.where, runs)  # after the write, so a refused race still leaves its evidence
 
 
 def compute_apps():

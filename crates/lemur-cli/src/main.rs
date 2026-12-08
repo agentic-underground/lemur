@@ -91,6 +91,16 @@ struct RunArgs {
     /// Keep generating through end-of-turn tokens: exactly --max-tokens come out. For measuring long runs.
     #[arg(long)]
     ignore_eos: bool,
+    /// Store the CPU layers' attention cache in f16 instead of f32: half the memory per token of
+    /// context, and slightly faster long answers (measured 1.01-1.03x at 2048 tokens, 1.05x at
+    /// 8192). The output may differ from the default f32 cache's: on one story prompt it first
+    /// differed at the 133rd token.
+    #[arg(long)]
+    kv_f16: bool,
+    /// How many prompt tokens a CPU run reads at once, each layer's weights read once per chunk;
+    /// 1 reads them one at a time. The answer is the same at every size.
+    #[arg(long, default_value_t = lemur::DEFAULT_PROMPT_CHUNK, value_parser = clap::value_parser!(u32).range(1..))]
+    prompt_chunk: u32,
     /// Witness the run with lemur-trace and print its report on stderr.
     #[arg(long)]
     trace: bool,
@@ -122,7 +132,7 @@ fn main() -> ExitCode {
             }
             if args.trace {
                 // A flag that changes what runs makes it another placement than the file's row.
-                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head);
+                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f16);
                 traced(&args, place, learns.as_deref())
             } else {
                 run(&args, place)
@@ -170,13 +180,15 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         }
     };
     // A MoE model's experts, in GiB, from the file's tensor table; None for a dense model.
-    let (n_layer, prompt_tokens, experts) = match lemur::Model::open(&path) {
+    let (n_layer, prompt_tokens, experts, kv_mib) = match lemur::Model::open(&path) {
         Ok(m) => {
             let experts = m.expert_ranges().map(|(_, layers)| {
                 let bytes: u64 = layers.iter().flatten().flatten().map(|(a, b)| b - a).sum();
                 bytes as f64 / f64::from(1u32 << 30)
             });
-            (m.net.cfg.n_layer, m.tok.encode(&lemur::chat_prompt(&a.prompt)).len(), experts)
+            let c = &m.net.cfg;
+            let kv_mib = tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim);
+            (c.n_layer, m.tok.encode(&lemur::chat_prompt(&a.prompt)).len(), experts, kv_mib)
         }
         Err(e) => {
             eprintln!("lemur: {e}");
@@ -191,12 +203,39 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         }
     };
     let budget_mib = a.vram_budget.unwrap_or(f64::INFINITY);
+    // For a MoE: what the largest expert budget was fitted to, recorded in the placement file.
+    let mut expert_fit = None;
     let candidates = match experts {
         None => tune::candidates(n_layer),
         Some(gib) => {
-            // No expert budget past the VRAM budget or the largest card.
-            let card_mib = tune::machine()["gpus"].as_array().into_iter().flatten().filter_map(|g| g["vram_mib"].as_f64()).fold(0.0, f64::max);
-            tune::moe_candidates(n_layer, budget_mib.min(card_mib) / 1024.0, gib)
+            // Experts up to the largest budget that fits beside the split, measured, other processes'
+            // VRAM and a long context's KV cache, within the VRAM budget.
+            let probe = tune::Args { exe: &exe, model: &path, prompt: &a.prompt, max_tokens: 16, reps: 1, budget_mib, candidates: vec![], moe: true };
+            let top = match tune::split_fit(&probe, n_layer) {
+                Ok(f) => {
+                    let top = tune::top_expert_gib(budget_mib.min(f.card_mib - f.others_mib), f.base_mib, kv_mib);
+                    eprintln!(
+                        "lemur tune: the split holds {:.0} MiB and other processes up to {:.0} MiB of the card's {:.0}; up to {top} GiB of experts fit beside {} positions of context",
+                        f.base_mib,
+                        f.others_mib,
+                        f.card_mib,
+                        tune::FIT_CONTEXT
+                    );
+                    expert_fit = Some(serde_json::json!({
+                        "split_mib": f.base_mib.round(),
+                        "others_mib": f.others_mib.round(),
+                        "card_mib": f.card_mib,
+                        "context": tune::FIT_CONTEXT,
+                        "top_gib": top,
+                    }));
+                    top
+                }
+                Err(e) => {
+                    eprintln!("lemur tune: the split did not run ({e}): no expert budgets");
+                    0
+                }
+            };
+            tune::moe_candidates(n_layer, top, gib)
         }
     };
     let candidates = tune::with_pool_neighbours(candidates, experts.is_some(), lemur::threads::default_threads(), std::thread::available_parallelism().map_or(1, |n| n.get()));
@@ -212,7 +251,10 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
     };
     eprintln!("lemur tune: {} placements × (1 warm-up + {} rounds) of {} tokens", args.candidates.len(), a.reps.max(1), a.max_tokens);
     let ms = tune::measure(&args, &mut |l| eprintln!("{l}"));
-    let (doc, winner) = tune::document(&args, prompt_tokens, n_layer, &ms);
+    let (mut doc, winner) = tune::document(&args, prompt_tokens, n_layer, &ms);
+    if let Some(fit) = expert_fit {
+        doc["expert_fit"] = fit;
+    }
     print!("{}", tune::table(&doc));
     let out = a.out.clone().unwrap_or_else(|| tune::default_path(&path));
     let text = serde_json::to_string_pretty(&doc).expect("a placement document always serialises");
@@ -299,6 +341,10 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
     }
+    if a.kv_f16 {
+        model.set_kv(lemur::qwen3::KvType::F16);
+    }
+    model.set_prompt_chunk(a.prompt_chunk as usize);
     match a.experts_file.as_deref() {
         Some("none") => model.set_experts_file(None),
         Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
@@ -324,6 +370,20 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         let _ = out.flush();
     });
     let _ = writeln!(out);
+    if let Some(s) = model.expert_stats() {
+        eprintln!(
+            "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), on the CPU {}; preloaded {}, evicted {}, holding {} ({} MiB)",
+            s.chosen,
+            s.in_vram,
+            s.copied_in,
+            s.copied_bytes >> 20,
+            s.on_cpu,
+            s.preloaded,
+            s.evicted,
+            s.held,
+            s.held_bytes >> 20
+        );
+    }
     if let Err(e) = model.save_expert_uses() {
         eprintln!("lemur: the experts' use counts were not saved: {e}");
     }
@@ -373,11 +433,15 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
     if a.vram_head {
         cmd.arg("--vram-head");
     }
+    if a.kv_f16 {
+        cmd.arg("--kv-f16");
+    }
+    cmd.args(["--prompt-chunk", &a.prompt_chunk.to_string()]);
     // The expert map comes from the file's tensor table — a fact about the file, not about the run.
     // The prompt's length in tokens, as the child will see it: what the placement file compares
     // with the prompt tune measured before it learns from this run.
     let opened = lemur::Model::open(&model).ok();
-    let prompt_tokens = opened.as_ref().map_or(0, |m| {
+    let prompt_tokens = opened.as_ref().map(|m| {
         if a.raw {
             m.tok.encode(&a.prompt).len()
         } else {
@@ -387,7 +451,7 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
     let experts = opened.and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {
         lemur_trace::ExpertMap { used_per_token, layers }
     });
-    let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold, experts };
+    let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold, experts, prompt_tokens };
     let report = match lemur_trace::witness(&mut cmd, &mut std::io::stdout(), &opts) {
         Ok(r) => r,
         Err(e) => {
@@ -405,7 +469,7 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
     }
     // A run that finished teaches the placement file it ran from what its witness measured.
     if let (Some(file), Some(0)) = (learns, report.exit_code) {
-        let learned = serde_json::from_str(&json).map_err(|e| e.to_string()).and_then(|r| tune::learn(file, place, &r, prompt_tokens));
+        let learned = serde_json::from_str(&json).map_err(|e| e.to_string()).and_then(|r| tune::learn(file, place, &r));
         match learned {
             Ok(true) => eprintln!("lemur: added this run to {}", file.display()),
             Ok(false) => {}

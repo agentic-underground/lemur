@@ -30,7 +30,14 @@ pub struct Model {
     experts_file: Option<PathBuf>,
     /// Byte ranges of the file released after every token, page-aligned inward.
     ssd_ranges: Vec<(usize, usize)>,
+    /// What the CPU layers' KV cache stores.
+    kv: qwen3::KvType,
+    /// How many prompt tokens a CPU run reads at once.
+    prompt_chunk: usize,
 }
+
+/// How many prompt tokens a CPU run reads at once unless told otherwise.
+pub const DEFAULT_PROMPT_CHUNK: u32 = 64;
 
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
@@ -55,6 +62,8 @@ impl Model {
             expert_budget: 0,
             experts_file: Some(path.with_extension("experts.json")),
             ssd_ranges: Vec::new(),
+            kv: qwen3::KvType::F32,
+            prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
         })
     }
 
@@ -114,6 +123,11 @@ impl Model {
     /// Keep the experts' use counts in `file`, or nowhere with None. Before `cache_experts_in_vram`.
     pub fn set_experts_file(&mut self, file: Option<PathBuf>) {
         self.experts_file = file;
+    }
+
+    /// What the VRAM expert cache did with this run's choices; None without an expert budget.
+    pub fn expert_stats(&self) -> Option<gpu::ExpertStats> {
+        self.gpu.as_ref().filter(|_| self.expert_budget > 0).map(gpu::Gpu::expert_stats)
     }
 
     /// Write every expert's use count, this run's added to the earlier runs', to `experts_file`.
@@ -180,19 +194,36 @@ impl Model {
         }
     }
 
+    /// What the CPU layers' KV cache stores from the next generation on. f32 is the default and the
+    /// reference; f16 reads half the bytes per token of context and its output may differ.
+    pub fn set_kv(&mut self, kv: qwen3::KvType) {
+        self.kv = kv;
+    }
+
+    /// Read a CPU run's prompt `n` tokens at a time (at least 1). The answer is the same at every `n`.
+    pub fn set_prompt_chunk(&mut self, n: usize) {
+        self.prompt_chunk = n.max(1);
+    }
+
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
     /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted. With
     /// `ignore_eos`, an end-of-turn token is fed back like any other, so exactly `max_new` come out.
     pub fn generate(&self, prompt_ids: &[u32], max_new: usize, ignore_eos: bool, mut emit: impl FnMut(&str)) -> Result<usize, String> {
-        let mut s = self.net.session(prompt_ids.len() + max_new);
+        let mut s = self.net.session(prompt_ids.len() + max_new, self.kv);
         threads::use_team(self.gpu.is_none());
         if let Some(g) = &self.gpu {
             g.begin(prompt_ids.len() + max_new)?;
         }
         let mut next = 0;
-        for &t in prompt_ids {
-            next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;
-            self.release_ssd_layers();
+        if self.gpu.is_none() && self.ssd_ranges.is_empty() && !prompt_ids.is_empty() {
+            // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
+            let logits = self.net.prefill(&self.map, &mut s, prompt_ids, self.prompt_chunk)?;
+            next = qwen3::argmax_on(&logits, threads::active_team());
+        } else {
+            for &t in prompt_ids {
+                next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;
+                self.release_ssd_layers();
+            }
         }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;

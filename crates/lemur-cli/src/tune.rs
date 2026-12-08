@@ -106,14 +106,95 @@ pub fn candidates(n_layer: usize) -> Vec<Placement> {
 /// The expert budgets a MoE model is measured at, in GiB: none, 2 and 4, then every 4 GiB.
 pub const EXPERT_STEPS: [u32; 9] = [0, 2, 4, 8, 12, 16, 20, 24, 28];
 
+/// The context, in positions, whose KV cache must fit beside the largest expert budget tune
+/// measures, so the placement it picks does not run out of VRAM when a chat grows past tune's prompt.
+pub const FIT_CONTEXT: usize = 4096;
+/// VRAM kept free beside that for allocations a short run never makes.
+pub const FIT_MARGIN_MIB: f64 = 256.0;
+
+/// VRAM one position of context takes in the KV cache: f32 K and V for every layer.
+pub fn kv_mib_per_position(n_layer: usize, n_kv: usize, head_dim: usize) -> f64 {
+    (2 * n_layer * n_kv * head_dim * 4) as f64 / MIB
+}
+
+/// Positions of KV cache the split's measured VRAM already holds: the runtime grows the cache 512
+/// positions at a time, and the probe's short run fills the first chunk. A larger chunk in the
+/// runtime only makes the fit more cautious.
+const PROBE_POSITIONS: usize = 512;
+
+/// The largest whole-GiB expert budget a card holds: `limit_mib` (the card, or the VRAM budget)
+/// less the split's own `base_mib` and the KV cache grown to [`FIT_CONTEXT`] positions at
+/// `kv_mib_per_position`.
+pub fn top_expert_gib(limit_mib: f64, base_mib: f64, kv_mib_per_position: f64) -> u32 {
+    let room = limit_mib - base_mib - (FIT_CONTEXT - PROBE_POSITIONS) as f64 * kv_mib_per_position - FIT_MARGIN_MIB;
+    (room / 1024.0).floor().max(0.0) as u32
+}
+
+/// The most VRAM other processes held on card `device` around a run of ours that peaked at
+/// `ours_mib`: the card read with none of ours on it (`idle_mib`, before and after), and the card's
+/// samples during the run less ours, so a display's or another program's share is not offered to
+/// experts.
+pub fn others_peak_mib(idle_mib: &[f64], samples: &[CardSample], device: u64, ours_mib: f64) -> f64 {
+    let during = samples.iter().filter(|s| s.index == device).map(|s| s.used_mib - ours_mib);
+    idle_mib.iter().copied().chain(during).fold(0.0, f64::max)
+}
+
+/// Each card's index, memory in use and total memory, in MiB; none without a driver.
+fn card_memory() -> Vec<(u64, f64, f64)> {
+    let Ok(o) = Command::new("nvidia-smi").args(["--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"]).output() else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let [i, u, t] = f[..] else { return None };
+            Some((i.parse().ok()?, u.parse().ok()?, t.parse().ok()?))
+        })
+        .collect()
+}
+
+/// What the expert budgets are fitted to: the VRAM the split itself holds, the most other processes
+/// held on its card around it ([`others_peak_mib`]), and that card's total.
+#[derive(Clone, Copy, Debug)]
+pub struct SplitFit {
+    pub base_mib: f64,
+    pub others_mib: f64,
+    pub card_mib: f64,
+}
+
+/// The split's fit on the card it ran on, every layer's attention, router and head there and no
+/// experts, read off a short traced run of it and the card's memory before and after.
+pub fn split_fit(a: &Args, n_layer: usize) -> Result<SplitFit, String> {
+    let pid = std::process::id();
+    let out = std::env::temp_dir().join(format!("lemur-tune-{pid}-split.json"));
+    let counts = std::env::temp_dir().join(format!("lemur-tune-{pid}-split.experts.json"));
+    let before = card_memory();
+    let ran = traced_run(a, Placement { vram: n_layer, ssd: 0, experts_gib: 0, threads: 0 }, &out, &counts);
+    let after = card_memory();
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&counts);
+    let (_, r, _, samples) = ran?;
+    let base_mib = num(&r, "/vram/peak_process_bytes") / MIB;
+    if base_mib <= 0.0 {
+        return Err("the split held no VRAM".into());
+    }
+    let device = r.pointer("/vram/devices/0").and_then(Value::as_u64).ok_or("the split ran on no card")?;
+    let on = |m: &[(u64, f64, f64)]| m.iter().find(|c| c.0 == device).copied();
+    let idle: Vec<f64> = [on(&before), on(&after)].into_iter().flatten().map(|c| c.1).collect();
+    let card_mib = on(&before).or(on(&after)).map(|c| c.2).ok_or("no reading of the split's card")?;
+    Ok(SplitFit { base_mib, others_mib: others_peak_mib(&idle, &samples, device, base_mib), card_mib })
+}
+
 /// The candidates for a MoE model, CPU reference first: every layer's attention, router and head
-/// on the card, each with one budget of experts cached by use — every step below `cap_gib` (the
-/// VRAM budget, or the largest card) and below the experts' own size.
-pub fn moe_candidates(n_layer: usize, cap_gib: f64, experts_gib: f64) -> Vec<Placement> {
+/// on the card, each with one budget of experts cached by use — every step up to `top_gib` (the
+/// largest budget the card holds, [`top_expert_gib`]) and `top_gib` itself, each below the experts'
+/// own size.
+pub fn moe_candidates(n_layer: usize, top_gib: u32, experts_gib: f64) -> Vec<Placement> {
     let mut out = vec![Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 }];
-    for e in EXPERT_STEPS {
-        let g = f64::from(e);
-        if e == 0 || (g < cap_gib && g < experts_gib) {
+    let fits = |e: u32| e <= top_gib && f64::from(e) < experts_gib;
+    for e in EXPERT_STEPS.into_iter().chain([top_gib]) {
+        if (e == 0 || fits(e)) && !out.iter().any(|p| p.vram == n_layer && p.experts_gib == e) {
             out.push(Placement { vram: n_layer, ssd: 0, experts_gib: e, threads: 0 });
         }
     }
@@ -279,6 +360,8 @@ pub struct CardSample {
     pub max_mhz: f64,
     /// NVML's clock event (throttle) reason bits.
     pub reasons: u64,
+    /// The card's memory in use, by every process on it.
+    pub used_mib: f64,
 }
 
 /// NVML's throttle reason bits, by the names nvidia-smi gives them.
@@ -299,18 +382,24 @@ pub fn reason_names(bits: u64) -> Vec<&'static str> {
     REASONS.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect()
 }
 
-/// Lines of `nvidia-smi --query-gpu=index,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active
-/// --format=csv,noheader,nounits`. A line that does not parse is skipped.
+/// Lines of `nvidia-smi --query-gpu=index,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active,
+/// memory.used --format=csv,noheader,nounits`; a line without the memory reads none in use. A line
+/// that does not parse is skipped.
 pub fn parse_card_samples(text: &str) -> Vec<CardSample> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(',').map(str::trim).collect();
-            let [index, sm, max, reasons] = f[..] else { return None };
+            let (index, sm, max, reasons, used) = match f[..] {
+                [i, s, m, r] => (i, s, m, r, "0"),
+                [i, s, m, r, u] => (i, s, m, r, u),
+                _ => return None,
+            };
             Some(CardSample {
                 index: index.parse().ok()?,
                 sm_mhz: sm.parse().ok()?,
                 max_mhz: max.parse().ok()?,
                 reasons: u64::from_str_radix(reasons.trim_start_matches("0x"), 16).ok()?,
+                used_mib: used.parse().ok()?,
             })
         })
         .collect()
@@ -365,7 +454,7 @@ impl CardSampler {
     fn start() -> CardSampler {
         CardSampler(
             Command::new("nvidia-smi")
-                .args(["--query-gpu=index,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active"])
+                .args(["--query-gpu=index,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active,memory.used"])
                 .args(["--format=csv,noheader,nounits", "-lms", "100"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -697,14 +786,16 @@ pub fn comparable_context(run: f64, tune: f64) -> bool {
 /// joins the row of the placement it ran as `use_tok_s`, and every verdict, the winner and the
 /// fastest are judged again on tune's runs and use's runs together, by the rule tune judged them.
 /// A file measured by other code learns nothing: its rows and this run did not run the same code.
-/// Nor does a run at a context unlike tune's ([`comparable_context`]): its rate is the context's.
+/// Nor does a run at a context unlike tune's ([`comparable_context`]): its rate is the context's,
+/// and the context is the trace's own record of the prompt, so a run that recorded none teaches nothing.
 /// Returns whether the file changed. Written whole to a sibling file and renamed over the original.
-pub fn learn(path: &Path, ran: Placement, report: &Value, prompt_tokens: usize) -> Result<bool, String> {
+pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String> {
     let mut doc = read_doc(path)?;
     if doc["lemur_sha"] != env!("LEMUR_SHA") {
         return Ok(false);
     }
     // Decode slows as context grows, so a run counts only at a context like tune's.
+    let Some(prompt_tokens) = report.pointer("/tokens/prompt").and_then(Value::as_u64).map(|n| n as usize) else { return Ok(false) };
     let generated = report.pointer("/tokens/generated").and_then(Value::as_u64).unwrap_or(0) as usize;
     let tune_context = |k: &str| doc.pointer(&format!("/workload/{k}")).and_then(Value::as_u64).map(|n| n as usize);
     let (Some(p), Some(d)) = (tune_context("prompt_tokens"), tune_context("decode_tokens")) else { return Ok(false) };
@@ -772,12 +863,46 @@ mod tests {
     #[test]
     fn a_moe_is_measured_at_each_expert_budget_that_fits() {
         let gibs = |c: Vec<Placement>| c.iter().map(|p| (p.vram, p.experts_gib)).collect::<Vec<_>>();
-        // A 6000 MiB budget: 0, 2 and 4 GiB of experts, beside the CPU reference.
-        assert_eq!(gibs(moe_candidates(48, 6000.0 / 1024.0, 28.7)), [(0, 0), (48, 0), (48, 2), (48, 4)]);
-        // A 24 GiB card stops below the card; 5 GiB of experts stop below 5.
-        assert_eq!(moe_candidates(48, 24.0, 28.7).last().unwrap().experts_gib, 20);
-        assert_eq!(moe_candidates(48, 24.0, 5.0).last().unwrap().experts_gib, 4);
+        // Room for 3 GiB: 0 and 2 GiB of experts and the top, 3, beside the CPU reference.
+        assert_eq!(gibs(moe_candidates(48, 3, 28.7)), [(0, 0), (48, 0), (48, 2), (48, 3)]);
+        // A 3090 holds 21; a top that is a step is measured once; 5 GiB of experts stop below 5.
+        assert_eq!(moe_candidates(48, 21, 28.7).last().unwrap().experts_gib, 21);
+        assert_eq!(gibs(moe_candidates(48, 8, 28.7)), [(0, 0), (48, 0), (48, 2), (48, 4), (48, 8)]);
+        assert_eq!(moe_candidates(48, 21, 5.0).last().unwrap().experts_gib, 4);
+        assert_eq!(gibs(moe_candidates(48, 0, 28.7)), [(0, 0), (48, 0)], "no room for experts: the split alone");
         assert_eq!(Placement { vram: 48, ssd: 0, experts_gib: 8, threads: 0 }.flags(), "--vram 48 --ssd 0 --vram-experts 8");
+    }
+
+    #[test]
+    fn a_moe_is_measured_up_to_the_largest_expert_budget_its_card_holds_at_a_long_context() {
+        // The 30B's split held 1602 MiB on a 3090 with its first 512 positions of KV cache; a position
+        // of f32 K and V across 48 layers of 4 heads of 128 is 0.1875 MiB.
+        let kv = 0.1875;
+        assert_eq!(top_expert_gib(24576.0, 1602.0, kv), 21, "a 24 GiB card");
+        assert_eq!(top_expert_gib(12288.0, 1602.0, kv), 9, "a 12 GiB card");
+        assert_eq!(top_expert_gib(6000.0, 1602.0, kv), 3, "a 6000 MiB VRAM budget");
+        assert_eq!(top_expert_gib(1800.0, 1602.0, kv), 0, "no room for experts");
+        // The top budget leaves room for FIT_CONTEXT positions, and one GiB more would not.
+        let used = |gib: u32| 1602.0 + f64::from(gib) * 1024.0 + (FIT_CONTEXT - 512) as f64 * kv + FIT_MARGIN_MIB;
+        assert!(used(21) <= 24576.0 && used(22) > 24576.0);
+        assert_eq!(kv_mib_per_position(48, 4, 128), kv);
+    }
+
+    #[test]
+    fn the_vram_other_processes_hold_is_not_offered_to_experts() {
+        let s = |index: u64, used: f64| CardSample { index, sm_mhz: 0.0, max_mhz: 0.0, reasons: 0, used_mib: used };
+        // A display held 900 MiB before the probe and 850 after; during it the card read up to 2600
+        // with the split's 1602, so the display held up to 998 then. The other card does not count.
+        let others = others_peak_mib(&[900.0, 850.0], &[s(0, 1000.0), s(0, 2600.0), s(1, 9000.0)], 0, 1602.0);
+        assert_eq!(others, 998.0);
+        // A 12 GiB card holds 9 GiB of experts bare, and 8 beside that display.
+        assert_eq!(top_expert_gib(12288.0, 1602.0, 0.1875), 9);
+        assert_eq!(top_expert_gib(12288.0 - others, 1602.0, 0.1875), 8);
+        // A card nothing else uses is offered whole.
+        assert_eq!(others_peak_mib(&[0.0, 0.0], &[s(0, 1602.0)], 0, 1602.0), 0.0);
+        // The card's memory in use is read off each sample.
+        let p = parse_card_samples("0, 1695, 2100, 0x0000000000000000, 2600\n");
+        assert_eq!(p[0].used_mib, 2600.0);
     }
 
     #[test]
@@ -786,7 +911,7 @@ mod tests {
         let twins: Vec<(usize, usize, usize)> = dense.iter().filter(|p| p.threads > 0).map(|p| (p.vram, p.ssd, p.threads)).collect();
         assert_eq!(twins, vec![(0, 0, 10), (0, 0, 14), (0, 7, 10), (0, 7, 14)], "the CPU reference and the SSD-only placement");
         assert_eq!(&dense[1..3], &[Placement { threads: 10, ..dense[0] }, Placement { threads: 14, ..dense[0] }], "each follows its default twin");
-        let moe = with_pool_neighbours(moe_candidates(48, 24.0, 28.7), true, 12, 32);
+        let moe = with_pool_neighbours(moe_candidates(48, 21, 28.7), true, 12, 32);
         let twins: Vec<(usize, u32)> = moe.iter().filter(|p| p.threads > 0).map(|p| (p.vram, p.experts_gib)).collect();
         assert_eq!(twins, vec![(0, 0), (0, 0), (48, 0), (48, 0)], "the CPU reference and the split with no experts on the card");
         // Clamped to one thread and to the CPUs the process may use; a neighbour equal to the default is no twin.
@@ -811,24 +936,26 @@ mod tests {
                    "candidates": [row(vec!["ram", "ram"], [10.0, 10.0], 0.0), row(vec!["vram", "ram"], [10.5, 10.5], 400.0)]})
         };
         let cpu = Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
-        let trace = |rate: f64| json!({"tokens": {"generated": 128, "decode_tokens_per_s": rate}});
+        let trace = |rate: f64, prompt: usize| json!({"tokens": {"generated": 128, "decode_tokens_per_s": rate, "prompt": prompt}});
         std::fs::write(&path, doc(env!("LEMUR_SHA")).to_string()).unwrap();
 
         // In use the CPU decoded at 12: it reaches the card's slowest run and holds no VRAM, so it wins.
-        assert_eq!(learn(&path, cpu, &trace(12.0), 20), Ok(true));
-        assert_eq!(learn(&path, cpu, &trace(11.0), 24), Ok(true));
+        assert_eq!(learn(&path, cpu, &trace(12.0, 20)), Ok(true));
+        assert_eq!(learn(&path, cpu, &trace(11.0, 24)), Ok(true));
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["candidates"][0]["use_tok_s"]["runs"], json!([12.0, 11.0]), "each run joins the row it ran");
         assert_eq!(v["candidates"][0]["decode_tok_s"]["runs"], json!([10.0, 10.0]), "tune's own runs are kept as tune measured them");
         assert_eq!((v["winner"].clone(), v["candidates"][0]["verdict"].clone(), v["candidates"][1]["verdict"].clone()), (json!(0), json!("winner"), json!("ok")));
 
         // A placement the file has no row for, and a run that decoded nothing, teach it nothing.
-        assert_eq!(learn(&path, Placement { vram: 2, ..cpu }, &trace(50.0), 20), Ok(false));
-        assert_eq!(learn(&path, cpu, &json!({"tokens": {}}), 20), Ok(false));
+        assert_eq!(learn(&path, Placement { vram: 2, ..cpu }, &trace(50.0, 20)), Ok(false));
+        assert_eq!(learn(&path, cpu, &json!({"tokens": {"prompt": 20}})), Ok(false));
+        // Nor does a trace with no prompt count: its context is unknown.
+        assert_eq!(learn(&path, cpu, &json!({"tokens": {"generated": 128, "decode_tokens_per_s": 12.0}})), Ok(false));
         // A file another build measured is not this build's to judge: it is left byte for byte.
         let other = doc("0000000").to_string();
         std::fs::write(&path, &other).unwrap();
-        assert_eq!(learn(&path, cpu, &trace(12.0), 20), Ok(false));
+        assert_eq!(learn(&path, cpu, &trace(12.0, 20)), Ok(false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -851,8 +978,8 @@ mod tests {
         let card = Placement { vram: 1, ssd: 0, experts_gib: 0, threads: 0 };
         // The card decoding at 5 tok/s behind 2000 tokens of prompt is the context's cost, not the
         // placement's: counted, its floor would fall to 5 and hand the CPU the win.
-        let long = json!({"tokens": {"generated": 128, "decode_tokens_per_s": 5.0}});
-        assert_eq!(learn(&path, card, &long, 2000), Ok(false), "a long-context run joined tune's short ones");
+        let long = json!({"tokens": {"generated": 128, "decode_tokens_per_s": 5.0, "prompt": 2000}});
+        assert_eq!(learn(&path, card, &long), Ok(false), "a long-context run joined tune's short ones");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), doc, "the file changed for a run at another context");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -890,7 +1017,7 @@ mod tests {
         // nvidia-smi's own lines, as a 3060 printed them at rest and a 3090 under a power cap.
         let s = parse_card_samples("0, 270, 2130, 0x0000000000000001\n1, 1695, 2100, 0x0000000000000004\nNo devices were found\n");
         assert_eq!(s.len(), 2, "the line that is not a sample is skipped");
-        assert_eq!(s[1], CardSample { index: 1, sm_mhz: 1695.0, max_mhz: 2100.0, reasons: 0x4 });
+        assert_eq!(s[1], CardSample { index: 1, sm_mhz: 1695.0, max_mhz: 2100.0, reasons: 0x4, used_mib: 0.0 });
         assert_eq!(reason_names(0x4 | 0x80), ["sw_power_cap", "hw_thermal_slowdown"]);
         let mut c = CardState::default();
         for x in s {

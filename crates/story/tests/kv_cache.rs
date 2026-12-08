@@ -41,6 +41,33 @@ fn kv_bytes_per_token(path: &std::path::Path) -> f64 {
     2.0 * u("qwen3.block_count") * u("qwen3.attention.head_count_kv") * u("qwen3.attention.key_length") * 4.0
 }
 
+/// STORY — the user turns on `--kv-f16` for a long CPU generation, is told by `--help` that the
+/// output may differ from the default f32 cache, and the kernel sees each token of context cost
+/// half what it costs the default: the two runs' anonymous memory grows per token in the ratio of
+/// the caches. A ratio, because both runs' slopes are read the same way and read low the same way
+/// (0.93 and 0.83 of their arithmetic on both machines), and the end-of-run totals are not
+/// reliable: on the server the f32 run's ended 25 MB under what its own growth implies.
+#[test]
+fn a_person_halves_what_each_token_of_context_costs_with_an_f16_cache() {
+    let help = Command::new(lemur_bin()).args(["run", "--help"]).output().expect("lemur run --help");
+    let help = String::from_utf8_lossy(&help.stdout);
+    let flag = help.split("\n\n").find(|p| p.contains("--kv-f16")).unwrap_or_else(|| panic!("no --kv-f16 in run --help:\n{help}"));
+    assert!(flag.contains("may differ"), "--kv-f16's help does not say the output may differ:\n{flag}");
+
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let tokens = 500;
+    let f32 = traced(&["--vram", "0"], tokens, "cpu-f32");
+    let f16 = traced(&["--vram", "0", "--kv-f16"], tokens, "cpu-f16");
+    let ratio = n(&f16, "/process/anon_growth_per_token_bytes") / n(&f32, "/process/anon_growth_per_token_bytes");
+    println!("--kv-f16: anonymous memory grew {ratio:.3} of the f32 run's per token");
+    // ~0.45 on both machines. A cache written whole at the start reads ~0; a flag that changes
+    // nothing reads ~1.
+    assert!((0.35..=0.65).contains(&ratio), "--kv-f16: memory grew {ratio:.3} of f32's per token, an f16 cache is half:\nf32 {f32}\nf16 {f16}");
+}
+
 #[test]
 fn a_person_reads_what_each_token_of_context_costs_and_where() {
     // Stories that drop the model from the page cache share this file with every other run of

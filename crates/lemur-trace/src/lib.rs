@@ -37,6 +37,20 @@ pub struct Tokens {
     pub generated: usize,
     /// (generated − 1) / (last − first): the steady decode rate, prompt excluded.
     pub decode_tokens_per_s: f64,
+    /// The prompt's length in tokens as the child was fed it, when the caller counted it
+    /// ([`Options::prompt_tokens`]): the context a learned row was measured at, on the record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<usize>,
+    /// The prompt's tokens over the time from READY to the first token: how fast it was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_per_s: Option<f64>,
+}
+
+/// The rate the prompt was read at: `prompt` tokens from READY to the first token. None without a
+/// counted prompt or a first token after READY.
+pub fn prompt_rate(t: &Timing, prompt: Option<usize>) -> Option<f64> {
+    let secs = t.first_token_s - t.load_s;
+    prompt.filter(|_| t.first_token_s > 0.0 && secs > 0.0).map(|p| p as f64 / secs)
 }
 
 /// From the frame arrival times (seconds since spawn).
@@ -48,7 +62,7 @@ pub fn timing(ready: Option<f64>, tokens: &[f64], total: f64) -> (Timing, Tokens
     };
     (
         Timing { load_s: ready.unwrap_or(0.0), first_token_s: first, total_s: total },
-        Tokens { generated: tokens.len(), decode_tokens_per_s: rate },
+        Tokens { generated: tokens.len(), decode_tokens_per_s: rate, prompt: None, prompt_tokens_per_s: None },
     )
 }
 
@@ -367,6 +381,8 @@ pub struct Options {
     /// For a mixture-of-experts model: where each expert lives in `model_file`, from its tensor
     /// table. After a cold run the page cache says which of them were read.
     pub experts: Option<ExpertMap>,
+    /// The prompt's length in tokens, if the caller tokenized it: recorded as `tokens.prompt`.
+    pub prompt_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -518,7 +534,9 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
 
     let vram_reading = vram.lock().unwrap().clone();
     let s = sample.lock().unwrap();
-    let (timing, toks) = timing(ready, &tokens, total);
+    let (timing, mut toks) = timing(ready, &tokens, total);
+    toks.prompt = opts.prompt_tokens;
+    toks.prompt_tokens_per_s = prompt_rate(&timing, opts.prompt_tokens);
     let weights = gguf_rss(&s.smaps).map(|(file, rss)| {
         let file_bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
         let cached = page_cache_bytes(&file).unwrap_or(0);
@@ -589,6 +607,9 @@ pub fn render(r: &Report) -> String {
         " tokens   {} generated · decode {:.1} tok/s\n",
         r.tokens.generated, r.tokens.decode_tokens_per_s
     );
+    if let (Some(p), Some(rate)) = (r.tokens.prompt, r.tokens.prompt_tokens_per_s) {
+        s += &format!(" prompt   {p} tokens read at {rate:.1} tok/s\n");
+    }
     s += &format!(
         " timing   model ready (mapped, placed) {:.2} s · first token {:.2} s · total {:.2} s\n",
         r.timing.load_s, r.timing.first_token_s, r.timing.total_s
@@ -689,6 +710,15 @@ mod tests {
         assert_eq!(t.load_s, 0.1);
         let (_, one) = timing(None, &[1.0], 1.0);
         assert_eq!(one.decode_tokens_per_s, 0.0);
+    }
+
+    #[test]
+    fn the_prompt_rate_is_its_tokens_from_ready_to_the_first_token() {
+        let (t, _) = timing(Some(0.5), &[2.5, 3.0], 3.2);
+        assert_eq!(prompt_rate(&t, Some(400)), Some(200.0));
+        assert_eq!(prompt_rate(&t, None), None, "no counted prompt, no rate");
+        let (never, _) = timing(Some(0.5), &[], 3.2);
+        assert_eq!(prompt_rate(&never, Some(400)), None, "no first token, no rate");
     }
 
     #[test]

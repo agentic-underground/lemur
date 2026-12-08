@@ -390,6 +390,23 @@ struct ExpertCache {
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
     uses: Vec<u32>,
     per_layer: usize,
+    stats: ExpertStats,
+}
+
+/// What the expert cache did with this run's choices. Every choice is exactly one of `in_vram`,
+/// `copied_in` or `on_cpu`; `preloaded` experts were copied before the run, from earlier counts;
+/// `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpertStats {
+    pub chosen: u64,
+    pub in_vram: u64,
+    pub copied_in: u64,
+    pub copied_bytes: u64,
+    pub on_cpu: u64,
+    pub preloaded: u64,
+    pub evicted: u64,
+    pub held: u64,
+    pub held_bytes: u64,
 }
 
 /// A newcomer replaces the coldest resident only once it has been chosen this many more times, so
@@ -409,11 +426,26 @@ impl ExpertCache {
         Ok(true)
     }
 
+    /// `admit`, counted as a copy made during the run.
+    fn copy_in(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<bool, String> {
+        let admitted = self.admit(stream, file, li, ex, m)?;
+        if admitted {
+            self.stats.copied_in += 1;
+            self.stats.copied_bytes += self.mats[&(li, ex)].1;
+        }
+        Ok(admitted)
+    }
+
     /// Count a choice of expert `ex` of layer `li`, and bring it to VRAM if it has earned a place.
     fn chosen(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<(), String> {
         let i = li * self.per_layer + ex;
         self.uses[i] += 1;
-        if self.budget == 0 || self.mats.contains_key(&(li, ex)) || self.admit(stream, file, li, ex, m)? {
+        self.stats.chosen += 1;
+        if self.mats.contains_key(&(li, ex)) {
+            self.stats.in_vram += 1;
+            return Ok(());
+        }
+        if self.budget > 0 && self.copy_in(stream, file, li, ex, m)? {
             return Ok(());
         }
         let coldest = self.mats.keys().copied().min_by_key(|&(l, x)| self.uses[l * self.per_layer + x]);
@@ -421,9 +453,13 @@ impl ExpertCache {
             if self.uses[i] >= self.uses[l * self.per_layer + x] + SWAP_MARGIN {
                 let (_, bytes) = self.mats.remove(&(l, x)).expect("a resident");
                 self.held -= bytes;
-                self.admit(stream, file, li, ex, m)?;
+                self.stats.evicted += 1;
+                if self.copy_in(stream, file, li, ex, m)? {
+                    return Ok(());
+                }
             }
         }
+        self.stats.on_cpu += 1;
         Ok(())
     }
 }
@@ -594,6 +630,7 @@ impl Gpu {
             if !cache.admit(&self.stream, file, li, ex, m)? {
                 break;
             }
+            cache.stats.preloaded += 1;
         }
         self.stream.synchronize().map_err(e("sync"))
     }
@@ -602,6 +639,12 @@ impl Gpu {
     /// `experts_per_layer` counts per layer.
     pub fn expert_uses(&self) -> (usize, Vec<u32>) {
         (self.experts, self.cache.lock().unwrap().uses.clone())
+    }
+
+    /// What the expert cache did with this run's choices so far.
+    pub fn expert_stats(&self) -> ExpertStats {
+        let c = self.cache.lock().unwrap();
+        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, ..c.stats }
     }
 
     pub fn n_layers(&self) -> usize {

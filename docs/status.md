@@ -39,7 +39,8 @@ file or the GPU is absent.
    timed on your card, with the fastest saved alongside the placement.
 3. **Widening the lead on the CPU:** in the
    [head-to-head](bench.md#head-to-head--benchheadtoheadpy) lemur is ahead of llama.cpp and Ollama
-   on the GPU, and on the CPU alone, with each rival at its fastest thread count, it is 1.25×
-   llama.cpp and 1.03× Ollama; a faster CPU matvec and attention are measured with the same harness.
+   on the GPU, and on the CPU alone, with the card hidden and each rival at its fastest thread
+   count, it is 1.26× llama.cpp and 1.06× Ollama; a faster CPU matvec and attention are measured with
+   the same harness.
 
 What runs today, and what is refused, is in [models](models.md).

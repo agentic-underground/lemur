@@ -138,16 +138,49 @@ impl Tokenizer {
         }
     }
 
-    fn bpe(&self, mut parts: Vec<String>) -> Vec<String> {
-        loop {
-            let best = (0..parts.len().saturating_sub(1))
-                .filter_map(|i| self.ranks.get(&(parts[i].clone(), parts[i + 1].clone())).map(|&r| (r, i)))
-                .min();
-            let Some((_, i)) = best else { return parts };
-            let merged = format!("{}{}", parts[i], parts[i + 1]);
-            parts[i] = merged;
-            parts.remove(i + 1);
+    /// Merge the lowest-ranked adjacent pair, the leftmost of equals, until no pair has a rank. Every
+    /// adjacent pair waits in a heap by (rank, position of its left part), so each merge costs a
+    /// log rather than a rescan of the word: a run of 64 Ki spaces is one word.
+    fn bpe(&self, parts: Vec<String>) -> Vec<String> {
+        use std::cmp::Reverse;
+        let n = parts.len();
+        let mut part: Vec<Option<String>> = parts.into_iter().map(Some).collect();
+        // Neighbours among the parts still standing; n means none.
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { n } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let rank = |a: &str, b: &str| self.ranks.get(&(a.to_string(), b.to_string())).copied();
+        let mut heap = std::collections::BinaryHeap::new();
+        let offer = |heap: &mut std::collections::BinaryHeap<_>, part: &[Option<String>], i: usize, j: usize| {
+            if let (Some(a), Some(b)) = (&part[i], &part[j]) {
+                if let Some(r) = rank(a, b) {
+                    heap.push(Reverse((r, i, j)));
+                }
+            }
+        };
+        for i in 1..n {
+            offer(&mut heap, &part, i - 1, i);
         }
+        while let Some(Reverse((r, i, j))) = heap.pop() {
+            // A pair offered before one of its parts changed is stale: it must still be adjacent and
+            // still be the pair of that rank.
+            let fresh = next[i] == j && matches!((&part[i], &part[j]), (Some(a), Some(b)) if rank(a, b) == Some(r));
+            if !fresh {
+                continue;
+            }
+            let right = part[j].take().expect("fresh");
+            part[i].as_mut().expect("fresh").push_str(&right);
+            next[i] = next[j];
+            if next[j] < n {
+                prev[next[j]] = i;
+            }
+            if prev[i] < n {
+                offer(&mut heap, &part, prev[i], i);
+            }
+            if next[i] < n {
+                offer(&mut heap, &part, i, next[i]);
+            }
+        }
+        part.into_iter().flatten().collect()
     }
 
     /// The raw bytes a token stands for. Special tokens decode to their own text.
@@ -208,6 +241,73 @@ mod tests {
         let e = "é".as_bytes();
         assert_eq!(s.push(&e[..1]), "");
         assert_eq!(s.push(&e[1..]), "é");
+    }
+
+    /// A byte-level tokenizer over every byte, with merges for runs of spaces and newlines and a few
+    /// words: enough for BPE to merge a long run many ways.
+    fn tiny() -> Tokenizer {
+        let byte_enc = bytes_to_unicode();
+        let mut tokens: Vec<String> = byte_enc.iter().map(|c| c.to_string()).collect();
+        let merges = [
+            ("Ġ", "Ġ"), ("ĠĠ", "ĠĠ"), ("ĠĠ", "Ġ"), ("ĠĠĠĠ", "ĠĠĠĠ"), ("Ċ", "Ċ"), ("ĉ", "ĉ"),
+            ("Ġ", "t"), ("h", "e"), ("t", "he"), ("Ġt", "he"), ("a", "b"), ("ab", "a"), ("Ġ", "Ċ"),
+        ];
+        let mut ranks = HashMap::new();
+        for (i, (a, b)) in merges.iter().enumerate() {
+            ranks.insert((a.to_string(), b.to_string()), i);
+            tokens.push(format!("{a}{b}"));
+        }
+        let ids = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
+        let byte_dec = byte_enc.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
+        Tokenizer { tokens, ids, ranks, specials: Vec::new(), byte_enc, byte_dec, split: Regex::new(QWEN2_SPLIT).unwrap(), eos: Vec::new() }
+    }
+
+    /// BPE as the reference defines it, the plain way: merge the lowest-ranked adjacent pair, the
+    /// leftmost of equals, until no pair has a rank.
+    fn bpe_by_rescan(t: &Tokenizer, mut parts: Vec<String>) -> Vec<String> {
+        loop {
+            let best = (0..parts.len().saturating_sub(1))
+                .filter_map(|i| t.ranks.get(&(parts[i].clone(), parts[i + 1].clone())).map(|&r| (r, i)))
+                .min();
+            let Some((_, i)) = best else { return parts };
+            let merged = format!("{}{}", parts[i], parts[i + 1]);
+            parts[i] = merged;
+            parts.remove(i + 1);
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_spaces_is_tokenized_in_well_under_a_second() {
+        let t = std::sync::Arc::new(tiny());
+        let text = " ".repeat(64 * 1024);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (t2, text2) = (t.clone(), text.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(t2.encode(&text2));
+        });
+        let ids = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("64 KiB of spaces did not tokenize within 1 s");
+        let back: Vec<u8> = ids.iter().flat_map(|&id| t.token_bytes(id)).collect();
+        assert_eq!(back, text.as_bytes(), "the tokens do not spell the spaces back");
+    }
+
+    #[test]
+    fn text_with_runs_of_whitespace_tokenizes_to_the_ids_of_the_plain_merge_order() {
+        let t = tiny();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let alphabet: Vec<char> = "  \n\tabthe ".chars().collect();
+        for case in 0..300 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = (seed % 400) as usize;
+            let text: String = (0..len).map(|i| alphabet[((seed >> (i % 50)) as usize + i * 7) % alphabet.len()]).collect();
+            let mut want = Vec::new();
+            for m in t.split.find_iter(&text).flatten() {
+                let word = m.as_str().bytes().map(|b| t.byte_enc[b as usize].to_string()).collect();
+                want.extend(bpe_by_rescan(&t, word).iter().map(|p| t.ids[p]));
+            }
+            assert_eq!(t.encode(&text), want, "case {case}: {text:?}");
+        }
     }
 
     #[test]
