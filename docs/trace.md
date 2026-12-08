@@ -25,6 +25,17 @@ lemur run --model qwen3-0.6b --prompt "..." --trace --cold             # start f
 | what came off the SSD? | `/proc/<pid>/io` (bytes the process caused to be read from block devices), at the first and the last token |
 | what does a token of context cost in RAM? | anonymous RSS from `/proc/<pid>/status`, at the first and the last token |
 | which experts did a MoE run touch? | after a `--cold` start, `mincore(2)` over the file, laid over the GGUF's own tensor table: an expert whose pages are at least half cached was read |
+| how many threads did the decode's CPU work, and how many cores did it use? | every thread's `utime` + `stime` from `/proc/<pid>/task/<tid>/stat`, read at the first decode reading and at the last. A thread that used at least 10% of a core over that window counts as busy; the process's CPU seconds over the window, divided by its wall seconds, is its cores |
+
+The CPU reading is a count the kernel kept, not lemur's thread setting, so a run that asks for twelve
+threads and gets fewer cannot report twelve. On the desktop, Qwen3-0.6B, 128 tokens:
+
+```text
+--vram 0     cpu      12 threads busy (≥ 10% of a core) · 11.7 cores in all, over the decode
+--vram 14    cpu      13 threads busy (≥ 10% of a core) · 9.8 cores in all, over the decode
+```
+
+The split run is the CPU pool plus the thread that drives the GPU.
 
 `--cold` has the witness drop the model file from the page cache (`posix_fadvise(DONTNEED)`) before
 the child starts, and confirm with `mincore(2)` that it is gone. That makes "read off the SSD" a
@@ -32,16 +43,17 @@ measurement rather than a guess.
 
 ## The JSON
 
-`--trace-out` writes one object. Its sections, with the fields a real run on `d0627f2`'s code wrote:
+`--trace-out` writes one object. Its sections, with the fields a real run on `f1eb212`'s code wrote:
 
 | section | fields |
 |---|---|
 | `tokens` | `generated`, `decode_tokens_per_s` |
 | `timing` | `load_s`, `first_token_s`, `total_s` |
 | `vram` | `peak_process_bytes`, `growth_per_token_bytes`, `readings`, `devices` (NVML indices) |
-| `process` | `peak_rss_bytes`, `rss_file_bytes`, `rss_anon_bytes`, `anon_growth_per_token_bytes`, `block_read_bytes`, `ssd_read_per_token_bytes` |
+| `process` | `peak_rss_bytes`, `rss_file_bytes`, `rss_anon_bytes`, `anon_growth_per_token_bytes`, `anon_huge_bytes` (memory the kernel backs with 2 MiB pages), `block_read_bytes`, `ssd_read_per_token_bytes` |
 | `weights` | `file`, `file_bytes`, `cold_start`, `page_cache_before_bytes`, `page_cache_bytes`, `resident_in_process_bytes`, `ssd_only_bytes` |
 | `experts` | for a MoE run: experts read per layer, and the bytes of expert weights read; `null` otherwise |
+| `cpu` | `busy_threads`, `cores`; `null` when the decode was too short for two readings |
 | `exit_code` | the child's |
 
 [`lemur tune`](tune.md) scores every candidate from these reports, and the story tests assert on

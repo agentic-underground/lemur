@@ -115,6 +115,11 @@ fn main() -> ExitCode {
                     return ExitCode::from(EXIT_BAD_PLACEMENT);
                 }
             };
+            // A placement measured at its own pool size runs at it, unless the person set one. Set
+            // before the model opens, which is when the pool is sized; nothing else runs yet.
+            if place.threads > 0 && std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                std::env::set_var("RAYON_NUM_THREADS", place.threads.to_string());
+            }
             if args.trace {
                 traced(&args, place)
             } else {
@@ -129,13 +134,13 @@ fn main() -> ExitCode {
 /// else CPU only.
 fn placement(a: &RunArgs) -> Result<tune::Placement, String> {
     let place = if a.vram.is_some() || a.ssd.is_some() {
-        tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), experts_gib: 0 }
+        tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), experts_gib: 0, threads: 0 }
     } else if let Some(p) = &a.placement {
         tune::read_winner(p)?
     } else {
         match resolve(&a.model).map(|m| tune::default_path(&m)) {
             Ok(p) if p.is_file() => tune::read_winner(&p)?,
-            _ => tune::Placement { vram: 0, ssd: 0, experts_gib: 0 },
+            _ => tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 },
         }
     };
     Ok(place)
@@ -191,6 +196,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
             tune::moe_candidates(n_layer, budget_mib.min(card_mib) / 1024.0, gib)
         }
     };
+    let candidates = tune::with_half_pools(candidates, experts.is_some(), lemur::threads::default_threads());
     let args = tune::Args {
         exe: &exe,
         model: &path,

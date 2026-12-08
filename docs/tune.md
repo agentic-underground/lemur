@@ -15,7 +15,12 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
 
 1. **The candidates.** CPU only first, as the reference; then the first ¼, ½, ¾ and all of the
    layers in VRAM; then the last quarter on the SSD, once with the rest on the CPU and once with
-   half the layers in VRAM. For a 28-layer model that is seven placements.
+   half the layers in VRAM. For a 28-layer model that is seven placements. A placement whose
+   decode is mostly CPU work (every layer off the card, or a mixture of experts split with no
+   experts on it) is measured twice: at the runtime's own pool, and right after at half of it,
+   through `RAYON_NUM_THREADS`. For the 28-layer model, the CPU reference and the SSD-only
+   placement get a twin, which makes nine candidates. A twin is a candidate like any other, so on
+   the same VRAM the faster pool wins.
 2. **Each is run for real.** Through the real `lemur` binary with [`lemur-trace`](trace.md)
    watching, `--max-tokens` tokens each (default 128), always the same prompt, in rounds. A warm-up
    round runs every placement once, the CPU reference first; it is kept as `warmup_tok_s` and never
@@ -32,7 +37,8 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
 5. **The winner.** A placement whose best run reaches the fastest one's slowest run is the same
    speed, within the noise between runs. Of those, the winner holds the least VRAM, and the faster
    median breaks a tie. So when more VRAM buys no measurable speed, the card is left free.
-   `lemur run` uses the winner whenever no placement flag is given.
+   `lemur run` uses the winner whenever no placement flag is given, at the winner's pool size
+   unless `RAYON_NUM_THREADS` is already set.
 
 | flag | default | meaning |
 |---|---|---|
@@ -60,6 +66,9 @@ Each candidate records:
 - `decode_tok_s` (the median, every scored run, and `positions`: each run's slot in its round),
   `warmup_tok_s`, `first_token_s` and `peak_vram_mib`.
 - `ssd_mib_per_token`, `gpus_used` (from NVML), `answer_matches_reference` and `verdict`.
+- `threads`, the pool its runs were given, or null for the runtime's own; and `cpu_threads`, the
+  threads that did work, as the trace counted them from the kernel (`/cpu/busy_threads`, see
+  [trace](trace.md)). A twin's row reads `flags · N threads` in the table tune prints.
 - `host`: `foreign_cpu_cores`, the most CPU cores other processes used during any of its runs.
 - `card`, for a placement that used a GPU (null on the CPU): each card's SM clock and NVML's throttle
   reasons, sampled every 100 ms through its runs. It holds the sample count, how many of those found

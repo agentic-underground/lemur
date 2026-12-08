@@ -33,6 +33,8 @@ pub struct Placement {
     pub vram: usize,
     pub ssd: usize,
     pub experts_gib: u32,
+    /// The CPU pool its runs are given, through `RAYON_NUM_THREADS`; 0 leaves the runtime's own.
+    pub threads: usize,
 }
 
 impl Placement {
@@ -42,6 +44,14 @@ impl Placement {
             f += &format!(" --vram-experts {}", self.experts_gib);
         }
         f
+    }
+
+    /// The flags, and the pool size when it is not the runtime's own: what a person reads in a row.
+    pub fn label(self) -> String {
+        match self.threads {
+            0 => self.flags(),
+            t => format!("{} · {t} threads", self.flags()),
+        }
     }
 
     /// One tier per layer, in order. The diagram is drawn from this, so it cannot disagree with what ran.
@@ -63,7 +73,7 @@ impl Placement {
     pub fn from_layers(layers: &[&str]) -> Result<Placement, String> {
         let vram = layers.iter().take_while(|l| **l == "vram").count();
         let ssd = layers.iter().rev().take_while(|l| **l == "ssd").count();
-        let p = Placement { vram, ssd, experts_gib: 0 };
+        let p = Placement { vram, ssd, experts_gib: 0, threads: 0 };
         let back: Vec<&str> = p.layers(layers.len()).iter().map(|t| t.name()).collect();
         if back != layers {
             return Err(format!("layers {layers:?} is not a VRAM prefix, RAM middle and SSD suffix"));
@@ -77,7 +87,7 @@ impl Placement {
 pub fn candidates(n_layer: usize) -> Vec<Placement> {
     let mut out: Vec<Placement> = Vec::new();
     let q = n_layer / 4;
-    let at = |vram, ssd| Placement { vram, ssd, experts_gib: 0 };
+    let at = |vram, ssd| Placement { vram, ssd, experts_gib: 0, threads: 0 };
     for v in [0, q, 2 * q, 3 * q, n_layer] {
         out.push(at(v, 0));
     }
@@ -100,11 +110,25 @@ pub const EXPERT_STEPS: [u32; 9] = [0, 2, 4, 8, 12, 16, 20, 24, 28];
 /// on the card, each with one budget of experts cached by use — every step below `cap_gib` (the
 /// VRAM budget, or the largest card) and below the experts' own size.
 pub fn moe_candidates(n_layer: usize, cap_gib: f64, experts_gib: f64) -> Vec<Placement> {
-    let mut out = vec![Placement { vram: 0, ssd: 0, experts_gib: 0 }];
+    let mut out = vec![Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 }];
     for e in EXPERT_STEPS {
         let g = f64::from(e);
         if e == 0 || (g < cap_gib && g < experts_gib) {
-            out.push(Placement { vram: n_layer, ssd: 0, experts_gib: e });
+            out.push(Placement { vram: n_layer, ssd: 0, experts_gib: e, threads: 0 });
+        }
+    }
+    out
+}
+
+/// The candidates again at half the CPU pool, for each placement whose decode is mostly CPU work:
+/// every layer in RAM, or a MoE split with no experts on the card. Each follows its full-pool twin.
+pub fn with_half_pools(cands: Vec<Placement>, moe: bool, pool: usize) -> Vec<Placement> {
+    let half = pool / 2;
+    let mut out = Vec::with_capacity(cands.len() * 2);
+    for p in cands {
+        out.push(p);
+        if half >= 1 && p.threads == 0 && (p.vram == 0 || (moe && p.experts_gib == 0)) {
+            out.push(Placement { threads: half, ..p });
         }
     }
     out
@@ -146,6 +170,9 @@ pub struct Measured {
     pub foreign_cpu_cores: f64,
     /// The cards this placement used, as the driver reported them through its runs.
     pub card: CardState,
+    /// The run's threads that did work, as the witness counted them from the kernel
+    /// (`/cpu/busy_threads`); None when the trace does not say.
+    pub cpu_threads: Option<u64>,
 }
 
 /// Other processes using more than this many cores beside a run make its rate the machine's load as
@@ -364,6 +391,7 @@ fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(Stri
         .args(["--max-tokens", &a.max_tokens.to_string()])
         .args(["--vram", &p.vram.to_string(), "--ssd", &p.ssd.to_string()])
         .args(["--vram-experts", &p.experts_gib.to_string()])
+        .envs((p.threads > 0).then(|| ("RAYON_NUM_THREADS", p.threads.to_string())))
         .arg("--experts-file")
         .arg(counts)
         .arg("--trace-out")
@@ -424,6 +452,7 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
             positions: vec![],
             foreign_cpu_cores: 0.0,
             card: CardState::default(),
+            cpu_threads: None,
         })
         .collect();
     let mut firsts = vec![vec![]; n];
@@ -453,6 +482,7 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
                     }
                     firsts[i].push(num(&r, "/timing/first_token_s"));
                     m.peak_vram_mib = m.peak_vram_mib.max(num(&r, "/vram/peak_process_bytes") / MIB);
+                    m.cpu_threads = r.pointer("/cpu/busy_threads").and_then(Value::as_u64).or(m.cpu_threads);
                     m.ssd_mib_per_token = m.ssd_mib_per_token.max(num(&r, "/process/ssd_read_per_token_bytes") / MIB);
                     let devices: Vec<u64> = r.pointer("/vram/devices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
                     for &g in &devices {
@@ -466,7 +496,7 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
                     }
                 }
                 Err(e) => {
-                    log(&format!("  {:<36} {e}", m.placement.flags()));
+                    log(&format!("  {:<36} {e}", m.placement.label()));
                     m.ran = false;
                 }
             }
@@ -478,7 +508,7 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
         if m.ran {
             let first = m.first_run_tok_s.map_or(String::new(), |r| format!("  (warm-up {r:.1})"));
             let busy = if m.foreign_cpu_cores > DISTURBED_CORES { format!("  (busy: others used {:.1} cores)", m.foreign_cpu_cores) } else { String::new() };
-            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}{busy}", m.placement.flags(), median(&m.rates), m.peak_vram_mib));
+            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}{busy}", m.placement.label(), median(&m.rates), m.peak_vram_mib));
         }
     }
     let _ = std::fs::remove_file(&tmp);
@@ -520,6 +550,8 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
             let layers: Vec<&str> = m.placement.layers(n_layer).iter().map(|t| t.name()).collect();
             json!({
                 "flags": m.placement.flags(),
+                "threads": if m.placement.threads > 0 { json!(m.placement.threads) } else { Value::Null },
+                "cpu_threads": m.cpu_threads,
                 "layers": layers,
                 "head": if m.placement.vram == n_layer { "vram" } else { "ram" },
                 "experts": if a.moe { json!({"vram_gib": m.placement.experts_gib, "first_run_tok_s": m.first_run_tok_s}) } else { Value::Null },
@@ -582,7 +614,10 @@ pub fn table(doc: &Value) -> String {
         let mark = if fastest == Some(i) && c["verdict"] != "winner" { " · fastest, same speed as the winner within its runs" } else { "" };
         s += &format!(
             " {:<36} {:>5.1} tok/s {:>6.0} MiB {:>7.1} MiB  {:<7} {}{mark}\n",
-            c["flags"].as_str().unwrap_or(""),
+            match c["threads"].as_u64() {
+                Some(t) => format!("{} · {t} threads", c["flags"].as_str().unwrap_or("")),
+                None => c["flags"].as_str().unwrap_or("").to_string(),
+            },
             num(c, "/decode_tok_s/median"),
             num(c, "/peak_vram_mib"),
             num(c, "/ssd_mib_per_token"),
@@ -635,7 +670,8 @@ pub fn read_winner(path: &Path) -> Result<Placement, String> {
         .map(|l| l.as_str().unwrap_or(""))
         .collect();
     let experts_gib = c.pointer("/experts/vram_gib").and_then(Value::as_u64).unwrap_or(0) as u32;
-    Ok(Placement { experts_gib, ..Placement::from_layers(&layers)? })
+    let threads = c["threads"].as_u64().unwrap_or(0) as usize;
+    Ok(Placement { experts_gib, threads, ..Placement::from_layers(&layers)? })
 }
 
 #[cfg(test)]
@@ -645,7 +681,7 @@ mod tests {
     #[test]
     fn candidates_start_at_the_cpu_reference_and_cover_every_quarter() {
         let c = candidates(28);
-        let at = |vram, ssd| Placement { vram, ssd, experts_gib: 0 };
+        let at = |vram, ssd| Placement { vram, ssd, experts_gib: 0, threads: 0 };
         assert_eq!(c[0], at(0, 0));
         let vrams: Vec<usize> = c.iter().filter(|p| p.ssd == 0).map(|p| p.vram).collect();
         assert_eq!(vrams, [0, 7, 14, 21, 28]);
@@ -663,7 +699,20 @@ mod tests {
         // A 24 GiB card stops below the card; 5 GiB of experts stop below 5.
         assert_eq!(moe_candidates(48, 24.0, 28.7).last().unwrap().experts_gib, 20);
         assert_eq!(moe_candidates(48, 24.0, 5.0).last().unwrap().experts_gib, 4);
-        assert_eq!(Placement { vram: 48, ssd: 0, experts_gib: 8 }.flags(), "--vram 48 --ssd 0 --vram-experts 8");
+        assert_eq!(Placement { vram: 48, ssd: 0, experts_gib: 8, threads: 0 }.flags(), "--vram 48 --ssd 0 --vram-experts 8");
+    }
+
+    #[test]
+    fn a_placement_mostly_on_the_cpu_is_also_measured_at_half_the_pool() {
+        let dense = with_half_pools(candidates(28), false, 16);
+        let halves: Vec<Placement> = dense.iter().copied().filter(|p| p.threads > 0).collect();
+        assert_eq!(halves.len(), 2, "the CPU reference and the SSD-only placement: {halves:?}");
+        assert!(halves.iter().all(|p| p.vram == 0 && p.threads == 8));
+        assert_eq!(dense[1], Placement { threads: 8, ..dense[0] }, "each follows its full-pool twin");
+        let moe = with_half_pools(moe_candidates(48, 24.0, 28.7), true, 16);
+        let halves: Vec<(usize, u32)> = moe.iter().filter(|p| p.threads > 0).map(|p| (p.vram, p.experts_gib)).collect();
+        assert_eq!(halves, vec![(0, 0), (48, 0)], "the CPU reference and the split with no experts on the card");
+        assert_eq!(with_half_pools(candidates(28), false, 1), candidates(28), "a one-thread pool has no half");
     }
 
     #[test]
@@ -678,7 +727,7 @@ mod tests {
 
     fn m(vram: usize, rate: f64, mib: f64, same: bool) -> Measured {
         Measured {
-            placement: Placement { vram, ssd: 0, experts_gib: 0 },
+            placement: Placement { vram, ssd: 0, experts_gib: 0, threads: 0 },
             ran: true,
             rates: vec![rate],
             first_token_s: 0.0,
@@ -690,6 +739,7 @@ mod tests {
             positions: vec![],
             foreign_cpu_cores: 0.0,
             card: CardState::default(),
+            cpu_threads: None,
         }
     }
 
@@ -762,7 +812,7 @@ mod tests {
     #[test]
     fn the_winner_is_the_smallest_whose_runs_reach_the_fastest() {
         let at = |gib: u32, runs: &[f64], mib: f64| Measured {
-            placement: Placement { vram: 48, ssd: 0, experts_gib: gib },
+            placement: Placement { vram: 48, ssd: 0, experts_gib: gib, threads: 0 },
             rates: runs.to_vec(),
             ..m(48, 0.0, mib, true)
         };

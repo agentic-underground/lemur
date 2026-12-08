@@ -114,6 +114,14 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     }
     assert!(!positions(&cands[0]).contains(&0), "the CPU row was measured first in a scored round: {}", cands[0]);
 
+    // A placement that works on the CPU is measured at more than one CPU pool size, and each row
+    // carries the pool size its runs' traces report, so a thread count is the witness's, not tune's.
+    let all_ram = |c: &&serde_json::Value| c["layers"].as_array().unwrap().iter().all(|l| l == "ram");
+    let mut pools: Vec<u64> = cands.iter().filter(all_ram).map(|c| c["cpu_threads"].as_u64().unwrap_or_else(|| panic!("no cpu_threads: {c}"))).collect();
+    pools.sort_unstable();
+    pools.dedup();
+    assert!(pools.len() >= 2 && pools[0] >= 1, "the CPU placement was measured at one pool size only: {pools:?}");
+
     // All layers in VRAM cannot fit 700 MiB, and the table says so rather than hiding it.
     let all = cands.iter().find(|c| c["layers"].as_array().unwrap().iter().all(|l| l == "vram")).expect("an all-VRAM candidate");
     assert_eq!(all["verdict"], "over_budget", "{all}");
