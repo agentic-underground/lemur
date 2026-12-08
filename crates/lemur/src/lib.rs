@@ -59,17 +59,20 @@ impl Model {
     /// Run the first `n` layers whole on the GPU, their weights and KV cache in VRAM (and the
     /// output head too, when `n` covers every layer). Returns the weight bytes copied. `n = 0`
     /// places nothing and touches no GPU.
-    pub fn place_in_vram(&mut self, n: usize) -> Result<u64, String> {
+    ///
+    /// `head` puts the output norm and head in VRAM as well, whatever `n` is: the last CPU layer's
+    /// hidden state crosses to the card and only the logits come back.
+    pub fn place_in_vram(&mut self, n: usize, head: bool) -> Result<u64, String> {
         let layers = self.net.cfg.n_layer;
         if n + self.ssd_layers > layers {
             return Err(format!("--vram {n} with --ssd {}: this model has {layers} layers", self.ssd_layers));
         }
-        if n == 0 {
+        if n == 0 && !head {
             self.gpu = None;
             self.vram_layers = 0;
             return Ok(0);
         }
-        let g = gpu::Gpu::place(&self.map, &self.net, n)?;
+        let g = gpu::Gpu::place(&self.map, &self.net, n, head)?;
         let b = g.placed_bytes;
         self.gpu = Some(g);
         self.vram_layers = n;

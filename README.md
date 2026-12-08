@@ -29,6 +29,8 @@ kernel's page tables and the block-I/O counters, never lemur's own bookkeeping.
 - **It is small enough to read.** About 4,200 lines of Rust, tests included: a GGUF reader, a tokenizer, the Qwen3
   forward passes on the CPU and the GPU, and the witness.
 
+**Docs:** [placement](docs/placement.md) — the tiers and every flag · [trace](docs/trace.md) — what the witness reads · [tune](docs/tune.md) — how a placement is chosen · [bench](docs/bench.md) — every number, with its commit, hardware and date · [models](docs/models.md) — what runs · [status](docs/status.md) — works, being built, next
+
 ## The moving parts
 
 <p align="center">

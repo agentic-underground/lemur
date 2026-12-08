@@ -103,8 +103,11 @@ fn io_now(pid: u32) -> Option<u64> {
     io_read_bytes(&std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?)
 }
 
+/// Anonymous memory from a page-table walk. `status`'s RssAnon is a per-CPU counter read without
+/// summing the CPUs' pending batches, so it lags by up to a batch per CPU: on 32 threads that read a
+/// 224 KiB/token cache at 0.75 of itself over 500 tokens. The walk is exact, and costs a few ms.
 fn anon_now(pid: u32) -> Option<u64> {
-    status_field(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?, "RssAnon")
+    status_field(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?, "Anonymous")
 }
 
 /// A reading taken at the first, and at the latest, stream chunk carrying a token frame.
@@ -414,7 +417,9 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
         }
         if tokens.len() > had {
             io.note(io_now(pid), tokens.len());
-            anon.note(anon_now(pid), tokens.len());
+            if tokens.len() % 8 == 1 {
+                anon.note(anon_now(pid), tokens.len());
+            }
             if let Some(probe) = nvml.as_ref() {
                 if nvml_at.elapsed() >= Duration::from_millis(20) {
                     vram_tok.note(Some(probe.process_bytes(pid)), tokens.len());

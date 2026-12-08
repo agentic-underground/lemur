@@ -49,6 +49,10 @@ fn placed_bytes(path: &Path, layers: usize, n_layer: usize) -> u64 {
 
 #[test]
 fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
+    // Stories that drop the model from the page cache share this file with every other run of
+    // it, here and in other checkouts' gates: each takes the machine-wide lock on it.
+    let _file = story::model_lock(MODEL_FILE);
+
     let path = match model(MODEL_FILE) {
         Ok(p) => p,
         Err(skip) => return println!("{skip}"),

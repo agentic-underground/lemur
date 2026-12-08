@@ -348,8 +348,9 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Open device 0 and copy the first `n` layers (and the head, when `n` is every layer) to VRAM.
-    pub fn place(file: &[u8], net: &Qwen3, n: usize) -> Result<Gpu, String> {
+    /// Open device 0 and copy the first `n` layers to VRAM, and the output norm and head when `head`
+    /// is asked for or `n` is every layer.
+    pub fn place(file: &[u8], net: &Qwen3, n: usize, head: bool) -> Result<Gpu, String> {
         let cfg = net.cfg.clone();
         if cfg.head_dim > 256 || cfg.head_dim % 32 != 0 {
             return Err(format!("GPU: head_dim {} is not supported (a multiple of 32, at most 256)", cfg.head_dim));
@@ -398,7 +399,7 @@ impl Gpu {
             });
             norms.push([l.attn_norm, l.ffn_norm, l.q_norm, l.k_norm]);
         }
-        let head_mats = (n == cfg.n_layer).then_some((net.out_norm, net.lm_head));
+        let head_mats = (head || n == cfg.n_layer).then_some((net.out_norm, net.lm_head));
         let head_w = match head_mats {
             Some((_, w)) => Some(mat(w)?),
             None => None,
@@ -454,6 +455,21 @@ impl Gpu {
 
     pub fn n_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// The logits for the final hidden state `x`, when the head is in VRAM and the last layers ran on
+    /// the CPU: `x` crosses to the card once. None without the head placed.
+    pub fn head_logits(&self, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        let Some(hd_) = &self.head else { return Ok(None) };
+        let mut guard = self.state.lock().unwrap();
+        let st = guard.as_mut().ok_or("GPU: head before begin")?;
+        let d = self.cfg.d_model as i32;
+        self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
+        self.rmsnorm(&mut st.h, &st.x, &hd_.norm, d)?;
+        self.matvec(&hd_.w, &st.h, &mut st.logits)?;
+        let logits = self.stream.clone_dtoh(&st.logits).map_err(e("download logits"))?;
+        self.stream.synchronize().map_err(e("sync"))?;
+        Ok(Some(logits))
     }
 
     /// Fresh activations and a zeroed KV cache for a sequence of up to `cap` positions.
@@ -619,7 +635,7 @@ impl Gpu {
             }
             self.elementwise(&self.f.add, dx, h, d)?;
         }
-        let out = match &self.head {
+        let out = match self.head.as_ref().filter(|_| self.layers.len() == c.n_layer) {
             Some(hd_) => {
                 self.rmsnorm(h, dx, &hd_.norm, d)?;
                 self.matvec(&hd_.w, h, logits)?;

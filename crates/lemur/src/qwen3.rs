@@ -297,6 +297,10 @@ impl Qwen3 {
                 }
             }
         }
+        if let Some(logits) = gpu.map(|g| g.head_logits(&x)).transpose()?.flatten() {
+            s.pos += 1;
+            return Ok(logits);
+        }
         rmsnorm(&mut h, &x, &vec_of(file, self.out_norm), c.eps);
         let mut logits = vec![0.0f32; self.lm_head.rows];
         mv(self.lm_head, &h, &mut logits)?;

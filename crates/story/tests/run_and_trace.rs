@@ -8,6 +8,10 @@ const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
 #[test]
 fn a_person_runs_qwen3_and_reads_where_it_lived() {
+    // Stories that drop the model from the page cache share this file with every other run of
+    // it, here and in other checkouts' gates: each takes the machine-wide lock on it.
+    let _file = story::model_lock(MODEL_FILE);
+
     let model_path = match model(MODEL_FILE) {
         Ok(p) => p,
         Err(skip) => {

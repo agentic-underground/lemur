@@ -43,14 +43,18 @@ fn kv_bytes_per_token(path: &std::path::Path) -> f64 {
 
 #[test]
 fn a_person_reads_what_each_token_of_context_costs_and_where() {
+    // Stories that drop the model from the page cache share this file with every other run of
+    // it, here and in other checkouts' gates: each takes the machine-wide lock on it.
+    let _file = story::model_lock(MODEL_FILE);
+
     let path = match model(MODEL_FILE) {
         Ok(p) => p,
         Err(skip) => return println!("{skip}"),
     };
     let per_tok = kv_bytes_per_token(&path);
 
-    // CPU: the cache is in RAM, so anonymous RSS grows by it, a page per layer per token. The
-    // kernel's RSS counters are batched per CPU; 500 tokens dilutes that below 10%.
+    // CPU: the cache is in RAM, so anonymous memory grows by it, a page per layer per token. The
+    // trace reads it from a page-table walk, so the CPU count does not move it.
     let cpu = traced(&["--vram", "0"], 500, "cpu");
     let ram = n(&cpu, "/process/anon_growth_per_token_bytes");
     assert!(ram >= 0.85 * per_tok && ram <= 1.15 * per_tok, "CPU: RSS grew {ram} per token, the cache is {per_tok}: {cpu}");

@@ -35,6 +35,10 @@ fn n(v: &serde_json::Value, k: &str) -> f64 {
 
 #[test]
 fn a_person_starts_qwen3_from_the_ssd_and_reads_what_it_cost() {
+    // Stories that drop the model from the page cache share this file with every other run of
+    // it, here and in other checkouts' gates: each takes the machine-wide lock on it.
+    let _file = story::model_lock(MODEL_FILE);
+
     let path = match model(MODEL_FILE) {
         Ok(p) => p,
         Err(skip) => return println!("{skip}"),

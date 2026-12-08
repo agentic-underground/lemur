@@ -26,6 +26,10 @@ fn run(extra: &[&str], tag: &str) -> (serde_json::Value, String) {
 
 #[test]
 fn a_person_runs_qwen3_on_the_cpu_at_ram_speed() {
+    // Stories that drop the model from the page cache share this file with every other run of
+    // it, here and in other checkouts' gates: each takes the machine-wide lock on it.
+    let _file = story::model_lock(MODEL_FILE);
+
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
     }
