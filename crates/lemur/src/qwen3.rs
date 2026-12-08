@@ -243,7 +243,7 @@ impl Qwen3 {
                 rope_apply(hk, &rope);
             }
             k_put(&mut s.k[li], pos, &k);
-            s.v[li][pos * kvd..(pos + 1) * kvd].copy_from_slice(&v);
+            v_put(&mut s.v[li], pos, &v, hd);
 
             attention(&q, &s.k[li], &s.v[li], pos, Heads { hd, nh, nkv }, &mut att, crate::threads::active_team());
             mv(l.o, &att, &mut h)?;
@@ -479,49 +479,101 @@ pub(crate) fn k_put(kc: &mut [f32], pos: usize, k: &[f32]) {
     }
 }
 
+/// Store position `pos`'s values `v` (`nkv * hd`) into the value cache `vc` of `cap` positions, in
+/// the layout `attention` reads: head-major, `[kvh][pos][hd]`, so one head's values over every
+/// position are one contiguous run.
+pub(crate) fn v_put(vc: &mut [f32], pos: usize, v: &[f32], hd: usize) {
+    let cap = vc.len() / v.len();
+    for (kvh, x) in v.chunks_exact(hd).enumerate() {
+        vc[(kvh * cap + pos) * hd..(kvh * cap + pos + 1) * hd].copy_from_slice(x);
+    }
+}
+
 /// One decode step's attention over positions `0..=pos` of the cache `kc`/`vc` (`nkv * hd` per
-/// position; `kc` in `k_put`'s blocks), into `att` (`nh * hd`). One task per key/value head serves
-/// every query head that shares it. Each score is the same left-to-right sum, scaled, softmax and
-/// weighted sum as one head at a time, so the result is bit-identical to it; a block's STEPS scores
-/// are one lane each of the same multiply-adds, which is what lets them run as one vector.
+/// position; `kc` in `k_put`'s blocks, `vc` in `v_put`'s), into `att` (`nh * hd`). Each score is the same left-to-right
+/// sum, scaled, softmax and weighted sum as one head at a time, so the result is bit-identical to it.
+///
+/// Three regions: the scores in tasks of one key/value head and SCORE_SPAN positions, so every
+/// thread of the pool reads keys (a block's STEPS scores are one lane each of the same
+/// multiply-adds); the softmax one task per query head; and the weighted sum one task per key/value
+/// head, reading that head's values (`vc` in `v_put`'s head-major layout) as one contiguous run. A
+/// task serves every query head that shares its key/value head, so the cache is read once per
+/// key/value head, and each output element still sums over the positions in order.
 pub(crate) fn attention(q: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
     let Heads { hd, nh, nkv } = s;
     let (grp, kvd, n) = (nh / nkv, nkv * hd, pos + 1);
     let scale = 1.0 / (hd as f32).sqrt();
-    let group = |kvh: usize, out: &mut [f32]| {
-        let block_at = |t0: usize| {
-            let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
-            &kc[b..b + hd * STEPS]
-        };
-        let v_at = |t: usize| &vc[t * kvd + kvh * hd..t * kvd + (kvh + 1) * hd];
-        let mut sc = vec![0.0f32; n];
-        for (h, out) in out.chunks_exact_mut(hd).enumerate() {
-            let qh = &q[(kvh * grp + h) * hd..(kvh * grp + h + 1) * hd];
-            for t0 in (0..n).step_by(STEPS) {
-                let block = block_at(t0);
-                let mut acc = [-0.0f32; STEPS];
-                for (a, ks) in qh.iter().zip(block.chunks_exact(STEPS)) {
-                    for j in 0..STEPS {
-                        acc[j] += a * ks[j];
+    let mut sc = vec![0.0f32; nh * n];
+    let spans = n.div_ceil(SCORE_SPAN);
+    {
+        let sc = Shared(sc.as_mut_ptr());
+        run_on(team, nkv * spans, &|task| {
+            let (kvh, span) = (task / spans, task % spans);
+            for t0 in (span * SCORE_SPAN..((span + 1) * SCORE_SPAN).min(n)).step_by(STEPS) {
+                let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
+                let block = &kc[b..b + hd * STEPS];
+                for h in kvh * grp..(kvh + 1) * grp {
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let mut acc = [-0.0f32; STEPS];
+                    for (a, ks) in qh.iter().zip(block.chunks_exact(STEPS)) {
+                        for j in 0..STEPS {
+                            acc[j] += a * ks[j];
+                        }
+                    }
+                    // Lanes past `pos` hold no key yet; they are not scores.
+                    for (j, a) in acc.into_iter().enumerate().take(n - t0) {
+                        // SAFETY: task (kvh, span) alone writes heads kvh*grp.. of positions in its span.
+                        unsafe { *sc.at(h * n + t0 + j) = a * scale };
                     }
                 }
-                // Lanes past `pos` hold another position's keys or none; they are not scores.
-                for (slot, a) in sc[t0..].iter_mut().zip(acc) {
-                    *slot = a * scale;
-                }
             }
-            softmax(&mut sc);
-            out.fill(0.0);
-            for (t, w) in sc.iter().enumerate() {
-                for (o, vv) in out.iter_mut().zip(v_at(t)) {
+        });
+    }
+    match team {
+        Some(team) => team.for_each_chunk(&mut sc, n, |_, row| softmax(row)),
+        None => sc.par_chunks_mut(n).for_each(softmax),
+    }
+    let cap = vc.len() / kvd;
+    let vsum = |kvh: usize, out: &mut [f32]| {
+        let vk = &vc[kvh * cap * hd..(kvh + 1) * cap * hd];
+        for (h, o) in (kvh * grp..).zip(out.chunks_exact_mut(hd)) {
+            o.fill(0.0);
+            for (w, v) in sc[h * n..(h + 1) * n].iter().zip(vk.chunks_exact(hd)) {
+                for (o, vv) in o.iter_mut().zip(v) {
                     *o += w * vv;
                 }
             }
         }
     };
     match team {
-        Some(team) => team.for_each_chunk(att, grp * hd, group),
-        None => att.par_chunks_mut(grp * hd).enumerate().for_each(|(kvh, out)| group(kvh, out)),
+        Some(team) => team.for_each_chunk(att, grp * hd, vsum),
+        None => att.par_chunks_mut(grp * hd).enumerate().for_each(|(kvh, out)| vsum(kvh, out)),
+    }
+}
+
+/// Positions per score task.
+const SCORE_SPAN: usize = 64;
+
+/// A pointer tasks write through, each to its own disjoint part.
+#[derive(Clone, Copy)]
+struct Shared(*mut f32);
+// SAFETY: every task that writes through it writes a part no other task touches, and the buffer
+// outlives the dispatch.
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    /// Element `i`; a method, so a closure captures the whole `Shared` and not its bare pointer.
+    fn at(&self, i: usize) -> *mut f32 {
+        // SAFETY: callers index inside the buffer the pointer was taken from.
+        unsafe { self.0.add(i) }
+    }
+}
+
+/// Tasks `0..tasks` on the team, or on the pool when there is none.
+fn run_on(team: Option<&Team>, tasks: usize, f: &(dyn Fn(usize) + Sync)) {
+    match team {
+        Some(team) => team.run(tasks, f),
+        None => (0..tasks).into_par_iter().for_each(f),
     }
 }
 
@@ -729,15 +781,17 @@ mod tests {
         for (s, cap) in [(Heads { hd: 128, nh: 16, nkv: 8 }, 4096), (Heads { hd: 128, nh: 32, nkv: 4 }, 200)] {
             let kvd = s.nkv * s.hd;
             let flat: Vec<f32> = (0..cap * kvd).map(|_| rnd()).collect();
-            let vc: Vec<f32> = (0..cap * kvd).map(|_| rnd()).collect();
+            let vflat: Vec<f32> = (0..cap * kvd).map(|_| rnd()).collect();
             // The cache attention reads, filled the way the decode fills it.
             let mut kc = vec![0.0f32; k_cache_len(cap, kvd)];
-            for (t, k) in flat.chunks_exact(kvd).enumerate() {
+            let mut vc = vec![0.0f32; cap * kvd];
+            for (t, (k, v)) in flat.chunks_exact(kvd).zip(vflat.chunks_exact(kvd)).enumerate() {
                 k_put(&mut kc, t, k);
+                v_put(&mut vc, t, v, s.hd);
             }
             for pos in [0, 1, 7, 8, 9, 63, 199, 4095].into_iter().filter(|&p| p < cap) {
                 let q: Vec<f32> = (0..s.nh * s.hd).map(|_| rnd()).collect();
-                let want: Vec<u32> = one_head(&q, &flat, &vc, pos, s).iter().map(|x| x.to_bits()).collect();
+                let want: Vec<u32> = one_head(&q, &flat, &vflat, pos, s).iter().map(|x| x.to_bits()).collect();
                 for (how, t) in [("the pool", None), ("a team", Some(&team))] {
                     let mut att = vec![f32::NAN; s.nh * s.hd];
                     attention(&q, &kc, &vc, pos, s, &mut att, t);

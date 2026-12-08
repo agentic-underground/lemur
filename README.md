@@ -85,6 +85,14 @@ race, the same for all three runtimes). There lemur is 1.25× llama.cpp and 1.03
 lemur's slowest round (78.1) beat Ollama's fastest (77.1). llama-server logged the 8 threads it ran
 with in every round. Ollama's thread count is set in its Modelfile and was not seen by our thread
 sampler; the sweep shows the setting changing its rate. [bench](docs/bench.md) has every round.
+
+**At 2048 tokens the lead holds.** The same race at 2048 tokens, lemur at `df9eaa5`, at the same
+thread counts: lemur **57.5** tok/s and llama.cpp 46.7, 1.23× (against 1.25× at 256 tokens). To
+reach 2048, both are told to ignore the end-of-turn token, so they keep decoding after the story
+ends: lemur goes on into new turns of its own, and llama.cpp repeats an emoji pair. The rate is a
+cost per token, which does not depend on which token it is, so it still measures attention over a
+2048-token context. Ollama's API has no ignore-eos, so with greedy decoding it ends its turn at 740
+tokens every run, and it is not in this row.
 Every runtime gets one untimed run before each timed one. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`,
 llama.cpp still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
 tables further down come from lemur's own story tests, which use a shorter prompt and

@@ -68,6 +68,43 @@ Ollama's thread count is set in its Modelfile and was not seen by the sampler, w
 its server loading or idle; what shows the setting takes effect is the sweep, where it changes
 Ollama's rate.
 
+### CPU only, 2048 tokens — lemur at `df9eaa5`, the desktop, 2026-12-08
+
+The same race as above at 2048 tokens: the same Q8_0 file, prompt and versions, lemur with no flags,
+llama.cpp at `-t 8` and Ollama at `num_thread 10` from the sweep above, and llama-server's and
+Ollama's context set to 4096 so it holds the prompt and every token asked for. Five rounds, each
+running all three once, one untimed run and then one timed run each, in an order rotated every
+round. The I/O pressure is `/proc/pressure/io` full avg60 at the round's start and end:
+
+| round | order | lemur | llama.cpp `-t 8` | I/O pressure |
+|---|---|---|---|---|
+| 1 | lemur → llama.cpp → Ollama | 57.5 | 46.6 | 63.0 → 30.1 |
+| 2 | llama.cpp → Ollama → lemur | 57.5 | 46.1 | 30.1 → 20.1 |
+| 3 | Ollama → lemur → llama.cpp | 57.8 | 46.8 | 20.1 → 26.6 |
+| 4 | lemur → llama.cpp → Ollama | 57.5 | 46.7 | 26.6 → 27.9 |
+| 5 | llama.cpp → Ollama → lemur | 57.6 | 47.0 | 27.9 → 22.4 |
+| **median** | | **57.5** | 46.7 | |
+
+lemur is 1.23× llama.cpp, against 1.25× at 256 tokens. lemur's five rounds spread 0.6% and
+llama.cpp's 1.8%. lemur's first round began with the I/O pressure at 63 and made the same 57.5 as
+its rounds at 20. Each runtime's five texts are byte-identical, and as at 256 tokens, lemur's text
+and the others' agree for their first 80 characters, and llama.cpp's and Ollama's for 512.
+
+**What the tokens are.** To reach 2048, lemur and llama.cpp are told to ignore the end-of-turn
+token, so they keep decoding after the story ends. lemur ends its first turn 28% of the way through
+its text (in characters) and goes on into new turns of its own; llama.cpp writes `*End of Story.*` 80% of
+the way through its text and then repeats an emoji pair. The rate is a cost per token,
+which does not depend on which token it is, so it still measures attention over a 2048-token
+context.
+
+**Ollama.** Its API has no ignore-eos, so with greedy decoding it ends its turn at 740 tokens every
+run, and it is not in the table.
+
+Through the race the load average was 4.1 to 11.2, and a browser and the compositor each used up to
+about 45% of a core in every sample. llama-server logged
+`n_threads = 8` in all five rounds, and the thread sampler saw lemur at 10 busy threads and
+llama-server at 8.
+
 ### CPU only, interleaved — lemur at `db87b73`, the desktop, 2026-12-08
 
 Five rounds in one session. Each round ran all three runtimes once, one untimed run and then one
