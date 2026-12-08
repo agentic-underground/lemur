@@ -1,0 +1,11 @@
+[package]
+name = "integration"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+# The integration level: the large Qwens, through the same harness as the stories. `just integration`.
+[dependencies]
+story = { path = "../story" }
+serde_json.workspace = true

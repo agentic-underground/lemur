@@ -7,7 +7,8 @@
 //! too many for the card — run on the CPU from RAM. Given an expert budget, the card holds the
 //! experts tokens choose most: the ones counted hottest by earlier runs are loaded up front, the
 //! rest of the budget fills on first use, and once it is full a newcomer chosen SWAP_MARGIN more
-//! times than the coldest resident takes its place. The CPU's share overlaps the GPU's.
+//! times than the coldest resident takes its place. Once the prompt is read, a long prompt's choices
+//! weigh as a short one's would, so decode is not held to its routing. The CPU's share overlaps the GPU's.
 //!
 //! The arithmetic mirrors `qwen3.rs` operation for operation; the CPU path is its reference.
 
@@ -443,6 +444,9 @@ struct ExpertCache {
     held: u64,
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
     uses: Vec<u32>,
+    /// `uses` when the prompt ended; empty until then. Swaps are judged on the choices made since,
+    /// so a long prompt's counts cannot hold the cache against what decode chooses.
+    base: Vec<u32>,
     per_layer: usize,
     stats: ExpertStats,
 }
@@ -466,6 +470,9 @@ pub struct ExpertStats {
 /// A newcomer replaces the coldest resident only once it has been chosen this many more times, so
 /// two experts of equal heat do not trade places on every token.
 const SWAP_MARGIN: u32 = 2;
+
+/// At the end of a prompt, its counts weigh against decode's as if it were at most this many tokens.
+const PROMPT_WEIGHT_TOKENS: usize = 256;
 
 impl ExpertCache {
     fn admit(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<bool, String> {
@@ -515,9 +522,9 @@ impl ExpertCache {
         if self.budget > 0 && self.copy_in(stream, file, li, ex, m)? {
             return Ok(());
         }
-        let coldest = self.mats.keys().copied().min_by_key(|&(l, x)| self.uses[l * self.per_layer + x]);
+        let coldest = self.mats.keys().copied().min_by_key(|&(l, x)| self.heat(l * self.per_layer + x));
         if let Some((l, x)) = coldest {
-            if self.uses[i] >= self.uses[l * self.per_layer + x] + SWAP_MARGIN {
+            if self.displaces(i, l * self.per_layer + x) {
                 let (_, bytes) = self.mats.remove(&(l, x)).expect("a resident");
                 self.held -= bytes;
                 self.stats.evicted += 1;
@@ -528,6 +535,29 @@ impl ExpertCache {
         }
         self.stats.on_cpu += 1;
         Ok(())
+    }
+
+    /// Whether the expert at count index `newcomer` has earned the place of the resident at `resident`.
+    fn displaces(&self, newcomer: usize, resident: usize) -> bool {
+        self.heat(newcomer) >= self.heat(resident) + SWAP_MARGIN
+    }
+
+    /// How many times the expert at count index `i` has been chosen since the prompt ended, or in
+    /// all, before it has.
+    fn heat(&self, i: usize) -> u32 {
+        self.uses[i] - self.base.get(i).copied().unwrap_or(0)
+    }
+
+    /// Mark the end of a prompt of `prompt_tokens` tokens: residents keep their places, and the counts
+    /// swaps are judged on keep the prompt's choices scaled to PROMPT_WEIGHT_TOKENS tokens' worth. A
+    /// prompt no longer than that is left as it is.
+    fn rebase(&mut self, prompt_tokens: usize) {
+        if prompt_tokens <= PROMPT_WEIGHT_TOKENS {
+            self.base.clear();
+            return;
+        }
+        let (w, p) = (PROMPT_WEIGHT_TOKENS as u64, prompt_tokens as u64);
+        self.base = self.uses.iter().map(|&u| u - (u64::from(u) * w / p) as u32).collect();
     }
 }
 
@@ -709,6 +739,13 @@ impl Gpu {
     /// `experts_per_layer` counts per layer.
     pub fn expert_uses(&self) -> (usize, Vec<u32>) {
         (self.experts, self.cache.lock().unwrap().uses.clone())
+    }
+
+    /// A prompt of `prompt_tokens` tokens has been read and decode begins: from here the prompt's
+    /// expert counts weigh no more than PROMPT_WEIGHT_TOKENS tokens' worth, so its routing cannot
+    /// freeze the cache against decode.
+    pub fn prompt_done(&self, prompt_tokens: usize) {
+        self.cache.lock().unwrap().rebase(prompt_tokens);
     }
 
     /// What the expert cache did with this run's choices so far.
@@ -1147,7 +1184,30 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::split_q8_0;
+    use super::{split_q8_0, ExpertCache, PROMPT_WEIGHT_TOKENS, SWAP_MARGIN};
+
+    #[test]
+    fn a_short_prompt_leaves_the_counts_decode_swaps_on_as_they_were() {
+        // A prompt no longer than the window chose expert 0 a hundred times: decode is judged as before.
+        let mut c = ExpertCache { uses: vec![100, 0, 0, 0], per_layer: 4, ..Default::default() };
+        c.rebase(PROMPT_WEIGHT_TOKENS);
+        c.uses[1] += 100 + SWAP_MARGIN - 1;
+        assert!(!c.displaces(1, 0), "a short prompt's counts were discounted: {:?}", c.uses);
+        c.uses[1] += 1;
+        assert!(c.displaces(1, 0), "a newcomer past the margin did not displace: {:?}", c.uses);
+    }
+
+    #[test]
+    fn a_long_prompt_weighs_no_more_than_a_window_of_tokens_against_decode() {
+        // A prompt sixteen windows long chose expert 0 1600 times: decode meets it as 100.
+        let mut c = ExpertCache { uses: vec![1600, 0, 0, 0], per_layer: 4, ..Default::default() };
+        c.rebase(16 * PROMPT_WEIGHT_TOKENS);
+        c.uses[1] += 100 + SWAP_MARGIN - 1;
+        assert!(!c.displaces(1, 0), "the long prompt's counts were thrown away, not scaled: {:?}", c.uses);
+        c.uses[1] += 1;
+        assert!(c.displaces(1, 0), "the long prompt's counts still hold the cache: {:?}", c.uses);
+        assert_eq!(c.uses, vec![1600, 100 + SWAP_MARGIN, 0, 0], "the lifetime counts changed");
+    }
 
     #[test]
     fn a_q8_0_matrix_splits_into_all_its_quants_then_all_its_scales_in_the_same_order() {

@@ -1,4 +1,4 @@
-//! STORY — the user runs a 30B mixture-of-experts Qwen on this desktop, cold from the SSD, reads the
+//! INTEGRATION — the user runs a 30B mixture-of-experts Qwen, cold from the SSD, reads the
 //! answer, and reads which of its experts the answer needed: the kernel's page cache, read with
 //! mincore(2) against the file's own tensor table, says which expert weights came off the disk.
 

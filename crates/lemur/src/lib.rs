@@ -229,6 +229,10 @@ impl Model {
                 self.release_ssd_layers();
             }
         }
+        // Every prompt path joins here: from this point a long prompt's expert counts are discounted.
+        if let Some(g) = &self.gpu {
+            g.prompt_done(prompt_ids.len());
+        }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
         while n < max_new {

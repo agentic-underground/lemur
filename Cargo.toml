@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lemur", "crates/lemur-trace", "crates/lemur-cli", "crates/story"]
+members = ["crates/lemur", "crates/lemur-trace", "crates/lemur-cli", "crates/story", "crates/integration"]
 
 [workspace.package]
 edition = "2021"

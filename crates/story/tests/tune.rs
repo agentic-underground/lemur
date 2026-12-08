@@ -22,6 +22,47 @@ fn alone() -> std::sync::MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How often the wait story says what it is waiting on.
+const LOCK_REPORT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The machine-wide lock on a model file, as `model_lock` takes it, saying every LOCK_REPORT who
+/// holds it while it waits. It does not give up: `just ab` holds the lock for up to an hour on
+/// purpose, so no limit tells a stuck holder from a busy one, but a gate killed mid-wait names it.
+fn model_lock_saying(file: &str) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let path = std::env::temp_dir().join(format!("lemur-story-{file}.lock"));
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).expect("open the model lock file");
+    let start = std::time::Instant::now();
+    let mut said = std::time::Duration::ZERO;
+    // SAFETY: flock on a descriptor we own; the lock is released when it is closed.
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if start.elapsed() >= said + LOCK_REPORT {
+            said = start.elapsed();
+            println!("waiting {:.0?} for {} — held outside this story by {}", said, path.display(), holders(&path));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    f
+}
+
+/// Who /proc/locks says holds a lock on `path`, by pid and command line.
+fn holders(path: &std::path::Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let ino = std::fs::metadata(path).map_or(0, |m| m.ino());
+    let names: Vec<String> = std::fs::read_to_string("/proc/locks")
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        // A holder's line: "N: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<inode> 0 EOF"; a waiter's has "->".
+        .filter(|f| f.get(1) != Some(&"->") && f.get(5).and_then(|d| d.rsplit(':').next()).and_then(|i| i.parse().ok()) == Some(ino))
+        .map(|f| {
+            let cmd = std::fs::read(format!("/proc/{}/cmdline", f[4])).map_or("(exited)".to_string(), |b| String::from_utf8_lossy(&b).replace('\0', " "));
+            format!("pid {} {}", f[4], cmd.trim())
+        })
+        .collect();
+    if names.is_empty() { "nobody /proc/locks can name".into() } else { names.join("; ") }
+}
+
 fn runs(c: &serde_json::Value) -> Vec<f64> {
     c["decode_tok_s"]["runs"].as_array().expect("runs").iter().map(|x| x.as_f64().unwrap()).collect()
 }
@@ -217,7 +258,7 @@ fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
         return println!("{skip}");
     }
     const HOLD: std::time::Duration = std::time::Duration::from_secs(15);
-    let held = model_lock(MODEL_FILE);
+    let held = model_lock_saying(MODEL_FILE);
     let start = std::time::Instant::now();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(HOLD);
@@ -290,91 +331,6 @@ fn a_person_tunes_on_a_busy_machine_and_tune_says_so_instead_of_crowning_a_winne
         assert_eq!(c["verdict"], "disturbed", "{c}");
     }
     assert!(stdout.contains("disturbed"), "the table does not mark the disturbed rows:\n{stdout}");
-}
-
-const MOE_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
-/// Attention, router and head hold ~1570 MiB; this budget leaves room for 0, 2 and 4 GiB of experts.
-const MOE_BUDGET_MIB: f64 = 6000.0;
-
-#[test]
-fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastest() {
-    let _alone = alone();
-    if let Err(skip) = model(MOE_FILE) {
-        return println!("{skip}");
-    }
-    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
-        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
-    }
-    // The person's own use counts, beside the model: tune measures with counts of its own and leaves
-    // these alone. Removed under the lock, so no story using them is mid-run.
-    let theirs = model(MOE_FILE).unwrap().with_extension("experts.json");
-    {
-        let _lock = model_lock(MOE_FILE);
-        let _ = std::fs::remove_file(&theirs);
-    }
-    let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-moe-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let placement = dir.0.join("placement.json");
-
-    let out = Run::spawn(
-        Command::new(lemur_bin())
-            .args(["tune", "--model", "qwen3-30b-a3b", "--max-tokens", "16", "--reps", "1"])
-            .args(["--vram-budget", &MOE_BUDGET_MIB.to_string()])
-            .arg("--out")
-            .arg(&placement),
-    )
-    .wait();
-    // Tune held the model to itself; the checks and the run below take it in turn.
-    let _lock = model_lock(MOE_FILE);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "lemur tune exited {:?}\n{stdout}\n{stderr}", out.status);
-    assert!(!theirs.exists(), "tune wrote the person's expert counts beside the model");
-
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&placement).expect("placement file")).unwrap();
-    let cands = v["candidates"].as_array().expect("candidates");
-    // Every GPU candidate holds the whole split and some budget of experts; each budget is a candidate.
-    let budgets: Vec<f64> = cands.iter().filter_map(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64())).collect();
-    assert!(budgets.contains(&0.0) && budgets.iter().filter(|b| **b > 0.0).count() >= 2, "expert budgets measured: {budgets:?}\n{v}");
-    // The file says what the largest budget was fitted to, so a smaller grid on a busier card reads
-    // as the card's, not tune's: the split, other processes' VRAM, the card, the context and the top.
-    let fit = &v["expert_fit"];
-    for k in ["split_mib", "others_mib", "card_mib", "context", "top_gib"] {
-        assert!(fit[k].is_number(), "the placement file does not record {k} of the expert fit: {fit}");
-    }
-    let top = budgets.iter().copied().fold(0.0, f64::max);
-    assert_eq!(fit["top_gib"].as_f64(), Some(top), "the recorded top is not the largest budget measured: {fit}");
-    for c in cands.iter().filter(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64()).is_some_and(|b| b > 0.0)) {
-        // A first run fills the cache as tokens choose experts; the runs after it start preloaded.
-        assert!(n(c, "/experts/first_run_tok_s") > 0.0, "no first run kept: {c}");
-    }
-
-    let w = &cands[v["winner"].as_u64().expect("winner") as usize];
-    assert_eq!(w["answer_matches_reference"], true, "{w}");
-    assert!(n(w, "/peak_vram_mib") <= MOE_BUDGET_MIB, "the winner is over budget: {w}");
-    assert!(n(w, "/experts/vram_gib") > 0.0, "the winner keeps no experts in VRAM though they fit: {w}");
-    assert_right_sized(&v);
-    assert!(stdout.contains(w["flags"].as_str().unwrap()), "the table does not show the winner:\n{stdout}");
-
-    // Run it with no placement flags: the experts come back into VRAM at the winner's budget.
-    let no_experts = cands.iter().find(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64()) == Some(0.0)).unwrap();
-    let trace = dir.0.join("run.json");
-    let out = Run::spawn(
-        Command::new(lemur_bin())
-            .args(["run", "--model", "qwen3-30b-a3b", "--max-tokens", "64", "--ignore-eos", "--trace", "--experts-file", "none"])
-            .args(["--prompt", "Explain how a CPU cache works."])
-            .arg("--placement")
-            .arg(&placement)
-            .arg("--trace-out")
-            .arg(&trace),
-    )
-    .wait();
-    assert!(out.status.success(), "lemur run --placement exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
-    let r: serde_json::Value = serde_json::from_slice(&std::fs::read(&trace).expect("trace")).unwrap();
-    let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
-    println!("tune winner {} · run with no flags held {held:.0} MiB", w["flags"]);
-    assert!(held > n(no_experts, "/peak_vram_mib") + 1024.0, "a run from the placement file cached no experts: {held} MiB");
-    assert!(held <= MOE_BUDGET_MIB, "a run from the placement file held {held} MiB");
 }
 
 /// The story's temp directory, removed when the story ends, red or green.

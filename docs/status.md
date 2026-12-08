@@ -4,8 +4,9 @@
 
 **Something is listed under "works" only when its story test passes.** A story test runs the real
 `lemur` binary on a real model and checks the result with [`lemur-trace`](trace.md), never with
-lemur's own account. The tests live in `crates/story/tests/`. They skip, saying why, when the model
-file or the GPU is absent.
+lemur's own account. The tests live in `crates/story/tests/`, and the 30B mixture-of-experts ones in
+`crates/integration/tests/`, which run before a release rather than on every change. They skip,
+saying why, when the model file or the GPU is absent.
 
 ## Works
 
@@ -17,13 +18,13 @@ file or the GPU is absent.
 | read what each token of context costs, and in which tier | `kv_cache.rs` |
 | start Qwen3 from the SSD and read what that cost | `ssd_cold_start.rs` |
 | leave Qwen3 layers on the SSD and read the price per token | `ssd_layers.rs` |
-| run a mixture-of-experts Qwen and read which experts it needed | `moe.rs` |
-| split a mixture of experts between VRAM and RAM | `moe.rs` |
-| give the card to the experts a run uses | `moe.rs` |
-| run a mixture of experts twice, and find the hot experts already on the card | `moe.rs` |
-| keep the experts' use counts where they choose, or nowhere | `moe.rs` |
+| run a mixture-of-experts Qwen and read which experts it needed | `integration/moe.rs` |
+| split a mixture of experts between VRAM and RAM | `integration/moe.rs` |
+| give the card to the experts a run uses | `integration/moe.rs` |
+| run a mixture of experts twice, and find the hot experts already on the card | `integration/moe.rs` |
+| keep the experts' use counts where they choose, or nowhere | `integration/moe.rs` |
 | tune Qwen3 under a VRAM budget, then run the winner without flags | `tune.rs` |
-| tune a mixture of experts and run it at the expert budget where it is fastest | `tune.rs` |
+| tune a mixture of experts and run it at the expert budget where it is fastest | `integration/tune_moe.rs` |
 | tune while another run holds the model, and have tune wait its turn | `tune.rs` |
 | put the output head in VRAM beside some of the layers (`--vram-head`) | `head.rs` |
 | give a long prompt and get the same answer sooner: the prompt is read in chunks, on the CPU and with the model wholly in VRAM | `prefill.rs` |
