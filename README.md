@@ -98,6 +98,21 @@ are identical. Same machine, 2026-12-08; `bench/headtohead.py --lemur-args … -
 reproduces it. Earlier the same day, at `f621b16`, lemur made 31.6 here against llama.cpp's 26.5;
 [bench](docs/bench.md) has both races.
 
+**On a 24 GB card.** The same model, harness, prompt, 256 tokens and five runs, on one RTX 3090 of a
+server with two, at `e0a1f59`. lemur ran at two expert budgets; llama.cpp ran at its fastest
+placement on this card in each race:
+
+| runtime | placement | VRAM | decode tok/s, median of 5 |
+|---|---|---|---|
+| lemur (`e0a1f59`) | `--vram 48 --vram-experts 20` | 20997 MiB | **83.8** |
+| lemur (`e0a1f59`) | `--vram 48 --vram-experts 16` | 17989 MiB | **80.9** |
+| llama.cpp (build `aa16847`) | no placement flags (its own `--fit`) | 22772 MiB | 54.6 · 54.2 |
+
+llama.cpp's two figures are its medians in the race beside each lemur row. Its no-flags placement
+and `-ngl 999 --n-cpu-moe 14` tied on shorter runs (53.9 each); 16, 17, 18 and 20 gave 49.6, 49.1,
+46.0 and 41.7, and 12 does not fit. Each runtime's five runs are identical, and the two texts
+are the same for their first 615 characters.
+
 On the GPU, lemur went from 178.2 tok/s (`407fed4`) to 372.2 in this table. It got there through a
 faster Q8_0 matvec whose every load is contiguous across the warp, the whole forward pass replayed
 every token as one CUDA graph, and attention split into shorter runs of the context. Fewer launches
@@ -135,8 +150,9 @@ from 52.5 to 16.5 tok/s, which is why the SSD tier is for models that do not oth
 On a mixture of experts, `lemur tune` also measures the expert budget: every layer on the card,
 with 0, 2, 4, then every 4 GiB of experts cached by use, each scored on runs that start with the
 most-used experts preloaded. `lemur run` then takes the winner's budget with no flags. On one
-RTX 3090, Qwen3-30B-A3B (31 GB) tuned to every layer and 16 GiB of experts on the card, at
-76.6 tok/s against 11.0 on the CPU alone; 20 GiB ran no faster. [tune](docs/tune.md) has its picture and the details.
+RTX 3090 at `e0a1f59`, tune put every layer and 20 GiB of Qwen3-30B-A3B's (31 GB) experts on the card,
+at 81.9 tok/s against 12.8 on the CPU alone; 16 GiB was slower, at 78.0. [tune](docs/tune.md) has
+its picture and the details.
 
 ## What it measures today
 

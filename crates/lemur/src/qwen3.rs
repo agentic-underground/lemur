@@ -229,9 +229,7 @@ impl Qwen3 {
 
         for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
             rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
-            mv(l.q, &h, &mut q)?;
-            mv(l.k, &h, &mut k)?;
-            mv(l.v, &h, &mut v)?;
+            matvec_group(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
             let qn = vec_of(file, l.q_norm);
             let kn = vec_of(file, l.k_norm);
             for hq in q.chunks_exact_mut(hd) {
@@ -272,8 +270,7 @@ impl Qwen3 {
 
             rmsnorm(&mut h, &x, &vec_of(file, l.ffn_norm), c.eps);
             let swiglu = |[gm, um, dm]: [Mat; 3], h: &[f32], g: &mut [f32], up: &mut [f32], out: &mut [f32]| {
-                matvec(file, gm, h, g);
-                matvec(file, um, h, up);
+                matvec_group(file, &mut [(gm, h, &mut *g), (um, h, &mut *up)]);
                 for (a, b) in g.iter_mut().zip(up.iter()) {
                     *a = *a / (1.0 + (-*a).exp()) * b;
                 }
@@ -313,17 +310,42 @@ impl Qwen3 {
 /// The experts' part of a MoE layer: route on `score` (the router's output for `h`), run the chosen
 /// experts' SwiGLU on `h`, and write their weighted sum to `out`.
 pub(crate) fn moe_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], score: &mut [f32], out: &mut [f32]) {
+    experts_ffn(file, m, d_ff, h, &route(score, m.used), out);
+}
+
+/// The `chosen` experts' SwiGLU on `h`, each weighted by its `f32`, summed into `out` in the order
+/// given. Equal, bit for bit, to running `expert_ffn` per expert and accumulating in that order.
+pub(crate) fn experts_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], chosen: &[(usize, f32)], out: &mut [f32]) {
+    // Two parallel regions in all: every expert's gate and up rows, then every expert's down rows.
+    let (n, d) = (chosen.len(), out.len());
+    let (mut g, mut up) = (vec![0.0f32; n * d_ff], vec![0.0f32; n * d_ff]);
+    let mut jobs: Vec<(Mat, &[f32], &mut [f32])> = Vec::with_capacity(2 * n);
+    for ((&(e, _), ge), ue) in chosen.iter().zip(g.chunks_mut(d_ff)).zip(up.chunks_mut(d_ff)) {
+        let [gm, um, _] = m.expert(e);
+        jobs.push((gm, h, ge));
+        jobs.push((um, h, ue));
+    }
+    matvec_group(file, &mut jobs);
+    drop(jobs);
+    for (a, b) in g.iter_mut().zip(&up) {
+        *a = *a / (1.0 + (-*a).exp()) * b;
+    }
+    let mut y = vec![0.0f32; n * d];
+    let mut jobs: Vec<(Mat, &[f32], &mut [f32])> =
+        chosen.iter().zip(g.chunks(d_ff)).zip(y.chunks_mut(d)).map(|((&(e, _), ge), ye)| (m.expert(e)[2], ge, ye)).collect();
+    matvec_group(file, &mut jobs);
+    drop(jobs);
     out.fill(0.0);
-    let mut y = vec![0.0f32; out.len()];
-    for (e, w) in route(score, m.used) {
-        expert_ffn(file, m, e, d_ff, h, &mut y);
-        for (o, v) in out.iter_mut().zip(&y) {
+    for (&(_, w), ye) in chosen.iter().zip(y.chunks(d)) {
+        for (o, v) in out.iter_mut().zip(ye) {
             *o += w * v;
         }
     }
 }
 
-/// Expert `e`'s SwiGLU on `h`, unweighted, into `y`.
+/// Expert `e`'s SwiGLU on `h`, unweighted, into `y`: one expert at a time, the definition
+/// `experts_ffn` is held to.
+#[cfg(test)]
 pub(crate) fn expert_ffn(file: &[u8], m: &Moe, e: usize, d_ff: usize, h: &[f32], y: &mut [f32]) {
     let (mut g, mut up) = (vec![0.0f32; d_ff], vec![0.0f32; d_ff]);
     let [gm, um, dm] = m.expert(e);
@@ -347,6 +369,24 @@ pub fn matvec(file: &[u8], m: Mat, x: &[f32], out: &mut [f32]) {
     out.par_chunks_mut(16).enumerate().for_each(|(ci, o)| {
         for (j, v) in o.iter_mut().enumerate() {
             *v = quant::dot(m.dtype, m.row(file, ci * 16 + j), x);
+        }
+    });
+}
+
+/// Several matvecs, each `(matrix, input, output)`, in one parallel region: one fork-join where
+/// `matvec` would pay one per matrix. Every row is the same `quant::dot` as `matvec`'s.
+pub fn matvec_group(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])]) {
+    let mut tasks: Vec<(Mat, &[f32], usize, &mut [f32])> = Vec::new();
+    for (m, x, out) in jobs.iter_mut() {
+        debug_assert_eq!(x.len(), m.cols);
+        debug_assert_eq!(out.len(), m.rows);
+        for (ci, o) in out.chunks_mut(16).enumerate() {
+            tasks.push((*m, *x, ci * 16, o));
+        }
+    }
+    tasks.into_par_iter().for_each(|(m, x, r0, o)| {
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = quant::dot(m.dtype, m.row(file, r0 + j), x);
         }
     });
 }
@@ -421,6 +461,100 @@ mod tests {
         // the first pair rotates by exactly pos radians (freq 1)
         let (s, c) = 7f32.sin_cos();
         assert!((x[0] - (1.0 * c - 5.0 * s)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_group_of_matvecs_is_bit_identical_to_one_matvec_per_matrix() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let cols = 256;
+        let row_bytes = cols / 32 * 34;
+        // Shapes like the 0.6B's q, k, v (one shared input, rows not all a multiple of 16), then
+        // eight experts' downs (one input each).
+        let qkv = [200usize, 100, 100];
+        let experts = [40usize; 8];
+        let total: usize = qkv.iter().chain(&experts).sum();
+        let mut file = vec![0u8; total * row_bytes];
+        for blk in file.chunks_exact_mut(34) {
+            blk[0] = next() as u8;
+            blk[1] = 0x28 + (next() % 16) as u8; // an f16 scale between about 2^-5 and 2^-1
+            for b in &mut blk[2..] {
+                *b = next() as u8;
+            }
+        }
+        let mut rnd = |n: usize| -> Vec<f32> { (0..n).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect() };
+        let mut mats = Vec::new();
+        let mut offset = 0;
+        for &rows in qkv.iter().chain(&experts) {
+            mats.push(Mat { offset, rows, cols, dtype: DType::Q8_0, row_bytes });
+            offset += rows * row_bytes;
+        }
+        let shared = rnd(cols);
+        let inputs: Vec<Vec<f32>> = (0..mats.len()).map(|i| if i < qkv.len() { shared.clone() } else { rnd(cols) }).collect();
+
+        for group in [0..qkv.len(), qkv.len()..mats.len()] {
+            let want: Vec<Vec<f32>> = group
+                .clone()
+                .map(|i| {
+                    let mut o = vec![0f32; mats[i].rows];
+                    matvec(&file, mats[i], &inputs[i], &mut o);
+                    o
+                })
+                .collect();
+            let mut got: Vec<Vec<f32>> = group.clone().map(|i| vec![f32::NAN; mats[i].rows]).collect();
+            let mut jobs: Vec<(Mat, &[f32], &mut [f32])> =
+                group.clone().zip(got.iter_mut()).map(|(i, o)| (mats[i], &inputs[i][..], &mut o[..])).collect();
+            matvec_group(&file, &mut jobs);
+            for (j, (w, g)) in want.iter().zip(&got).enumerate() {
+                let differ = w.iter().zip(g).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(differ, 0, "group {group:?}, matrix {j}: {differ} of {} rows differ in their bits", w.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_chosen_experts_run_together_bit_identical_to_one_expert_at_a_time() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (experts, d, d_ff) = (16usize, 96usize, 64usize);
+        let q8 = |rows: usize, cols: usize, offset: usize| Mat { offset, rows, cols, dtype: DType::Q8_0, row_bytes: cols / 32 * 34 };
+        let gate = q8(experts * d_ff, d, 0);
+        let up = q8(experts * d_ff, d, gate.bytes());
+        let down = q8(experts * d, d_ff, gate.bytes() + up.bytes());
+        let mut file = vec![0u8; gate.bytes() + up.bytes() + down.bytes()];
+        for blk in file.chunks_exact_mut(34) {
+            blk[0] = next() as u8;
+            blk[1] = 0x28 + (next() % 16) as u8;
+            for b in &mut blk[2..] {
+                *b = next() as u8;
+            }
+        }
+        let m = Moe { router: gate, gate, up, down, experts, used: 8 };
+        let h: Vec<f32> = (0..d).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+        let chosen: Vec<(usize, f32)> = [11usize, 3, 14, 0, 7, 9, 2, 15].iter().enumerate().map(|(i, &e)| (e, 0.3 / (i + 1) as f32)).collect();
+
+        let mut want = vec![0f32; d];
+        let mut y = vec![0f32; d];
+        for &(e, w) in &chosen {
+            expert_ffn(&file, &m, e, d_ff, &h, &mut y);
+            for (o, v) in want.iter_mut().zip(&y) {
+                *o += w * v;
+            }
+        }
+        let mut got = vec![f32::NAN; d];
+        experts_ffn(&file, &m, d_ff, &h, &chosen, &mut got);
+        let differ = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differ, 0, "{differ} of {d} outputs differ in their bits");
     }
 
     #[test]

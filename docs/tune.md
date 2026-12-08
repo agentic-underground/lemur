@@ -61,6 +61,11 @@ Each candidate records:
   `warmup_tok_s`, `first_token_s` and `peak_vram_mib`.
 - `ssd_mib_per_token`, `gpus_used` (from NVML), `answer_matches_reference` and `verdict`.
 - `host`: `foreign_cpu_cores`, the most CPU cores other processes used during any of its runs.
+- `card`, for a placement that used a GPU (null on the CPU): each card's SM clock and NVML's throttle
+  reasons, sampled every 100 ms through its runs. It holds the sample count, how many of those found
+  the card busy, the clock's ceiling (`sm_clock_max_mhz`), the clock's minimum, median and maximum
+  over the busy samples, and the throttle reasons those samples gave. It is a record for now: no
+  verdict reads it yet.
 
 `bench/placement_svg.py` draws a placement file as a picture, and reads every value from the file:
 
@@ -89,15 +94,16 @@ explicit `--vram-experts` still wins. `bench/placement_svg.py` marks each candid
 beside its bar, hollow where the file records it as a warm-up:
 
 <p align="center">
-  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 16 GiB of experts on the card kept at 76.6 tok/s, as fast as 20 GiB at 76.8 on 2.9 GiB less, against 11.0 on the CPU alone" width="100%">
+  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 20 GiB of experts on the card kept at 81.9 tok/s, the fastest, against 78.0 at 16 GiB and 12.8 on the CPU alone" width="100%">
 </p>
 
-Qwen3-30B-A3B Q8_0 (31 GB), `3e9d9f6`, one RTX 3090 24 GB of a two-card machine with 32 CPU
+Qwen3-30B-A3B Q8_0 (31 GB), `e0a1f59`, one RTX 3090 24 GB of a two-card machine with 32 CPU
 threads, no `--vram-budget`, a warm-up and then three scored rounds of 128 tokens per candidate,
-2026-12-08. All eight gave the CPU's answer, and other processes used at most 0.68 CPU cores beside
-any run, so none was disturbed. Every step of experts the card holds buys speed up to 16 GiB, at
-76.6 tok/s. 20 GiB was fastest by its median, 76.8, but 16 GiB's best run (77.3) reached 20 GiB's
-slowest (76.2), so tune keeps 16 GiB and leaves 2.9 GiB of the card free. That is seven times the
-CPU alone and nearly five times every layer on the card with its experts left in RAM. The warm-up at
-16 GiB, before any use counts existed, made 43.7 tok/s. This is one tuning run, and its numbers move
-a few percent from run to run.
+2026-12-08. All eight gave the CPU's answer, and other processes used at most 0.85 CPU cores beside
+any run, so none was disturbed. Every step of experts the card holds buys speed, up to 20 GiB at
+81.9 tok/s in 20898 MiB. 16 GiB's best run (78.9) did not reach 20 GiB's slowest (81.9), so the
+smallest placement as fast as the fastest is the fastest itself, and tune keeps 20 GiB. That is six
+times the CPU alone (12.8) and nearly four times every layer on the card with its experts left in
+RAM (21.0). The warm-up at 20 GiB, before any use counts existed, made 46.8 tok/s. Through every
+GPU run the card's `card` record shows its SM clock steady at 1695 MHz of a 2130 MHz ceiling, with
+no throttle reasons. This is one tuning run, and its numbers move a few percent from run to run.

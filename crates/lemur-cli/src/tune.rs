@@ -144,6 +144,8 @@ pub struct Measured {
     /// The most CPU, in cores, that other processes used while any of this candidate's runs was
     /// running: the machine's busy time from `/proc/stat` less the run's own.
     pub foreign_cpu_cores: f64,
+    /// The cards this placement used, as the driver reported them through its runs.
+    pub card: CardState,
 }
 
 /// Other processes using more than this many cores beside a run make its rate the machine's load as
@@ -237,11 +239,124 @@ pub fn foreign_cores(machine_busy_s: f64, own_cpu_s: f64, wall_s: f64) -> f64 {
     ((machine_busy_s - own_cpu_s) / wall_s).max(0.0)
 }
 
-/// One traced run of the real CLI: its text, the witness's report, and the cores of CPU other
-/// processes used while it ran. `counts` is tune's own expert-use file, never the person's.
-fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(String, Value, f64), String> {
+/// One reading of one card from the driver.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardSample {
+    /// NVML index, the numbering the witness's `/vram/devices` uses.
+    pub index: u64,
+    pub sm_mhz: f64,
+    pub max_mhz: f64,
+    /// NVML's clock event (throttle) reason bits.
+    pub reasons: u64,
+}
+
+/// NVML's throttle reason bits, by the names nvidia-smi gives them.
+const REASONS: [(u64, &str); 9] = [
+    (0x1, "gpu_idle"),
+    (0x2, "applications_clocks_setting"),
+    (0x4, "sw_power_cap"),
+    (0x8, "hw_slowdown"),
+    (0x20, "sync_boost"),
+    (0x40, "sw_thermal_slowdown"),
+    (0x80, "hw_thermal_slowdown"),
+    (0x100, "hw_power_brake_slowdown"),
+    (0x200, "display_clock_setting"),
+];
+const GPU_IDLE: u64 = 0x1;
+
+pub fn reason_names(bits: u64) -> Vec<&'static str> {
+    REASONS.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect()
+}
+
+/// Lines of `nvidia-smi --query-gpu=index,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active
+/// --format=csv,noheader,nounits`. A line that does not parse is skipped.
+pub fn parse_card_samples(text: &str) -> Vec<CardSample> {
+    text.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let [index, sm, max, reasons] = f[..] else { return None };
+            Some(CardSample {
+                index: index.parse().ok()?,
+                sm_mhz: sm.parse().ok()?,
+                max_mhz: max.parse().ok()?,
+                reasons: u64::from_str_radix(reasons.trim_start_matches("0x"), 16).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// What the cards a placement used did while its runs ran.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardState {
+    pub samples: usize,
+    /// SM clocks of the samples whose card was not idle.
+    pub busy_sm_mhz: Vec<f64>,
+    pub max_mhz: f64,
+    /// The reasons any busy sample reported.
+    pub reasons: u64,
+}
+
+impl CardState {
+    pub fn add(&mut self, s: CardSample) {
+        self.samples += 1;
+        self.max_mhz = self.max_mhz.max(s.max_mhz);
+        if s.reasons & GPU_IDLE == 0 {
+            self.busy_sm_mhz.push(s.sm_mhz);
+            self.reasons |= s.reasons;
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        let clocks = &self.busy_sm_mhz;
+        let range = if clocks.is_empty() {
+            Value::Null
+        } else {
+            json!({
+                "min": clocks.iter().copied().fold(f64::INFINITY, f64::min),
+                "median": median(clocks),
+                "max": clocks.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            })
+        };
+        json!({
+            "samples": self.samples,
+            "busy_samples": clocks.len(),
+            "sm_clock_max_mhz": self.max_mhz,
+            "sm_clock_mhz": range,
+            "throttle_reasons": reason_names(self.reasons),
+        })
+    }
+}
+
+/// Samples every card's clock and throttle reasons through a run, until stopped.
+struct CardSampler(Option<std::process::Child>);
+
+impl CardSampler {
+    fn start() -> CardSampler {
+        CardSampler(
+            Command::new("nvidia-smi")
+                .args(["--query-gpu=index,clocks.sm,clocks.max.sm,clocks_throttle_reasons.active"])
+                .args(["--format=csv,noheader,nounits", "-lms", "100"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok(),
+        )
+    }
+
+    fn stop(self) -> Vec<CardSample> {
+        let Some(mut c) = self.0 else { return vec![] };
+        let _ = c.kill();
+        c.wait_with_output().map(|o| parse_card_samples(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    }
+}
+
+/// One traced run of the real CLI: its text, the witness's report, the cores of CPU other
+/// processes used while it ran, and the driver's samples of every card through it. `counts` is
+/// tune's own expert-use file, never the person's.
+fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(String, Value, f64, Vec<CardSample>), String> {
     let _ = std::fs::remove_file(out);
     let (busy0, own0, start) = (machine_busy_s(), children_cpu_s(), std::time::Instant::now());
+    let sampler = CardSampler::start();
     let o = Command::new(a.exe)
         .args(["run", "--trace", "--ignore-eos", "--prompt", a.prompt])
         .arg("--model")
@@ -256,6 +371,8 @@ fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(Stri
         .output()
         .map_err(|e| format!("cannot start {}: {e}", a.exe.display()))?;
     let wall_s = start.elapsed().as_secs_f64();
+    // Reaped before the CPU is read, so the sampler counts as tune's own CPU, not another's.
+    let cards = sampler.stop();
     let foreign = match (busy0, machine_busy_s()) {
         (Some(b0), Some(b1)) => foreign_cores(b1 - b0, children_cpu_s() - own0, wall_s),
         _ => 0.0,
@@ -266,7 +383,7 @@ fn traced_run(a: &Args, p: Placement, out: &Path, counts: &Path) -> Result<(Stri
         return Err(format!("exited {:?} {first}", o.status.code()));
     }
     let report: Value = serde_json::from_slice(&std::fs::read(out).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok((String::from_utf8_lossy(&o.stdout).into_owned(), report, foreign))
+    Ok((String::from_utf8_lossy(&o.stdout).into_owned(), report, foreign, cards))
 }
 
 fn num(v: &Value, k: &str) -> f64 {
@@ -306,6 +423,7 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
             first_run_tok_s: None,
             positions: vec![],
             foreign_cpu_cores: 0.0,
+            card: CardState::default(),
         })
         .collect();
     let mut firsts = vec![vec![]; n];
@@ -322,7 +440,7 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
                 continue;
             }
             match traced_run(a, m.placement, &tmp, &counts(i)) {
-                Ok((text, r, foreign)) => {
+                Ok((text, r, foreign, cards)) => {
                     m.foreign_cpu_cores = m.foreign_cpu_cores.max(foreign);
                     let reference = reference.get_or_insert_with(|| text.clone());
                     m.answer_matches_reference &= text == *reference;
@@ -336,11 +454,15 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
                     firsts[i].push(num(&r, "/timing/first_token_s"));
                     m.peak_vram_mib = m.peak_vram_mib.max(num(&r, "/vram/peak_process_bytes") / MIB);
                     m.ssd_mib_per_token = m.ssd_mib_per_token.max(num(&r, "/process/ssd_read_per_token_bytes") / MIB);
-                    for g in r.pointer("/vram/devices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64) {
+                    let devices: Vec<u64> = r.pointer("/vram/devices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+                    for &g in &devices {
                         if !m.gpus_used.contains(&g) {
                             m.gpus_used.push(g);
                             m.gpus_used.sort_unstable();
                         }
+                    }
+                    for s in cards.into_iter().filter(|s| devices.contains(&s.index)) {
+                        m.card.add(s);
                     }
                 }
                 Err(e) => {
@@ -410,6 +532,7 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
                 "ssd_mib_per_token": m.ssd_mib_per_token,
                 "answer_matches_reference": m.answer_matches_reference,
                 "host": {"foreign_cpu_cores": m.foreign_cpu_cores},
+                "card": if m.gpus_used.is_empty() { Value::Null } else { m.card.json() },
                 "verdict": v,
             })
         })
@@ -566,7 +689,27 @@ mod tests {
             first_run_tok_s: None,
             positions: vec![],
             foreign_cpu_cores: 0.0,
+            card: CardState::default(),
         }
+    }
+
+    #[test]
+    fn the_card_state_counts_only_a_busy_card() {
+        // nvidia-smi's own lines, as a 3060 printed them at rest and a 3090 under a power cap.
+        let s = parse_card_samples("0, 270, 2130, 0x0000000000000001\n1, 1695, 2100, 0x0000000000000004\nNo devices were found\n");
+        assert_eq!(s.len(), 2, "the line that is not a sample is skipped");
+        assert_eq!(s[1], CardSample { index: 1, sm_mhz: 1695.0, max_mhz: 2100.0, reasons: 0x4 });
+        assert_eq!(reason_names(0x4 | 0x80), ["sw_power_cap", "hw_thermal_slowdown"]);
+        let mut c = CardState::default();
+        for x in s {
+            c.add(x);
+        }
+        let j = c.json();
+        assert_eq!(j["samples"], 2);
+        assert_eq!(j["busy_samples"], 1);
+        assert_eq!(j["sm_clock_mhz"]["min"], 1695.0, "an idle card's clock is not a throttled one");
+        assert_eq!(j["throttle_reasons"], json!(["sw_power_cap"]));
+        assert!(CardState::default().json()["sm_clock_mhz"].is_null());
     }
 
     #[test]

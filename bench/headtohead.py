@@ -19,7 +19,7 @@ their server, and lemur, which starts a process per run, warms the page cache an
 
 Standard library only. Prints a markdown table and writes the raw runs as JSON with --out.
 """
-import argparse, fcntl, json, shlex, statistics, subprocess, tempfile, threading, time, urllib.request
+import argparse, fcntl, json, os, shlex, statistics, subprocess, tempfile, threading, time, urllib.request
 from pathlib import Path
 
 USER = "Write a long story about a lemur who learns to run a language model on an old computer."
@@ -36,8 +36,12 @@ def model_lock(model):
 
 
 def gpu_used_mib():
-    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True, check=True).stdout
+    """The used memory of the card the runtimes see: nvidia-smi ignores CUDA_VISIBLE_DEVICES, so name it."""
+    cmd = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+    dev = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if dev:
+        cmd += ["-i", dev.split(",")[0]]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     return int(out.split()[0])
 
 

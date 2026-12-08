@@ -807,8 +807,7 @@ impl Gpu {
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let runs = st.held.div_ceil(ATT_SPLIT) as i32;
         let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, next, am_v, am_i, .. } = st;
-        let (mut hv, mut sv, mut ev, mut yv) =
-            (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model], vec![0.0f32; c.d_model]);
+        let (mut hv, mut sv, mut ev) = (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model]);
         let mut cache = self.cache.lock().unwrap();
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
@@ -877,13 +876,7 @@ impl Gpu {
                             None => on_cpu.push((ex, w)),
                         }
                     }
-                    ev.fill(0.0);
-                    for (ex, w) in on_cpu {
-                        crate::qwen3::expert_ffn(file, m, ex, c.d_ff, &hv, &mut yv);
-                        for (o, y) in ev.iter_mut().zip(&yv) {
-                            *o += w * y;
-                        }
-                    }
+                    crate::qwen3::experts_ffn(file, m, c.d_ff, &hv, &on_cpu, &mut ev);
                     self.stream.memcpy_htod(&ev, h).map_err(e("upload experts"))?;
                     self.elementwise(&self.f.add, h, moe, d)?;
                 }

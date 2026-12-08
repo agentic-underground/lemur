@@ -131,6 +131,23 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     assert_eq!(cands[0]["gpus_used"], serde_json::json!([]), "the CPU reference used a GPU: {}", cands[0]);
     assert_eq!(w["gpus_used"], serde_json::json!([gpus - 1]), "the winner ran on card {card}: {w}");
 
+    // The card's state while each placement ran, read by sampling the driver beside the runs: the
+    // SM clock the card held against the most it can, and every throttle reason it reported. A
+    // placement on the CPU touched no card and says so.
+    assert!(cands[0]["card"].is_null(), "the CPU reference reports a card state: {}", cands[0]);
+    for c in cands.iter().filter(|c| c["gpus_used"].as_array().is_some_and(|g| !g.is_empty())) {
+        let max = n(c, "/card/sm_clock_max_mhz");
+        assert!(max > 0.0, "no SM clock ceiling: {c}");
+        assert!(n(c, "/card/samples") >= 1.0, "no sample of the card during the runs: {c}");
+        assert!(c["card"]["throttle_reasons"].is_array(), "no throttle reasons: {c}");
+        // An idle card drops its clock and says why; only samples of a busy card give the range.
+        assert!(!c["card"]["throttle_reasons"].as_array().unwrap().contains(&serde_json::json!("gpu_idle")), "idle counted as throttling: {c}");
+        if n(c, "/card/busy_samples") > 0.0 {
+            let (lo, hi) = (n(c, "/card/sm_clock_mhz/min"), n(c, "/card/sm_clock_mhz/max"));
+            assert!(lo > 0.0 && lo <= hi && hi <= max, "an SM clock outside the card's range: {c}");
+        }
+    }
+
     // Run it with no placement flags: the witness sees the winner's VRAM.
     let trace = dir.0.join("run.json");
     let out = Run::spawn(

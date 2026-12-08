@@ -123,6 +123,37 @@ python3 bench/headtohead.py --model Qwen3-30B-A3B-Q8_0.gguf --lemur target/relea
     --llama-server path/to/llama-server --llama-args '-ngl 999 --n-cpu-moe 34' --reps 5 --tokens 256
 ```
 
+## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
+
+Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at
+`e0a1f59`. The same harness and prompt as above, 256 tokens, five runs each after one untimed run.
+Two races in one session, one per lemur expert budget, each against llama.cpp at its fastest
+placement here:
+
+| race | runtime | placement | VRAM | decode tok/s, median of 5 | runs |
+|---|---|---|---|---|---|
+| 1 | lemur (`e0a1f59`) | `--vram 48 --vram-experts 16` | 17989 MiB | **80.9** | 81.0 · 79.7 · 79.2 · 80.9 · 80.9 |
+| 1 | llama.cpp (build `aa16847`) | no placement flags | 22772 MiB | 54.2 | 54.8 · 54.2 · 53.4 · 55.8 · 54.0 |
+| 2 | lemur (`e0a1f59`) | `--vram 48 --vram-experts 20` | 20997 MiB | **83.8** | 83.8 · 83.7 · 83.6 · 84.0 · 84.0 |
+| 2 | llama.cpp (build `aa16847`) | no placement flags | 22772 MiB | 54.6 | 54.6 · 54.8 · 53.9 · 54.2 · 55.3 |
+
+VRAM is measured as in the race above. llama.cpp, earlier in the same session, 128 tokens, two runs
+each:
+
+| llama.cpp placement | decode tok/s |
+|---|---|
+| `-ngl 999 --n-cpu-moe 20` | 41.7 |
+| `-ngl 999 --n-cpu-moe 18` | 46.0 |
+| `-ngl 999 --n-cpu-moe 17` | 49.1 |
+| `-ngl 999 --n-cpu-moe 16` | 49.6 |
+| `-ngl 999 --n-cpu-moe 14` | **53.9** |
+| `-ngl 999 --n-cpu-moe 12` | does not fit |
+| no placement flags: its default `--fit` | **53.9** |
+
+The two tied; the race used no flags, whose better run was 0.1 tok/s faster. Each runtime's ten
+texts across both races are byte-identical, and lemur's and llama.cpp's agree for their first 615
+characters. `lemur tune`'s run on this card the same day picked 20 GiB too; see [tune](tune.md).
+
 ## Qwen3-0.6B placements — story tests, `962bae4`, the desktop, 2026-12-08
 
 | placement | decode tok/s |
