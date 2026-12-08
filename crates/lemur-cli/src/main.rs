@@ -45,6 +45,9 @@ struct RunArgs {
     /// Feed the prompt as-is, without the chat template.
     #[arg(long)]
     raw: bool,
+    /// Keep generating through end-of-turn tokens: exactly --max-tokens come out. For measuring long runs.
+    #[arg(long)]
+    ignore_eos: bool,
     /// Witness the run with lemur-trace and print its report on stderr.
     #[arg(long)]
     trace: bool,
@@ -133,7 +136,7 @@ fn run(a: &RunArgs) -> ExitCode {
         let _ = out.flush();
     }
     let frames = a.frames;
-    let r = model.generate(&ids, a.max_tokens, |t| {
+    let r = model.generate(&ids, a.max_tokens, a.ignore_eos, |t| {
         let _ = out.write_all(t.as_bytes());
         if frames {
             let _ = out.write_all(&[lemur_trace::TOKEN]);
@@ -176,6 +179,9 @@ fn traced(a: &RunArgs) -> ExitCode {
         .args(["--ssd", &a.ssd.to_string()]);
     if a.raw {
         cmd.arg("--raw");
+    }
+    if a.ignore_eos {
+        cmd.arg("--ignore-eos");
     }
     let opts = lemur_trace::Options { model_file: Some(model), cold: a.cold };
     let report = match lemur_trace::witness(&mut cmd, &mut std::io::stdout(), &opts) {

@@ -1,0 +1,79 @@
+//! STORY — the user runs a long generation, on the CPU and with every layer in VRAM, and reads what
+//! each token of context costs in memory — measured by the kernel (RSS) and the driver (NVML) —
+//! beside the arithmetic: 2 · layers · kv_heads · head_dim · 4 bytes.
+
+use std::process::Command;
+use story::{lemur_bin, model, Run};
+
+const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
+
+fn traced(extra: &[&str], tokens: usize, tag: &str) -> serde_json::Value {
+    let out_file = std::env::temp_dir().join(format!("lemur-kv-{}-{tag}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-0.6b", "--raw", "--ignore-eos", "--trace"])
+            .args(["--prompt", "Once upon a time, in a forest at the edge of the world,"])
+            .args(["--max-tokens", &tokens.to_string()])
+            .args(extra)
+            .arg("--trace-out")
+            .arg(&out_file),
+    )
+    .wait();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "lemur {extra:?} exited {:?}\n{stderr}", out.status);
+    assert!(stderr.contains("per token of context"), "{tag}: no cache line in the report:\n{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&out_file);
+    assert_eq!(v.pointer("/tokens/generated").and_then(|x| x.as_u64()), Some(tokens as u64), "{tag}: {v}");
+    v
+}
+
+fn n(v: &serde_json::Value, k: &str) -> f64 {
+    v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"))
+}
+
+/// 2 · layers · kv_heads · head_dim · 4 — from the file's own metadata.
+fn kv_bytes_per_token(path: &std::path::Path) -> f64 {
+    let buf = std::fs::read(path).unwrap();
+    let g = lemur::gguf::parse(&buf).unwrap();
+    let u = |k: &str| g.get(k).and_then(|v| v.as_u64()).unwrap_or_else(|| panic!("no {k}")) as f64;
+    2.0 * u("qwen3.block_count") * u("qwen3.attention.head_count_kv") * u("qwen3.attention.key_length") * 4.0
+}
+
+#[test]
+fn a_person_reads_what_each_token_of_context_costs_and_where() {
+    let path = match model(MODEL_FILE) {
+        Ok(p) => p,
+        Err(skip) => return println!("{skip}"),
+    };
+    let per_tok = kv_bytes_per_token(&path);
+
+    // CPU: the cache is in RAM, so anonymous RSS grows by it, a page per layer per token. The
+    // kernel's RSS counters are batched per CPU; 500 tokens dilutes that below 10%.
+    let cpu = traced(&[], 500, "cpu");
+    let ram = n(&cpu, "/process/anon_growth_per_token_bytes");
+    assert!(ram >= 0.85 * per_tok && ram <= 1.15 * per_tok, "CPU: RSS grew {ram} per token, the cache is {per_tok}: {cpu}");
+
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — the VRAM half: no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    // All in VRAM: the cache is in VRAM, so NVML sees it grow, and RAM does not. It grows in
+    // 512-position chunks: from the first token (512 held) to the last (~1110 held) is ~600
+    // positions over ~1100 tokens, so the slope reads ~0.54 of the arithmetic. A cache reserved up
+    // front reads 0.
+    let gpu = traced(&["--vram", "28"], 1100, "gpu");
+    let vram = n(&gpu, "/vram/growth_per_token_bytes");
+    assert!(vram >= 0.45 * per_tok && vram <= 0.65 * per_tok, "VRAM grew {vram} per token, the cache is {per_tok}: {gpu}");
+    let ram_gpu = n(&gpu, "/process/anon_growth_per_token_bytes");
+    assert!(ram_gpu < 0.2 * per_tok, "with every layer in VRAM, RAM still grew {ram_gpu} per token: {gpu}");
+
+    println!(
+        "KV cache per token — arithmetic {:.1} KiB · CPU run, RAM {:.1} KiB · VRAM run, VRAM {:.1} KiB, RAM {:.1} KiB",
+        per_tok / 1024.0,
+        ram / 1024.0,
+        vram / 1024.0,
+        ram_gpu / 1024.0
+    );
+}

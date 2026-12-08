@@ -81,6 +81,23 @@ the bytes read per token while decoding, from `/proc/<pid>/io` at the first and 
 On this SATA SSD a layer left on disk costs about 16 MiB of reads per token, and decoding drops
 fifteenfold — about 310 MB/s of weights read on demand, through page faults.
 
+**What a token of context costs.** The KV cache is the tensor that grows while the model runs. For
+Qwen3-0.6B it is 2 · 28 layers · 8 KV heads · 128 dims · 4 bytes = **224 KiB per token**, in
+whichever tier holds the layers. `lemur-trace` reads the growth per token between the first and
+last token: anonymous RSS from `/proc/<pid>/status`, and VRAM from NVML. `--ignore-eos` keeps a run
+going for exactly `--max-tokens`:
+
+| placement | tokens | RAM per token | VRAM per token |
+|---|---|---|---|
+| CPU only | 500 | 213.0 KiB | — |
+| all 28 layers in VRAM | 1100 | 0.0 KiB | 119.4 KiB |
+
+On the CPU the cache fills a page per layer per token as it is written. In VRAM it grows 512
+positions at a time (2 MiB per layer for K, the same for V), so over 1100 tokens the cache went
+from 512 positions to 1105: 593 × 224 KiB ÷ 1099 tokens = 121 KiB. At 1100 tokens of context,
+all-in-VRAM decoding was 92 tok/s, against 178 for a short answer: attention over the cache is now
+the cost that grows.
+
 | crate | what it is |
 |---|---|
 | `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 forward pass on the CPU, and the same pass layer by layer on the GPU through `cudarc` — kernels compiled at run time by NVRTC, CUDA loaded dynamically |

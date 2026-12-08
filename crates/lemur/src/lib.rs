@@ -106,8 +106,9 @@ impl Model {
     }
 
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
-    /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted.
-    pub fn generate(&self, prompt_ids: &[u32], max_new: usize, mut emit: impl FnMut(&str)) -> Result<usize, String> {
+    /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted. With
+    /// `ignore_eos`, an end-of-turn token is fed back like any other, so exactly `max_new` come out.
+    pub fn generate(&self, prompt_ids: &[u32], max_new: usize, ignore_eos: bool, mut emit: impl FnMut(&str)) -> Result<usize, String> {
         let mut s = self.net.session(prompt_ids.len() + max_new);
         if let Some(g) = &self.gpu {
             g.begin(prompt_ids.len() + max_new)?;
@@ -121,7 +122,7 @@ impl Model {
         let mut n = 0;
         while n < max_new {
             let next = qwen3::argmax(&logits);
-            if self.tok.eos.contains(&next) {
+            if !ignore_eos && self.tok.eos.contains(&next) {
                 break;
             }
             emit(&text.push(&self.tok.token_bytes(next)));

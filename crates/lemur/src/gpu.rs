@@ -189,8 +189,15 @@ struct State {
     logits: CudaSlice<f32>,
     kc: Vec<CudaSlice<f32>>,
     vc: Vec<CudaSlice<f32>>,
+    /// Positions the caches hold room for now; grown a chunk at a time, never past `cap`.
+    held: usize,
     cap: usize,
 }
+
+/// The KV cache grows in chunks of this many positions — for Qwen3-0.6B, 2 MiB per layer for K
+/// and the same for V, the driver's allocation granule — so VRAM tracks the context rather than
+/// being reserved for the longest one up front.
+const KV_CHUNK: usize = 512;
 
 pub struct Gpu {
     stream: Arc<CudaStream>,
@@ -293,8 +300,9 @@ impl Gpu {
             g: z(c.d_ff)?,
             u: z(c.d_ff)?,
             logits: z(if self.head.is_some() { c.vocab } else { 1 })?,
-            kc: (0..self.layers.len()).map(|_| z(cap * kvd)).collect::<Result<_, _>>()?,
-            vc: (0..self.layers.len()).map(|_| z(cap * kvd)).collect::<Result<_, _>>()?,
+            kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
+            vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
+            held: KV_CHUNK.min(cap),
             cap,
         };
         *self.state.lock().unwrap() = Some(st);
@@ -340,6 +348,17 @@ impl Gpu {
         let shared = (pos + 1) * 4;
         if shared > 48 * 1024 {
             return Err(format!("GPU: attention over {} positions exceeds this kernel's shared memory", pos + 1));
+        }
+        if pos >= st.held {
+            let grown = (st.held + KV_CHUNK).min(st.cap);
+            for cache in [&mut st.kc, &mut st.vc] {
+                for c in cache.iter_mut() {
+                    let mut bigger = self.stream.alloc_zeros::<f32>(grown * kvd).map_err(e("grow KV cache"))?;
+                    self.stream.memcpy_dtod(&*c, &mut bigger.slice_mut(0..st.held * kvd)).map_err(e("copy KV cache"))?;
+                    *c = bigger;
+                }
+            }
+            st.held = grown;
         }
         let State { x: dx, h, q, k, v, att, g, u, logits, kc, vc, .. } = st;
         self.stream.memcpy_htod(x, dx).map_err(e("upload x"))?;

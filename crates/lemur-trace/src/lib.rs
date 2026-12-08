@@ -78,6 +78,9 @@ pub struct Process {
     /// read_bytes between the first and the last token frame, over the tokens between them: what
     /// one steady decode step costs in SSD reads. None with fewer than two tokens.
     pub ssd_read_per_token_bytes: Option<f64>,
+    /// RssAnon between the first and last token frame, per token: what a token of context costs
+    /// in RAM — the KV cache, when it lives there.
+    pub anon_growth_per_token_bytes: Option<f64>,
 }
 
 /// From two (read_bytes, tokens seen) readings: the bytes read per token between them.
@@ -88,8 +91,36 @@ pub fn per_token(first: Option<(u64, usize)>, last: Option<(u64, usize)>) -> Opt
     }
 }
 
+/// Like `per_token`, for a quantity that may also shrink: the signed change per token.
+pub fn slope(first: Option<(u64, usize)>, last: Option<(u64, usize)>) -> Option<f64> {
+    match (first, last) {
+        (Some((a, i)), Some((b, j))) if j > i => Some((b as f64 - a as f64) / (j - i) as f64),
+        _ => None,
+    }
+}
+
 fn io_now(pid: u32) -> Option<u64> {
     io_read_bytes(&std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?)
+}
+
+fn anon_now(pid: u32) -> Option<u64> {
+    status_field(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?, "RssAnon")
+}
+
+/// A reading taken at the first, and at the latest, stream chunk carrying a token frame.
+#[derive(Default)]
+struct FirstLast {
+    first: Option<(u64, usize)>,
+    last: Option<(u64, usize)>,
+}
+
+impl FirstLast {
+    fn note(&mut self, value: Option<u64>, tokens: usize) {
+        if let Some(v) = value {
+            self.first = self.first.or(Some((v, tokens)));
+            self.last = Some((v, tokens));
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Default, Clone)]
@@ -108,6 +139,9 @@ pub struct Vram {
     /// The most VRAM NVML reported for the process, over every GPU, at any reading.
     pub peak_process_bytes: u64,
     pub readings: usize,
+    /// NVML's figure between the first and last token frame, per token: what a token of context
+    /// costs in VRAM, at the allocator's granularity.
+    pub growth_per_token_bytes: Option<f64>,
 }
 
 /// NVML's per-process VRAM, summed over every device. The driver's account, not the runtime's.
@@ -254,21 +288,21 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
     }
     let cache_before = opts.model_file.as_ref().and_then(|p| page_cache_bytes(p).ok());
     // Opened before the clock starts: NVML's own start-up is not the run's.
-    let nvml = NvmlProbe::open();
+    let nvml = Arc::new(NvmlProbe::open());
     let t0 = Instant::now();
     let mut child = cmd.stdout(Stdio::piped()).process_group(0).spawn()?;
     let pid = child.id();
     let mut stdout = child.stdout.take().unwrap();
 
     let sample = Arc::new(Mutex::new(Sample::default()));
-    let vram = Arc::new(Mutex::new(nvml.as_ref().map(|_| Vram::default())));
+    let vram = Arc::new(Mutex::new(nvml.as_ref().as_ref().map(|_| Vram::default())));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sampler = {
-        let (sample, vram, done) = (sample.clone(), vram.clone(), done.clone());
+        let (sample, vram, done, nvml) = (sample.clone(), vram.clone(), done.clone(), nvml.clone());
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 take_sample(pid, &mut sample.lock().unwrap());
-                if let Some(probe) = &nvml {
+                if let Some(probe) = nvml.as_ref() {
                     let b = probe.process_bytes(pid);
                     if let Some(v) = vram.lock().unwrap().as_mut() {
                         v.peak_process_bytes = v.peak_process_bytes.max(b);
@@ -282,8 +316,10 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
 
     let mut ready = None;
     let mut tokens = Vec::new();
-    // (read_bytes, tokens seen) at the first and the latest chunk that carried a token frame
-    let (mut io_first, mut io_last) = (None, None);
+    // (reading, tokens seen) at the first and the latest chunk that carried a token frame
+    let (mut io, mut anon, mut vram_tok) = (FirstLast::default(), FirstLast::default(), FirstLast::default());
+    // NVML costs about a millisecond a call; at most one per 20 ms keeps the reader ahead of the pipe.
+    let mut nvml_at = Instant::now() - Duration::from_secs(1);
     let mut buf = [0u8; 4096];
     loop {
         let n = stdout.read(&mut buf)?;
@@ -301,10 +337,13 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             }
         }
         if tokens.len() > had {
-            if let Some(b) = io_now(pid) {
-                let r = Some((b, tokens.len()));
-                io_first = io_first.or(r);
-                io_last = r;
+            io.note(io_now(pid), tokens.len());
+            anon.note(anon_now(pid), tokens.len());
+            if let Some(probe) = nvml.as_ref() {
+                if nvml_at.elapsed() >= Duration::from_millis(20) {
+                    vram_tok.note(Some(probe.process_bytes(pid)), tokens.len());
+                    nvml_at = Instant::now();
+                }
             }
         }
         if tokens.len() % 8 == 1 {
@@ -347,9 +386,10 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             rss_anon_bytes: status_field(&s.status, "RssAnon").unwrap_or(0),
             rss_file_bytes: status_field(&s.status, "RssFile").unwrap_or(0),
             block_read_bytes: io_read_bytes(&s.io).unwrap_or(0),
-            ssd_read_per_token_bytes: per_token(io_first, io_last),
+            ssd_read_per_token_bytes: per_token(io.first, io.last),
+            anon_growth_per_token_bytes: slope(anon.first, anon.last),
         },
-        vram: vram_reading,
+        vram: vram_reading.map(|v| Vram { growth_per_token_bytes: slope(vram_tok.first, vram_tok.last), ..v }),
     })
 }
 
@@ -421,6 +461,16 @@ pub fn render(r: &Report) -> String {
         Some(b) => format!(" ssd      {} read from disk per token while decoding\n", mib(b as u64)),
         None => " ssd      per token: not measured (fewer than two token frames)\n".to_string(),
     };
+    let kib = |b: f64| format!("{:.1} KiB", b / 1024.0);
+    let vram_growth = r.vram.as_ref().and_then(|v| v.growth_per_token_bytes);
+    s += &match (r.process.anon_growth_per_token_bytes, vram_growth) {
+        (None, None) => " memory   per token of context: not measured (fewer than two token frames)\n".to_string(),
+        (a, v) => format!(
+            " memory   per token of context: RAM {} · VRAM {}\n",
+            a.map_or("—".into(), kib),
+            v.map_or("not witnessed".into(), kib)
+        ),
+    };
     s += &match &r.vram {
         Some(v) => format!(" vram     peak {} held by lemur, by NVML's account ({} readings)\n", mib(v.peak_process_bytes), v.readings),
         None => " vram     not witnessed — NVML could not be reached\n".to_string(),
@@ -448,6 +498,13 @@ mod tests {
         assert_eq!(per_token(Some((100, 1)), Some((700, 4))), Some(200.0));
         assert_eq!(per_token(Some((100, 3)), Some((100, 3))), None);
         assert_eq!(per_token(None, Some((1, 2))), None);
+    }
+
+    #[test]
+    fn slope_is_signed_and_per_token() {
+        assert_eq!(slope(Some((1000, 2)), Some((400, 5))), Some(-200.0));
+        assert_eq!(slope(Some((0, 1)), Some((900, 4))), Some(300.0));
+        assert_eq!(slope(Some((5, 3)), Some((9, 3))), None);
     }
 
     #[test]
