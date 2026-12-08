@@ -2,7 +2,7 @@
 <rect width="1292" height="396" fill="#0d0b26"/>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
 <text x="24" y="34" font-size="18" font-weight="700" fill="#ff3f7a" letter-spacing="1.5">LEMUR TUNE · Qwen3-30B-A3B-Q8_0.gguf</text>
-<text x="24" y="54" font-size="11" fill="#b9a7e8">GPU 0: RTX 3090 24 GB (of 2 in the machine) · 32 CPU threads · lemur e0363bd · 128 tokens × 3 runs each</text>
+<text x="24" y="54" font-size="11" fill="#b9a7e8">GPU 0: RTX 3090 24 GB (of 2 in the machine) · 32 CPU threads · lemur a299a93 · 128 tokens × 3 runs each, after a warm-up</text>
 <text x="24" y="80" font-size="10" fill="#8f7fc4">where each layer lived, then the head</text>
 <text x="592" y="80" font-size="10" fill="#8f7fc4">decode tok/s (median, and the spread of runs)</text>
 <text x="962" y="80" font-size="10" fill="#8f7fc4">peak VRAM · SSD per token · flags</text>
@@ -56,10 +56,10 @@
 <rect x="530" y="95" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="95" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="95" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="97" width="299.7" height="12" rx="2" fill="#ffb21a"/>
-<line x1="889.1" y1="103" x2="892.0" y2="103" stroke="#fff" stroke-width="1.5"/>
-<text x="897.7" y="107" font-size="11" fill="#ffb21a" font-weight="700">79.0</text>
-<path d="M758.2 93 l-4 -4 h8 z" fill="#5fd3ff"><title>first run, no counts yet: 43.8 tok/s</title></path>
+<rect x="592" y="97" width="293.5" height="12" rx="2" fill="#ffb21a"/>
+<line x1="885.4" y1="103" x2="892.0" y2="103" stroke="#fff" stroke-width="1.5"/>
+<text x="891.5" y="107" font-size="11" fill="#ffb21a" font-weight="700">79.3</text>
+<path d="M764.7 93 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 46.7 tok/s</title></path>
 <text x="962" y="107" font-size="11" fill="#b9a7e8">20898 MiB ·       — · --vram 48 --ssd 0 --vram-experts 20<tspan dx="12" fill="#ffb21a">★ kept</tspan></text>
 <rect x="24" y="125" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="35" y="125" width="9" height="16" rx="2" fill="#ff3f7a"/>
@@ -110,10 +110,10 @@
 <rect x="530" y="125" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="125" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="125" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="127" width="285.5" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="877.2" y1="133" x2="877.7" y2="133" stroke="#fff" stroke-width="1.5"/>
-<text x="883.5" y="137" font-size="11" fill="#b9a7e8">75.3</text>
-<path d="M752.1 123 l-4 -4 h8 z" fill="#5fd3ff"><title>first run, no counts yet: 42.2 tok/s</title></path>
+<rect x="592" y="127" width="271.1" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="862.3" y1="133" x2="864.8" y2="133" stroke="#fff" stroke-width="1.5"/>
+<text x="869.1" y="137" font-size="11" fill="#b9a7e8">73.2</text>
+<path d="M743.4 123 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 40.9 tok/s</title></path>
 <text x="962" y="137" font-size="11" fill="#b9a7e8">17954 MiB ·       — · --vram 48 --ssd 0 --vram-experts 16<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="155" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="35" y="155" width="9" height="16" rx="2" fill="#ff3f7a"/>
@@ -164,10 +164,10 @@
 <rect x="530" y="155" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="155" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="155" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="157" width="242.0" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="822.4" y1="163" x2="841.4" y2="163" stroke="#fff" stroke-width="1.5"/>
-<text x="840.0" y="167" font-size="11" fill="#b9a7e8">63.8</text>
-<path d="M746.9 153 l-4 -4 h8 z" fill="#5fd3ff"><title>first run, no counts yet: 40.8 tok/s</title></path>
+<rect x="592" y="157" width="235.1" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="821.2" y1="163" x2="837.5" y2="163" stroke="#fff" stroke-width="1.5"/>
+<text x="833.1" y="167" font-size="11" fill="#b9a7e8">63.5</text>
+<path d="M736.5 153 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 39.0 tok/s</title></path>
 <text x="962" y="167" font-size="11" fill="#b9a7e8">13858 MiB ·       — · --vram 48 --ssd 0 --vram-experts 12<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="185" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="35" y="185" width="9" height="16" rx="2" fill="#ff3f7a"/>
@@ -218,10 +218,10 @@
 <rect x="530" y="185" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="185" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="185" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="187" width="162.3" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="742.5" y1="193" x2="757.2" y2="193" stroke="#fff" stroke-width="1.5"/>
-<text x="760.3" y="197" font-size="11" fill="#b9a7e8">42.8</text>
-<path d="M692.4 183 l-4 -4 h8 z" fill="#5fd3ff"><title>first run, no counts yet: 26.5 tok/s</title></path>
+<rect x="592" y="187" width="151.8" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="737.1" y1="193" x2="747.8" y2="193" stroke="#fff" stroke-width="1.5"/>
+<text x="749.8" y="197" font-size="11" fill="#b9a7e8">41.0</text>
+<path d="M690.9 183 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 26.7 tok/s</title></path>
 <text x="962" y="197" font-size="11" fill="#b9a7e8">9762 MiB ·       — · --vram 48 --ssd 0 --vram-experts 8<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="215" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="35" y="215" width="9" height="16" rx="2" fill="#ff3f7a"/>
@@ -272,10 +272,10 @@
 <rect x="530" y="215" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="215" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="215" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="217" width="88.0" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="676.2" y1="223" x2="680.4" y2="223" stroke="#fff" stroke-width="1.5"/>
-<text x="686.0" y="227" font-size="11" fill="#b9a7e8">23.2</text>
-<path d="M653.3 213 l-4 -4 h8 z" fill="#5fd3ff"><title>first run, no counts yet: 16.2 tok/s</title></path>
+<rect x="592" y="217" width="83.4" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="675.2" y1="223" x2="677.2" y2="223" stroke="#fff" stroke-width="1.5"/>
+<text x="681.4" y="227" font-size="11" fill="#b9a7e8">22.5</text>
+<path d="M658.8 213 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 18.1 tok/s</title></path>
 <text x="962" y="227" font-size="11" fill="#b9a7e8">5666 MiB ·       — · --vram 48 --ssd 0 --vram-experts 4<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="245" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="35" y="245" width="9" height="16" rx="2" fill="#ff3f7a"/>
@@ -326,10 +326,10 @@
 <rect x="530" y="245" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="245" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="245" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="247" width="63.3" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="653.2" y1="253" x2="655.4" y2="253" stroke="#fff" stroke-width="1.5"/>
-<text x="661.3" y="257" font-size="11" fill="#b9a7e8">16.7</text>
-<path d="M648.6 243 l-4 -4 h8 z" fill="#5fd3ff"><title>first run, no counts yet: 14.9 tok/s</title></path>
+<rect x="592" y="247" width="62.5" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="653.2" y1="253" x2="654.5" y2="253" stroke="#fff" stroke-width="1.5"/>
+<text x="660.5" y="257" font-size="11" fill="#b9a7e8">16.9</text>
+<path d="M646.7 243 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 14.8 tok/s</title></path>
 <text x="962" y="257" font-size="11" fill="#b9a7e8">3618 MiB ·       — · --vram 48 --ssd 0 --vram-experts 2<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="275" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="35" y="275" width="9" height="16" rx="2" fill="#ff3f7a"/>
@@ -380,9 +380,10 @@
 <rect x="530" y="275" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="541" y="275" width="9" height="16" rx="2" fill="#ff3f7a"/>
 <rect x="558" y="275" width="14" height="16" rx="2" fill="#ff3f7a" stroke="#ffb21a"/>
-<rect x="592" y="277" width="40.3" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="632.1" y1="283" x2="632.4" y2="283" stroke="#fff" stroke-width="1.5"/>
-<text x="638.3" y="287" font-size="11" fill="#b9a7e8">10.6</text>
+<rect x="592" y="277" width="39.7" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="631.5" y1="283" x2="631.8" y2="283" stroke="#fff" stroke-width="1.5"/>
+<text x="637.7" y="287" font-size="11" fill="#b9a7e8">10.7</text>
+<path d="M631.2 273 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 10.6 tok/s</title></path>
 <text x="962" y="287" font-size="11" fill="#b9a7e8">1570 MiB ·       — · --vram 48 --ssd 0<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="305" width="9" height="16" rx="2" fill="#b02a7c"/>
 <rect x="35" y="305" width="9" height="16" rx="2" fill="#b02a7c"/>
@@ -433,13 +434,14 @@
 <rect x="530" y="305" width="9" height="16" rx="2" fill="#b02a7c"/>
 <rect x="541" y="305" width="9" height="16" rx="2" fill="#b02a7c"/>
 <rect x="558" y="305" width="14" height="16" rx="2" fill="#b02a7c" stroke="#ffb21a"/>
-<rect x="592" y="307" width="28.3" height="12" rx="2" fill="#b9a7e8"/>
-<line x1="620.3" y1="313" x2="622.9" y2="313" stroke="#fff" stroke-width="1.5"/>
-<text x="626.3" y="317" font-size="11" fill="#b9a7e8">7.5</text>
+<rect x="592" y="307" width="27.3" height="12" rx="2" fill="#b9a7e8"/>
+<line x1="619.3" y1="313" x2="619.4" y2="313" stroke="#fff" stroke-width="1.5"/>
+<text x="625.3" y="317" font-size="11" fill="#b9a7e8">7.4</text>
+<path d="M619.5 303 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"><title>warm-up run, not scored: 7.4 tok/s</title></path>
 <text x="962" y="317" font-size="11" fill="#b9a7e8">       — ·       — · --vram 0 --ssd 0<tspan dx="12" fill="#ffb21a"></tspan></text>
 <rect x="24" y="366" width="12" height="12" rx="2" fill="#ff3f7a"/><text x="42" y="376" font-size="11" fill="#b9a7e8">VRAM</text>
 <rect x="114" y="366" width="12" height="12" rx="2" fill="#b02a7c"/><text x="132" y="376" font-size="11" fill="#b9a7e8">RAM</text>
 <rect x="204" y="366" width="12" height="12" rx="2" fill="#5e2a8c"/><text x="222" y="376" font-size="11" fill="#b9a7e8">SSD</text>
-<path d="M596 358 l-4 -4 h8 z" fill="#5fd3ff"/><text x="604" y="358" font-size="11" fill="#8f7fc4">first run, no expert use counts yet · the bar: later runs, most-used experts preloaded</text>
+<path d="M596 358 l-4 -4 h8 z" fill="none" stroke="#5fd3ff" stroke-width="1.2"/><text x="604" y="358" font-size="11" fill="#8f7fc4">warm-up run, not scored — an expert cache starts it with no use counts, and its scored runs preload the most-used · the bar: the scored runs, each round in a rotated order</text>
 <text x="300" y="376" font-size="11" fill="#8f7fc4">every candidate gave the reference answer unless marked ✗ · peak VRAM from NVML · SSD from /proc/&lt;pid&gt;/io</text>
 </g></svg>

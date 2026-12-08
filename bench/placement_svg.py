@@ -21,6 +21,11 @@ def first_run(c):
     return (c.get("experts") or {}).get("first_run_tok_s")
 
 
+def warmup(c):
+    """The candidate's unscored warm-up run, in files that record one; None in older files."""
+    return c.get("warmup_tok_s")
+
+
 def gpu_line(machine, cands):
     """The cards the candidates were SEEN on (gpus_used, from NVML), never merely the cards present."""
     gpus = machine.get("gpus", [])
@@ -39,8 +44,9 @@ def main(path):
     d = json.load(open(path, encoding="utf-8"))
     cands = sorted(d["candidates"], key=lambda c: -c["decode_tok_s"]["median"])
     n_layers = max(len(c["layers"]) for c in cands)
-    top = max(max(c["decode_tok_s"]["runs"] + [first_run(c) or 0]) for c in cands)
-    moe = any(first_run(c) is not None for c in cands)
+    top = max(max(c["decode_tok_s"]["runs"] + [first_run(c) or 0, warmup(c) or 0]) for c in cands)
+    warm = any(warmup(c) is not None for c in cands)
+    moe = not warm and any(first_run(c) is not None for c in cands)
     fastest = d["candidates"][d["fastest"]] if d.get("fastest") is not None else None
 
     cell, gap = 9, 2
@@ -61,7 +67,8 @@ def main(path):
          f'<text x="24" y="54" font-size="11" fill="#b9a7e8">{escape(gpu_line(d["machine"], cands))} · '
          f'{d["machine"]["cpu_threads"]} CPU threads · lemur {escape(d["lemur_sha"])}'
          f'{" (unpublished code)" if d["lemur_sha"].endswith("-dirty") else ""} · '
-         f'{d["workload"]["decode_tokens"]} tokens × {d["workload"]["reps"]} runs each</text>',
+         f'{d["workload"]["decode_tokens"]} tokens × {d["workload"]["reps"]} runs each'
+         f'{", after a warm-up" if warm else ""}</text>',
          f'<text x="{x_strip}" y="80" font-size="10" fill="#8f7fc4">where each layer lived, then the head</text>',
          f'<text x="{x_bar}" y="80" font-size="10" fill="#8f7fc4">decode tok/s (median, and the spread of runs)</text>',
          f'<text x="{x_txt}" y="80" font-size="10" fill="#8f7fc4">peak VRAM · SSD per token · flags</text>']
@@ -83,7 +90,12 @@ def main(path):
         o.append(f'<line x1="{lo:.1f}" y1="{y + 11}" x2="{hi:.1f}" y2="{y + 11}" stroke="#fff" stroke-width="1.5"/>')
         o.append(f'<text x="{x_bar + w + 6:.1f}" y="{y + 15}" font-size="11" fill="{colour}"'
                  f'{" font-weight=\"700\"" if win else ""}>{med:.1f}</text>')
-        first = first_run(c)
+        wu = warmup(c)
+        first = None if warm else first_run(c)
+        if wu is not None:
+            wx = x_bar + bar_w * wu / top
+            o.append(f'<path d="M{wx:.1f} {y + 1} l-4 -4 h8 z" fill="none" stroke="{FIRST}" stroke-width="1.2">'
+                     f'<title>warm-up run, not scored: {wu:.1f} tok/s</title></path>')
         if first is not None:
             fx = x_bar + bar_w * first / top
             o.append(f'<path d="M{fx:.1f} {y + 1} l-4 -4 h8 z" fill="{FIRST}"><title>first run, no counts yet: '
@@ -106,6 +118,12 @@ def main(path):
         o.append(f'<path d="M{x_bar + 4} {ly - 8} l-4 -4 h8 z" fill="{FIRST}"/>'
                  f'<text x="{x_bar + 12}" y="{ly - 8}" font-size="11" fill="#8f7fc4">first run, no expert use counts '
                  f'yet · the bar: later runs, most-used experts preloaded</text>')
+    if warm:
+        note = (" — an expert cache starts it with no use counts, and its scored runs preload the most-used"
+                if any(first_run(c) is not None for c in cands) else "")
+        o.append(f'<path d="M{x_bar + 4} {ly - 8} l-4 -4 h8 z" fill="none" stroke="{FIRST}" stroke-width="1.2"/>'
+                 f'<text x="{x_bar + 12}" y="{ly - 8}" font-size="11" fill="#8f7fc4">warm-up run, not scored{note} · '
+                 f'the bar: the scored runs, each round in a rotated order</text>')
     struck = any(c["verdict"] not in ("ok", "winner") for c in cands)
     if not all(c["answer_matches_reference"] for c in cands):
         legend = "✗ marks a candidate that was disqualified"

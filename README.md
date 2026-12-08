@@ -111,9 +111,11 @@ $ lemur tune --model qwen3-0.6b              # add --vram-budget MIB to cap the 
 $ lemur run --model qwen3-0.6b --prompt "..." # no placement flags: it runs the winner
 ```
 
-`lemur tune` runs the model under each candidate placement, three times each, through the real
-CLI with `lemur-trace` watching. The first candidate, CPU only, is the reference, and a
-placement whose answer differs from it is disqualified, as is one over the VRAM budget. Of the
+`lemur tune` runs the model under each candidate placement through the real CLI with
+`lemur-trace` watching: once to warm up, unscored, then three scored rounds, each in a rotated order
+so no placement always runs first. The first candidate, CPU only, is the reference, and a
+placement whose answer differs from it is disqualified, as is one over the VRAM budget or one
+measured while other processes kept the machine busy. Of the
 rest, the winner is the placement holding the least VRAM whose best run reaches the slowest run of
 the fastest: as fast, within the noise between runs, but leaving more of the card free. It is
 written to `<model>.placement.json` beside the model, and the picture below is drawn from that file
@@ -131,7 +133,7 @@ On a mixture of experts, `lemur tune` also measures the expert budget: every lay
 with 0, 2, 4, then every 4 GiB of experts cached by use, each scored on runs that start with the
 most-used experts preloaded. `lemur run` then takes the winner's budget with no flags. On one
 RTX 3090, Qwen3-30B-A3B (31 GB) tuned to every layer and 20 GiB of experts on the card, at
-79.0 tok/s against 7.5 on the CPU alone. [tune](docs/tune.md) has its picture and the details.
+79.3 tok/s against 7.4 on the CPU alone. [tune](docs/tune.md) has its picture and the details.
 
 ## What it measures today
 

@@ -17,8 +17,10 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
    layers in VRAM; then the last quarter on the SSD, once with the rest on the CPU and once with
    half the layers in VRAM. For a 28-layer model that is seven placements.
 2. **Each is run for real.** Through the real `lemur` binary with [`lemur-trace`](trace.md)
-   watching: `--reps` times (default 3), `--max-tokens` tokens each (default 128), always the same
-   prompt.
+   watching, `--max-tokens` tokens each (default 128), always the same prompt, in rounds. A warm-up
+   round runs every placement once, the CPU reference first; it is kept as `warmup_tok_s` and never
+   scored. Then `--reps` scored rounds (default 3), each starting one placement later than the last,
+   so no placement is always the one that runs first.
 3. **Disqualified:** a placement that did not run (`failed`), one whose text differs from the CPU
    reference's (`wrong_answer`), one whose peak VRAM by NVML's account is over `--vram-budget`
    (`over_budget`), and one measured on a busy machine (`disturbed`). Around every run, tune reads
@@ -55,7 +57,8 @@ One JSON file holds everything needed to check the decision:
 Each candidate records:
 
 - `flags`, and `layers` (one tier per layer), and `head`.
-- `decode_tok_s` (the median and every run), `first_token_s` and `peak_vram_mib`.
+- `decode_tok_s` (the median, every scored run, and `positions`: each run's slot in its round),
+  `warmup_tok_s`, `first_token_s` and `peak_vram_mib`.
 - `ssd_mib_per_token`, `gpus_used` (from NVML), `answer_matches_reference` and `verdict`.
 - `host`: `foreign_cpu_cores`, the most CPU cores other processes used during any of its runs.
 
@@ -75,23 +78,24 @@ on the card, with each expert budget in turn: 0, 2 and 4 GiB, then every 4 GiB, 
 smallest of the VRAM budget, the card and the experts' own size. On one 24 GB card, the 30B's
 budgets run from 0 to 20 GiB.
 
-A budget that caches experts runs once from no use counts first, and that rate is kept as its
-`first_run_tok_s`. The runs after it start with the most-used experts preloaded, from the counts the
-first run left, and those runs are the ones scored. Tune keeps those counts in a file of its own and
-never writes your `<model>.experts.json`.
+A budget that caches experts starts its warm-up run with no use counts, and that rate is also kept
+as its `first_run_tok_s`. Its scored runs start with the most-used experts preloaded, from the
+counts the warm-up left. Tune keeps those counts in a file of its own for each placement and never
+writes your `<model>.experts.json`.
 
 Each candidate in the placement file then carries `experts`: `vram_gib` and `first_run_tok_s`. A
 `lemur run` with no placement flags takes the winner's expert budget as well as its layers, and an
 explicit `--vram-experts` still wins. `bench/placement_svg.py` marks each candidate's first run
-beside its bar:
+beside its bar, hollow where the file records it as a warm-up:
 
 <p align="center">
-  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 20 GiB of experts on the card kept at 79.0 tok/s, against 7.5 on the CPU alone" width="100%">
+  <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 20 GiB of experts on the card kept at 79.3 tok/s, against 7.4 on the CPU alone" width="100%">
 </p>
 
-Qwen3-30B-A3B Q8_0 (31 GB), `e0363bd`, one RTX 3090 24 GB of a two-card machine with 32 CPU
-threads, no `--vram-budget`, three runs of 128 tokens per candidate, 2026-12-08. All eight gave the
-CPU's answer. Every 4 GiB of experts the card holds buys speed, up to 20 GiB at 79.0 tok/s: ten
-times the CPU alone, and seven times every layer on the card with its experts left in RAM. The
-first run at 20 GiB, before any use counts existed, made 43.8 tok/s. This is one tuning run, and its
-numbers move a few percent from run to run.
+Qwen3-30B-A3B Q8_0 (31 GB), `a299a93`, one RTX 3090 24 GB of a two-card machine with 32 CPU
+threads, no `--vram-budget`, a warm-up and then three scored rounds of 128 tokens per candidate,
+2026-12-08. All eight gave the CPU's answer, and other processes used at most 0.83 CPU cores beside
+any run, so none was disturbed. Every step of experts the card holds buys speed, up to 20 GiB at
+79.3 tok/s: ten times the CPU alone, and seven times every layer on the card with its experts left
+in RAM. The warm-up at 20 GiB, before any use counts existed, made 46.7 tok/s. This is one tuning
+run, and its numbers move a few percent from run to run.

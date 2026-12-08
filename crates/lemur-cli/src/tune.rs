@@ -136,9 +136,11 @@ pub struct Measured {
     pub answer_matches_reference: bool,
     /// The GPUs, by NVML index, the witness saw the runs hold memory on.
     pub gpus_used: Vec<u64>,
-    /// With experts cached by use: the decode rate of the first run, which starts with no counts
-    /// and fills the cache as tokens choose experts. `rates` are the runs after it, preloaded.
+    /// The decode rate of the warm-up run, kept and never scored: the first time this placement ran,
+    /// with the model just loaded and, with experts cached by use, no counts yet to preload.
     pub first_run_tok_s: Option<f64>,
+    /// Where in its round each scored run was measured, beside `rates`.
+    pub positions: Vec<usize>,
     /// The most CPU, in cores, that other processes used while any of this candidate's runs was
     /// running: the machine's busy time from `/proc/stat` less the run's own.
     pub foreign_cpu_cores: f64,
@@ -273,16 +275,26 @@ fn num(v: &Value, k: &str) -> f64 {
 
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// Measure every candidate. The first is the CPU reference every other answer must match. A
-/// candidate caching experts runs once more first, from no counts: that is its first-run rate, and
-/// the counts it leaves preload the runs that are scored.
+/// Where candidate `i` of `n` runs in round `round`: round 0 is the warm-up, in the given order;
+/// each scored round starts one candidate later, so no candidate holds one slot in every round.
+pub fn slot(i: usize, round: usize, n: usize) -> usize {
+    (i + n - round % n) % n
+}
+
+/// Measure every candidate, in rounds. The warm-up round runs each once in the given order — the
+/// first is the CPU reference every other answer must match, and a candidate caching experts starts
+/// it with no counts and leaves the counts that preload its scored runs. Its rates are kept as
+/// first-run rates and never scored. Each scored round then rotates the order by one.
 pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
-    let tmp = std::env::temp_dir().join(format!("lemur-tune-{}.json", std::process::id()));
-    let counts = std::env::temp_dir().join(format!("lemur-tune-{}.experts.json", std::process::id()));
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir().join(format!("lemur-tune-{pid}.json"));
+    let counts = |i: usize| std::env::temp_dir().join(format!("lemur-tune-{pid}-{i}.experts.json"));
+    let n = a.candidates.len();
     let mut reference: Option<String> = None;
-    let mut out = Vec::new();
-    for &p in &a.candidates {
-        let mut m = Measured {
+    let mut ms: Vec<Measured> = a
+        .candidates
+        .iter()
+        .map(|&p| Measured {
             placement: p,
             ran: true,
             rates: vec![],
@@ -292,51 +304,66 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
             answer_matches_reference: true,
             gpus_used: vec![],
             first_run_tok_s: None,
+            positions: vec![],
             foreign_cpu_cores: 0.0,
-        };
-        let _ = std::fs::remove_file(&counts);
-        let first = usize::from(p.experts_gib > 0);
-        let mut firsts = vec![];
-        for rep in 0..a.reps.max(1) + first {
-            match traced_run(a, p, &tmp, &counts) {
+        })
+        .collect();
+    let mut firsts = vec![vec![]; n];
+    for i in 0..n {
+        let _ = std::fs::remove_file(counts(i));
+    }
+    let rounds = a.reps.max(1);
+    for round in 0..=rounds {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| slot(i, round, n));
+        for (pos, i) in order.into_iter().enumerate() {
+            let m = &mut ms[i];
+            if !m.ran {
+                continue;
+            }
+            match traced_run(a, m.placement, &tmp, &counts(i)) {
                 Ok((text, r, foreign)) => {
                     m.foreign_cpu_cores = m.foreign_cpu_cores.max(foreign);
                     let reference = reference.get_or_insert_with(|| text.clone());
                     m.answer_matches_reference &= text == *reference;
                     let rate = num(&r, "/tokens/decode_tokens_per_s");
-                    if rep < first {
+                    if round == 0 {
                         m.first_run_tok_s = Some(rate);
                     } else {
                         m.rates.push(rate);
+                        m.positions.push(pos);
                     }
-                    firsts.push(num(&r, "/timing/first_token_s"));
+                    firsts[i].push(num(&r, "/timing/first_token_s"));
                     m.peak_vram_mib = m.peak_vram_mib.max(num(&r, "/vram/peak_process_bytes") / MIB);
                     m.ssd_mib_per_token = m.ssd_mib_per_token.max(num(&r, "/process/ssd_read_per_token_bytes") / MIB);
-                    for i in r.pointer("/vram/devices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64) {
-                        if !m.gpus_used.contains(&i) {
-                            m.gpus_used.push(i);
+                    for g in r.pointer("/vram/devices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64) {
+                        if !m.gpus_used.contains(&g) {
+                            m.gpus_used.push(g);
                             m.gpus_used.sort_unstable();
                         }
                     }
                 }
                 Err(e) => {
-                    log(&format!("  {:<36} {e}", p.flags()));
+                    log(&format!("  {:<36} {e}", m.placement.flags()));
                     m.ran = false;
-                    break;
                 }
             }
         }
-        m.first_token_s = median(&firsts);
+        log(&if round == 0 { "  warm-up round done".to_string() } else { format!("  round {round} of {rounds} done") });
+    }
+    for (m, f) in ms.iter_mut().zip(&firsts) {
+        m.first_token_s = median(f);
         if m.ran {
-            let first = m.first_run_tok_s.map_or(String::new(), |r| format!("  (first run {r:.1})"));
+            let first = m.first_run_tok_s.map_or(String::new(), |r| format!("  (warm-up {r:.1})"));
             let busy = if m.foreign_cpu_cores > DISTURBED_CORES { format!("  (busy: others used {:.1} cores)", m.foreign_cpu_cores) } else { String::new() };
-            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}{busy}", p.flags(), median(&m.rates), m.peak_vram_mib));
+            log(&format!("  {:<36} {:>8.1} tok/s  {:>7.0} MiB VRAM{first}{busy}", m.placement.flags(), median(&m.rates), m.peak_vram_mib));
         }
-        out.push(m);
     }
     let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(&counts);
-    out
+    for i in 0..n {
+        let _ = std::fs::remove_file(counts(i));
+    }
+    ms
 }
 
 /// The machine, as far as a placement depends on it. No hostname.
@@ -374,7 +401,8 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
                 "layers": layers,
                 "head": if m.placement.vram == n_layer { "vram" } else { "ram" },
                 "experts": if a.moe { json!({"vram_gib": m.placement.experts_gib, "first_run_tok_s": m.first_run_tok_s}) } else { Value::Null },
-                "decode_tok_s": {"median": median(&m.rates), "runs": m.rates},
+                "decode_tok_s": {"median": median(&m.rates), "runs": m.rates, "positions": m.positions},
+                "warmup_tok_s": m.first_run_tok_s,
                 "first_token_s": m.first_token_s,
                 "peak_vram_mib": m.peak_vram_mib,
                 "vram_source": "nvml",
@@ -536,7 +564,27 @@ mod tests {
             answer_matches_reference: same,
             gpus_used: vec![],
             first_run_tok_s: None,
+            positions: vec![],
             foreign_cpu_cores: 0.0,
+        }
+    }
+
+    #[test]
+    fn each_scored_round_starts_one_candidate_later() {
+        let n = 7;
+        let order = |round| {
+            let mut o: Vec<usize> = (0..n).collect();
+            o.sort_by_key(|&i| slot(i, round, n));
+            o
+        };
+        assert_eq!(order(0), [0, 1, 2, 3, 4, 5, 6], "the warm-up keeps the given order: the CPU reference first");
+        assert_eq!(order(1), [1, 2, 3, 4, 5, 6, 0]);
+        assert_eq!(order(2), [2, 3, 4, 5, 6, 0, 1]);
+        // Over n scored rounds every candidate takes every slot once.
+        for i in 0..n {
+            let mut seen: Vec<usize> = (1..=n).map(|r| slot(i, r, n)).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n).collect::<Vec<_>>(), "candidate {i}");
         }
     }
 

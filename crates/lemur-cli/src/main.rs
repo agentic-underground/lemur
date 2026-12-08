@@ -41,7 +41,8 @@ struct TuneArgs {
     /// Tokens decoded per measurement (end-of-turn is ignored, so exactly this many).
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
-    /// Measurements per placement; the median decode rate ranks them.
+    /// Scored measurements per placement, after one unscored warm-up each; the median decode rate
+    /// ranks them. Each round measures the placements in an order rotated by one.
     #[arg(long, default_value_t = 3)]
     reps: usize,
     /// The prompt every placement answers.
@@ -200,7 +201,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         candidates,
         moe: experts.is_some(),
     };
-    eprintln!("lemur tune: {} placements × {} runs of {} tokens", args.candidates.len(), a.reps.max(1), a.max_tokens);
+    eprintln!("lemur tune: {} placements × (1 warm-up + {} rounds) of {} tokens", args.candidates.len(), a.reps.max(1), a.max_tokens);
     let ms = tune::measure(&args, &mut |l| eprintln!("{l}"));
     let (doc, winner) = tune::document(&args, prompt_tokens, n_layer, &ms);
     print!("{}", tune::table(&doc));

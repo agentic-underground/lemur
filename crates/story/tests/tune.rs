@@ -65,7 +65,7 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
         Command::new(lemur_bin())
             .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
             .env("CUDA_VISIBLE_DEVICES", &card)
-            .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "32", "--reps", "1"])
+            .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "32", "--reps", "2"])
             .args(["--vram-budget", &BUDGET_MIB.to_string()])
             .arg("--out")
             .arg(&placement),
@@ -98,8 +98,21 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     for c in cands {
         let layers = c["layers"].as_array().expect("layers");
         assert_eq!(layers.len(), LAYERS, "a candidate does not place every layer: {c}");
-        assert!(c["decode_tok_s"]["runs"].as_array().is_some_and(|r| !r.is_empty()), "no reps kept: {c}");
+        assert_eq!(runs(c).len(), 2, "two scored rounds: {c}");
+        // Every candidate ran once first, cold, and that run is kept but not scored.
+        assert!(n(c, "/warmup_tok_s") > 0.0, "no warm-up kept: {c}");
     }
+    // Each scored round starts one candidate later, so nobody holds one slot in every round, and the
+    // CPU row, first in the warm-up, is never first when it counts.
+    let positions = |c: &serde_json::Value| -> Vec<u64> {
+        c["decode_tok_s"]["positions"].as_array().unwrap_or_else(|| panic!("no positions: {c}")).iter().map(|x| x.as_u64().unwrap()).collect()
+    };
+    for c in cands {
+        let p = positions(c);
+        assert_eq!(p.len(), 2, "a position per scored run: {c}");
+        assert_ne!(p[0], p[1], "measured in the same slot every round: {c}");
+    }
+    assert!(!positions(&cands[0]).contains(&0), "the CPU row was measured first in a scored round: {}", cands[0]);
 
     // All layers in VRAM cannot fit 700 MiB, and the table says so rather than hiding it.
     let all = cands.iter().find(|c| c["layers"].as_array().unwrap().iter().all(|l| l == "vram")).expect("an all-VRAM candidate");
