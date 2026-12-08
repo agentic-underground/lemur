@@ -131,6 +131,14 @@ and `-ngl 999 --n-cpu-moe 14` tied on shorter runs (53.9 each); 16, 17, 18 and 2
 46.0 and 41.7, and 12 does not fit. Each runtime's five runs are identical, and the two texts
 are the same for their first 615 characters.
 
+20 GiB of experts is also what `lemur tune` picks on this card by itself. At `ed1d3b1`, with the
+whole card free, on tune's own 20-token prompt and 256 tokens, three scored rounds, it ranked
+twelve placements and kept this one: 81.8 tok/s (82.1 · 81.8 · 79.6) in 22082 MiB, over 16 GiB of
+experts at 74.8, 12 GiB at 70.5 and 8 GiB at 54.9. Every run at 20 GiB beat every run at 16.
+Every layer on the card with the experts in RAM made 20.8 to 21.4, and the CPU alone 14.3, at
+every thread count tried. Those rates are tune's clock and prompt, so compare them with each
+other, not with the race.
+
 On the GPU, lemur went from 178.2 tok/s (`407fed4`) to 372.2 in this table. It got there through a
 faster Q8_0 matvec whose every load is contiguous across the warp, the whole forward pass replayed
 every token as one CUDA graph, and attention split into shorter runs of the context. Fewer launches
