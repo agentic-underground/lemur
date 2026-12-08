@@ -39,6 +39,9 @@ struct RunArgs {
     /// Put the first N layers' weights in VRAM (all of them also moves the output head). 0 = CPU only.
     #[arg(long, default_value_t = 0, value_name = "N")]
     vram: usize,
+    /// With a MoE model in VRAM, copy experts to VRAM as tokens first choose them, up to this many GiB.
+    #[arg(long, default_value_t = 0.0, value_name = "GIB")]
+    vram_experts: f64,
     /// Leave the last N layers' weights on the SSD: released from RAM after every token. 0 = none.
     #[arg(long, default_value_t = 0, value_name = "N")]
     ssd: usize,
@@ -128,6 +131,10 @@ fn run(a: &RunArgs) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
     }
+    if let Err(e) = model.cache_experts_in_vram((a.vram_experts * f64::from(1u32 << 30)) as u64) {
+        eprintln!("lemur: {e}");
+        return ExitCode::from(EXIT_BAD_PLACEMENT);
+    }
     let text = if a.raw { a.prompt.clone() } else { lemur::chat_prompt(&a.prompt) };
     let ids = model.tok.encode(&text);
     let mut out = std::io::stdout().lock();
@@ -176,6 +183,7 @@ fn traced(a: &RunArgs) -> ExitCode {
         .arg(&model)
         .args(["--max-tokens", &a.max_tokens.to_string()])
         .args(["--vram", &a.vram.to_string()])
+        .args(["--vram-experts", &a.vram_experts.to_string()])
         .args(["--ssd", &a.ssd.to_string()]);
     if a.raw {
         cmd.arg("--raw");

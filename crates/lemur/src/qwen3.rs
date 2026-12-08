@@ -220,12 +220,7 @@ impl Qwen3 {
         // The GPU layers come first and run whole on the device.
         let on_gpu = gpu.map_or(0, Gpu::n_layers);
         if let Some(g) = gpu.filter(|_| on_gpu > 0) {
-            let mut experts = |li: usize, h: &[f32], score: &mut [f32], out: &mut [f32]| {
-                if let Ffn::Moe(m) = &self.layers[li].ffn {
-                    moe_ffn(file, m, c.d_ff, h, score, out);
-                }
-            };
-            if let Some(logits) = g.forward(&mut x, pos, &mut experts)? {
+            if let Some(logits) = g.forward(&mut x, pos, self, file)? {
                 s.pos += 1;
                 return Ok(logits);
             }
@@ -314,19 +309,25 @@ impl Qwen3 {
 /// experts' SwiGLU on `h`, and write their weighted sum to `out`.
 pub(crate) fn moe_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], score: &mut [f32], out: &mut [f32]) {
     out.fill(0.0);
-    let (mut g, mut up, mut y) = (vec![0.0f32; d_ff], vec![0.0f32; d_ff], vec![0.0f32; out.len()]);
+    let mut y = vec![0.0f32; out.len()];
     for (e, w) in route(score, m.used) {
-        let [gm, um, dm] = m.expert(e);
-        matvec(file, gm, h, &mut g);
-        matvec(file, um, h, &mut up);
-        for (a, b) in g.iter_mut().zip(&up) {
-            *a = *a / (1.0 + (-*a).exp()) * b;
-        }
-        matvec(file, dm, &g, &mut y);
+        expert_ffn(file, m, e, d_ff, h, &mut y);
         for (o, v) in out.iter_mut().zip(&y) {
             *o += w * v;
         }
     }
+}
+
+/// Expert `e`'s SwiGLU on `h`, unweighted, into `y`.
+pub(crate) fn expert_ffn(file: &[u8], m: &Moe, e: usize, d_ff: usize, h: &[f32], y: &mut [f32]) {
+    let (mut g, mut up) = (vec![0.0f32; d_ff], vec![0.0f32; d_ff]);
+    let [gm, um, dm] = m.expert(e);
+    matvec(file, gm, h, &mut g);
+    matvec(file, um, h, &mut up);
+    for (a, b) in g.iter_mut().zip(&up) {
+        *a = *a / (1.0 + (-*a).exp()) * b;
+    }
+    matvec(file, dm, &g, y);
 }
 
 pub(crate) fn vec_of(file: &[u8], m: Mat) -> Vec<f32> {

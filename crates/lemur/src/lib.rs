@@ -70,6 +70,20 @@ impl Model {
         Ok(b)
     }
 
+    /// Give a MoE model's experts up to `bytes` of VRAM, each copied there the first time a token
+    /// chooses it. Needs the MoE layers placed with `place_in_vram`; `0` is no expert cache.
+    pub fn cache_experts_in_vram(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.net.moe_layers().is_empty() {
+            return Err("--vram-experts: this model has no experts".into());
+        }
+        let g = self.gpu.as_ref().ok_or("--vram-experts needs the MoE layers in VRAM: give --vram")?;
+        g.cache_experts(bytes);
+        Ok(())
+    }
+
     /// Where each expert lives in the file, from its tensor table: per MoE layer, per expert, the
     /// byte ranges of its gate, up and down matrices; and how many experts each token uses. None for
     /// a dense model.

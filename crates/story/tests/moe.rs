@@ -14,12 +14,13 @@ fn exclusive() -> std::fs::File {
     model_lock(MODEL_FILE)
 }
 
-fn warm(extra: &[&str], tag: &str) -> (serde_json::Value, String) {
+fn warm(extra: &[&str], tokens: usize, tag: &str) -> (serde_json::Value, String) {
     let out_file = std::env::temp_dir().join(format!("lemur-moe-{}-{tag}.json", std::process::id()));
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
         Command::new(lemur_bin())
-            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--max-tokens", "32", "--trace"])
+            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--trace"])
+            .args(["--max-tokens", &tokens.to_string()])
             .args(["--prompt", "The three primary colours are"])
             .args(extra)
             .arg("--trace-out")
@@ -42,8 +43,8 @@ fn a_person_splits_a_moe_qwen_between_vram_and_ram() {
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
-    let (cpu, cpu_text) = warm(&[], "cpu");
-    let (split, split_text) = warm(&["--vram", "48"], "split");
+    let (cpu, cpu_text) = warm(&[], 32, "cpu");
+    let (split, split_text) = warm(&["--vram", "48"], 32, "split");
     assert_eq!(split_text, cpu_text, "the split answered differently from the CPU");
 
     // Every layer's attention (Q, K, V, O ≈ 20 MB at Q8_0) and router (1 MB, F32), times 48, plus the
@@ -56,6 +57,32 @@ fn a_person_splits_a_moe_qwen_between_vram_and_ram() {
     println!("MoE split — CPU {rc:.1} tok/s · attention, router and head in VRAM {rs:.1} tok/s · {vram:.0} MiB VRAM");
     // With the AVX2 CPU path, warm: CPU 10.1-10.2 tok/s, split 13.0-13.3 — 1.29-1.30x.
     assert!(rs >= 1.15 * rc, "the split decoded at {rs} tok/s, the CPU at {rc}");
+}
+
+#[test]
+fn a_person_gives_the_card_to_the_experts_a_run_uses() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let (split, split_text) = warm(&["--vram", "48"], 128, "split128");
+    let (cache, cache_text) = warm(&["--vram", "48", "--vram-experts", "8"], 128, "cache");
+    assert_eq!(cache_text, split_text, "with experts in VRAM the text changed");
+
+    // The split holds ~1418 MiB; up to 8 GiB of experts join it as they are first used. A cache that
+    // never filled reads like the split, and one past its budget reads over 1418 + 8192 + slack.
+    let mib = |v: &serde_json::Value| v.pointer("/vram/peak_process_bytes").and_then(|x| x.as_f64()).expect("NVML") / f64::from(1 << 20);
+    let (vs, vc) = (mib(&split), mib(&cache));
+    assert!(vc >= vs + 2048.0 && vc <= vs + 8192.0 + 512.0, "NVML: split {vs} MiB, with the expert cache {vc} MiB");
+
+    let n = |v: &serde_json::Value| v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap();
+    let (rs, rc) = (n(&split), n(&cache));
+    println!("MoE expert cache — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts in VRAM {rc:.1} tok/s, {vc:.0} MiB");
+    assert!(rc >= 1.2 * rs, "the expert cache decoded at {rc} tok/s, the split at {rs}");
 }
 
 #[test]

@@ -3,14 +3,16 @@
 //! in and once on the way out (or, with every layer and the head placed, only the logits come back).
 //!
 //! A mixture-of-experts layer splits: attention, norms and the router run here, and its experts —
-//! too many for the card — run on the CPU from RAM, handed the normed hidden state and the router's
-//! scores, handing back the experts' weighted sum.
+//! too many for the card — run on the CPU from RAM. Given an expert budget, an expert is copied to
+//! VRAM the first time a token chooses it, until the budget is spent, and runs here from then on;
+//! the CPU's share overlaps the GPU's.
 //!
 //! The arithmetic mirrors `qwen3.rs` operation for operation; the CPU path is its reference.
 
 use crate::gguf::DType;
 use crate::qwen3::{Config, Mat, Qwen3};
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const KERNELS: &str = r#"
@@ -188,7 +190,20 @@ extern "C" __global__ void add(float* x, const float* h, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += h[i];
 }
+
+extern "C" __global__ void axpy(float* y, const float* x, float a, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += a * x[i];
+}
 "#;
+
+fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, String> {
+    if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
+        return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
+    }
+    let w = stream.clone_htod(&file[m.offset..m.offset + m.bytes()]).map_err(e("copy weights"))?;
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32 })
+}
 
 fn e(what: &'static str) -> impl Fn(cudarc::driver::DriverError) -> String {
     move |err| format!("GPU: {what}: {err}")
@@ -234,6 +249,15 @@ struct Kernels {
     attn_combine: CudaFunction,
     swiglu: CudaFunction,
     add: CudaFunction,
+    axpy: CudaFunction,
+}
+
+/// Experts copied to VRAM on first use, keyed by (layer, expert), until `budget` bytes are held.
+#[derive(Default)]
+struct ExpertCache {
+    budget: u64,
+    held: u64,
+    mats: HashMap<(usize, usize), [DevMat; 3]>,
 }
 
 /// Activations and the KV cache, in VRAM. Reallocated by `begin` for each sequence.
@@ -249,6 +273,9 @@ struct State {
     logits: CudaSlice<f32>,
     /// The router's score for every expert, for a MoE layer.
     scores: CudaSlice<f32>,
+    /// One VRAM expert's output, and the VRAM experts' weighted sum.
+    ey: CudaSlice<f32>,
+    moe: CudaSlice<f32>,
     /// Split-K partials: per query head and run of ATT_SPLIT positions, (max, sum, hd floats).
     part: CudaSlice<f32>,
     kc: Vec<CudaSlice<f32>>,
@@ -275,6 +302,7 @@ pub struct Gpu {
     /// Experts per MoE layer; 0 for a dense model.
     experts: usize,
     state: Mutex<Option<State>>,
+    cache: Mutex<ExpertCache>,
     /// Weight bytes copied to VRAM (matrices and norms).
     pub placed_bytes: u64,
 }
@@ -303,16 +331,12 @@ impl Gpu {
             attn_combine: k("attn_combine")?,
             swiglu: k("swiglu")?,
             add: k("add")?,
+            axpy: k("axpy")?,
         };
         let mut placed = 0u64;
         let mut mat = |m: Mat| -> Result<DevMat, String> {
-            if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
-                return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
-            }
-            let bytes = &file[m.offset..m.offset + m.bytes()];
-            placed += bytes.len() as u64;
-            let w = stream.clone_htod(bytes).map_err(e("copy weights"))?;
-            Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32 })
+            placed += m.bytes() as u64;
+            dev_mat(&stream, file, m)
         };
         let mut layers = Vec::with_capacity(n);
         let mut norms = Vec::new();
@@ -356,7 +380,13 @@ impl Gpu {
         };
         stream.synchronize().map_err(e("sync"))?;
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
-        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), placed_bytes: placed })
+        let cache = Mutex::new(ExpertCache::default());
+        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed })
+    }
+
+    /// Give MoE experts up to `bytes` of VRAM, filled as tokens first choose them.
+    pub fn cache_experts(&self, bytes: u64) {
+        self.cache.lock().unwrap().budget = bytes;
     }
 
     pub fn n_layers(&self) -> usize {
@@ -379,6 +409,8 @@ impl Gpu {
             u: z(c.d_ff)?,
             logits: z(if self.head.is_some() { c.vocab } else { 1 })?,
             scores: z(self.experts)?,
+            ey: z(c.d_model)?,
+            moe: z(c.d_model)?,
             part: z(c.n_head * cap.div_ceil(ATT_SPLIT) * (c.head_dim + 2))?,
             kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
@@ -415,14 +447,9 @@ impl Gpu {
     }
 
     /// Run the placed layers on `x` at position `pos`. With the head placed, returns the logits;
-    /// otherwise writes the hidden state back into `x` and returns None. A MoE layer calls
-    /// `experts(layer, normed hidden state, router scores, out)` for the experts' weighted sum.
-    pub fn forward(
-        &self,
-        x: &mut [f32],
-        pos: usize,
-        experts: &mut dyn FnMut(usize, &[f32], &mut [f32], &mut [f32]),
-    ) -> Result<Option<Vec<f32>>, String> {
+    /// otherwise writes the hidden state back into `x` and returns None. A MoE layer's experts run
+    /// here when cached in VRAM, and on the CPU from `file` otherwise.
+    pub fn forward(&self, x: &mut [f32], pos: usize, net: &Qwen3, file: &[u8]) -> Result<Option<Vec<f32>>, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let kvd = c.n_kv * c.head_dim;
@@ -442,8 +469,10 @@ impl Gpu {
             }
             st.held = grown;
         }
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, part, kc, vc, .. } = st;
-        let (mut hv, mut sv, mut ev) = (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model]);
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, .. } = st;
+        let (mut hv, mut sv, mut ev, mut yv) =
+            (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model], vec![0.0f32; c.d_model]);
+        let mut cache = self.cache.lock().unwrap();
         self.stream.memcpy_htod(x, dx).map_err(e("upload x"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let p = pos as i32;
@@ -487,12 +516,50 @@ impl Gpu {
                     self.matvec(down, g, h)?;
                 }
                 DevFfn::Moe { router } => {
+                    let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else {
+                        return Err(format!("GPU: layer {li} was placed as MoE and the model's is dense"));
+                    };
                     self.matvec(router, h, scores)?;
                     self.stream.memcpy_dtoh(&*h, &mut hv).map_err(e("download h"))?;
                     self.stream.memcpy_dtoh(&*scores, &mut sv).map_err(e("download scores"))?;
                     self.stream.synchronize().map_err(e("sync"))?;
-                    experts(li, &hv, &mut sv, &mut ev);
+                    // The VRAM experts are queued first, so the CPU's run while the GPU works.
+                    self.stream.memset_zeros(&mut *moe).map_err(e("zero experts"))?;
+                    let mut on_cpu = Vec::new();
+                    for (ex, w) in crate::qwen3::route(&mut sv, m.used) {
+                        if !cache.mats.contains_key(&(li, ex)) {
+                            let mats = m.expert(ex);
+                            let bytes: u64 = mats.iter().map(|x| x.bytes() as u64).sum();
+                            if cache.held + bytes <= cache.budget {
+                                let [a, b, cc] = mats.map(|x| dev_mat(&self.stream, file, x));
+                                cache.mats.insert((li, ex), [a?, b?, cc?]);
+                                cache.held += bytes;
+                            }
+                        }
+                        match cache.mats.get(&(li, ex)) {
+                            Some([gm, um, dm]) => {
+                                self.matvec(gm, h, g)?;
+                                self.matvec(um, h, u)?;
+                                self.elementwise(&self.f.swiglu, g, u, dff)?;
+                                self.matvec(dm, g, ey)?;
+                                let cfg = LaunchConfig { grid_dim: ((d as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                                let mut b = self.stream.launch_builder(&self.f.axpy);
+                                b.arg(&mut *moe).arg(&*ey).arg(&w).arg(&d);
+                                // SAFETY: moe and ey each hold d floats.
+                                unsafe { b.launch(cfg) }.map_err(e("axpy"))?;
+                            }
+                            None => on_cpu.push((ex, w)),
+                        }
+                    }
+                    ev.fill(0.0);
+                    for (ex, w) in on_cpu {
+                        crate::qwen3::expert_ffn(file, m, ex, c.d_ff, &hv, &mut yv);
+                        for (o, y) in ev.iter_mut().zip(&yv) {
+                            *o += w * y;
+                        }
+                    }
                     self.stream.memcpy_htod(&ev, h).map_err(e("upload experts"))?;
+                    self.elementwise(&self.f.add, h, moe, d)?;
                 }
             }
             self.elementwise(&self.f.add, dx, h, d)?;
