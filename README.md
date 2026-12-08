@@ -22,10 +22,11 @@ kernel's page tables and the block-I/O counters, never lemur's own bookkeeping.
   this process holds, which weight pages were in RAM, the bytes read off the SSD for each token,
   the cost in KV cache of each token of context, and which experts a mixture-of-experts model
   actually touched.
-- **It is learning to choose for you.** `lemur tune` (being built) tries placements on *your*
+- **It is learning to choose for you.** `lemur tune` tries placements on *your*
   machine, measures each one with `lemur-trace`, and keeps the fastest one that fits in your
-  VRAM and gives the same answer. Experts and GPU kernel variants come next.
-- **It is small enough to read.** About 2,500 lines of Rust: a GGUF reader, a tokenizer, the Qwen3
+  VRAM and gives the same answer. For a mixture of experts it already learns: every run saves
+  which experts its tokens used, and the next run starts with the most-used ones in VRAM.
+- **It is small enough to read.** About 4,200 lines of Rust, tests included: a GGUF reader, a tokenizer, the Qwen3
   forward passes on the CPU and the GPU, and the witness.
 
 ## The moving parts
@@ -48,8 +49,8 @@ it shows. Where lemur differs is in what it decides and what it tells you:
 
 | | lemur | llama.cpp (and the apps built on it) |
 |---|---|---|
-| how much goes on the GPU | `--vram N` layers now; `lemur tune` will **measure** candidates on your machine and keep the fastest | `-ngl N`, or `--fit` (on by default), which sizes unset parameters from an **estimate** of what fits in free device memory |
-| finer placement | per layer, and `--vram-experts GIB`: experts copied to VRAM as tokens first choose them, up to that many GiB; the tuner will choose which experts from the trace of real prompts | per tensor by regex (`-ot`), experts to CPU (`--cpu-moe`, `--n-cpu-moe`; LM Studio's "Force Model Expert Weights onto CPU"), and a GPU cache for hot experts (`--moe-cache-mib`) |
+| how much goes on the GPU | `--vram N` layers, or `lemur tune`, which **measures** candidates on your machine and keeps the fastest that fits and gives the same answer | `-ngl N`, or `--fit` (on by default), which sizes unset parameters from an **estimate** of what fits in free device memory |
+| finer placement | per layer, and `--vram-experts GIB`: the experts earlier runs used most are on the card from the first token, from use counts each run saves (`<model>.experts.json`), and newly chosen ones join them up to that many GiB | per tensor by regex (`-ot`), experts to CPU (`--cpu-moe`, `--n-cpu-moe`; LM Studio's "Force Model Expert Weights onto CPU"), and a GPU cache for hot experts (`--moe-cache-mib`) |
 | the SSD | a tier you choose: `--ssd N` layers are dropped from RAM after every token and read again, and the bytes are counted | memory-mapped, so the kernel decides what stays in RAM |
 | what a run tells you | `--trace`: tok/s from the stream, VRAM per process from NVML, RAM residency (`/proc`, `mincore(2)`), SSD bytes per token, KV cache per token, experts read | timings and its own memory estimates |
 
@@ -75,6 +76,27 @@ On the CPU, an AVX2 Q8_0 dot product took lemur from 18.3 to 50.4 tok/s in this 
 under a third of llama.cpp's speed to five sixths of it. On the GPU, lemur's matvec reads about a third of
 the card's 360 GB/s, and that is next on the list below. A placement that is measured is only as good as the kernels it
 chooses between, so kernel variants are part of what `lemur tune` will search.
+
+## lemur tune: measured, not estimated
+
+```
+$ lemur tune --model qwen3-0.6b              # add --vram-budget MIB to cap the card
+$ lemur run --model qwen3-0.6b --prompt "..." # no placement flags: it runs the winner
+```
+
+`lemur tune` runs the model under each candidate placement, three times each, through the real
+CLI with `lemur-trace` watching. The first candidate, CPU only, is the reference, and a
+placement whose answer differs from it is disqualified, as is one over the VRAM budget. The
+fastest median that remains is written to `<model>.placement.json` beside the model, and the
+picture below is drawn from that file by `bench/placement_svg.py`:
+
+<p align="center">
+  <img src="docs/tune-qwen3-0.6b.svg" alt="lemur tune on Qwen3-0.6B: seven placements ranked by decode speed; all 28 layers in VRAM kept at 258.0 tok/s" width="100%">
+</p>
+
+Qwen3-0.6B Q8_0 on one RTX 3090, 128 tokens per run, at `d0627f2`. Every candidate gave the CPU's
+answer. Putting the last seven layers on the SSD costs 111 MiB of reads per token and drops decode
+from 52.5 to 16.5 tok/s, which is why the SSD tier is for models that do not otherwise fit.
 
 ## What it measures today
 
@@ -195,8 +217,25 @@ Where the weights live sets the speed (story runs at `962bae4`, page cache warm 
 | split, and 8 GiB of experts in VRAM (`--vram 48 --vram-experts 8`) | 128 | 20.8 | 9610 MiB |
 
 The last row is from two quiet runs of the same code just before it landed; the others are from
-the landing's own gate. Which half, and how stable it is from one prompt to the next,
-is what a placement of experts across VRAM, RAM and the SSD will be built on.
+the landing's own gate. That cache filled in the order tokens first chose experts.
+
+**Experts placed by use.** Since `a26d5ce` every run saves how often each expert was chosen, and
+the next run loads the most-used ones into VRAM before its first token. On one RTX 3090 (24 GB),
+the same 30B model decodes the same text at:
+
+| `--vram-experts` | first run, no counts yet | next run, preloaded from the counts |
+|---|---|---|
+| 0 | 10.9 | 10.4 |
+| 4 GiB | 18.4 | 21.0 |
+| 8 GiB | 24.9 | 31.3 |
+| 12 GiB | 26.1 | 37.5 |
+| 16 GiB | 25.0 | 39.8 |
+| 20 GiB | 24.9 | 40.7 |
+
+Decode tok/s, measured at `a26d5ce` on a server with two 3090s, using one of them; the same text in
+all 24 runs. Without counts the cache stops paying beyond about 8 GiB; with them, every extra GiB
+holds experts the model actually uses. On the 12 GB card above, at 8 GiB, the same step is 22.6 →
+28.3 tok/s.
 
 | crate | what it is |
 |---|---|
@@ -210,8 +249,8 @@ The weights are memory-mapped and read in place, so "where they live" is the ker
 
 ## Where it is going
 
-1. **`lemur tune`.** A sweep over `--vram` and `--ssd` for a model. Each candidate is measured with
-   the trace, and the winner is saved so that `lemur run` uses it with no flags.
+1. **`lemur tune` for a mixture of experts.** Today it sweeps `--vram` and `--ssd`; next it sweeps
+   `--vram-experts` too, so the 30B's budget is measured rather than chosen by hand.
 2. **Experts as the unit of placement.** Hot experts in VRAM, warm ones in RAM, cold ones on the
    SSD, seeded from the trace of which experts real prompts used. Then the tuner learns from
    every traced run, so the placement improves while the model is in use.

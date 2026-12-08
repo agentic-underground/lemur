@@ -27,9 +27,9 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     // "GPU 0" would be caught here.
     let card = (gpus - 1).to_string();
     let _lock = model_lock(MODEL_FILE);
-    let dir = std::env::temp_dir().join(format!("lemur-tune-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let placement = dir.join("placement.json");
+    let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let placement = dir.0.join("placement.json");
 
     let out = Run::spawn(
         Command::new(lemur_bin())
@@ -52,6 +52,15 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     }
     let v: serde_json::Value = serde_json::from_str(&text).expect("placement json");
     assert_eq!(v["model"], MODEL_FILE, "{v}");
+    // The sha names the code that measured: this checkout's HEAD, marked -dirty when the tracked
+    // tree differs from it.
+    let git = |args: &[&str]| {
+        let o = Command::new("git").args(args).current_dir(env!("CARGO_MANIFEST_DIR")).output().expect("git");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let dirty = !git(&["status", "--porcelain", "--untracked-files=no"]).is_empty();
+    let want = format!("{}{}", git(&["rev-parse", "--short", "HEAD"]), if dirty { "-dirty" } else { "" });
+    assert_eq!(v["lemur_sha"], want.as_str(), "the placement file names other code than this checkout's");
     let cands = v["candidates"].as_array().expect("candidates");
     assert!(cands.len() >= 3, "tune measured fewer than 3 placements: {v}");
     for c in cands {
@@ -81,7 +90,7 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     assert_eq!(w["gpus_used"], serde_json::json!([gpus - 1]), "the winner ran on card {card}: {w}");
 
     // Run it with no placement flags: the witness sees the winner's VRAM.
-    let trace = dir.join("run.json");
+    let trace = dir.0.join("run.json");
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "16", "--trace"])
@@ -97,5 +106,13 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
     println!("tune winner {} · run with no flags held {held:.0} MiB", w["flags"]);
     assert!(held > 0.0 && held <= BUDGET_MIB, "a run from the placement file held {held} MiB: {r}");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The story's temp directory, removed when the story ends, red or green.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
