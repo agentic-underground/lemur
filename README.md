@@ -1,23 +1,80 @@
-# lemur
+<p align="center">
+  <img src="LEMUR.svg" alt="lemur: a ring-tailed lemur in ANSI block characters on a CRT, before a striped sun" width="360">
+</p>
 
-**Where does a language model live while it runs — and where could it live instead?**
+<h1 align="center">lemur</h1>
 
-lemur is an LLM runtime written in Rust that decides, tensor by tensor, whether a model's weights
-and cache sit in GPU memory, in system RAM or on the SSD — and `lemur-trace`, an analyser that
-measures what each placement actually did:
+<p align="center"><b>Where does a language model live while it runs, and where should it live instead?</b></p>
 
-- tokens per second, timed from the output stream
-- where each layer really is, read from the GPU driver and the operating system rather than from
-  the runtime's own account
-- expert residency and eviction in Mixture-of-Experts models
-- KV-cache size and placement as the context grows
+Your model is bigger than your graphics card. Every local runtime has to decide which parts of it go
+in VRAM, which in system RAM, and which stay on the disk. Usually that decision is a single number
+you guess (`-ngl 20`?) or an estimate of what will *fit*, and you never find out what it cost.
 
-The aim is a measured answer to a practical question: **what must stay in VRAM, what can be
-offloaded to RAM, and what can stay on disk** — and what each choice costs.
+**lemur makes that decision on purpose, across all three tiers (layer by layer today, expert by
+expert next), and shows you what each choice actually did.** It is an LLM runtime written in Rust. With it comes `lemur-trace`,
+an analyser that measures each placement from outside the runtime. It reads the GPU driver, the
+kernel's page tables and the block-I/O counters, never lemur's own bookkeeping.
 
-Qwen models first.
+- **Three tiers, on purpose.** `--vram N` puts the first N layers whole on the GPU. `--ssd N` leaves
+  the last N layers on the SSD and reads them back every token. Everything else is memory-mapped
+  in RAM and read in place.
+- **It shows its working.** Every run can report its decode rate, the VRAM the NVIDIA driver says
+  this process holds, which weight pages were in RAM, the bytes read off the SSD for each token,
+  the cost in KV cache of each token of context, and which experts a mixture-of-experts model
+  actually touched.
+- **It is learning to choose for you.** `lemur tune` (being built) tries placements on *your*
+  machine, measures each one with `lemur-trace`, and keeps the fastest one that fits in your
+  VRAM and gives the same answer. Experts and GPU kernel variants come next.
+- **It is small enough to read.** About 2,500 lines of Rust: a GGUF reader, a tokenizer, the Qwen3
+  forward passes on the CPU and the GPU, and the witness.
 
-## Status
+## The moving parts
+
+<p align="center">
+  <img src="docs/placement.svg" alt="lemur's placement: early layers, the head and the KV cache in VRAM; middle layers and MoE experts in RAM; late layers on the SSD, paged in every token; lemur-trace watching every tier" width="100%">
+</p>
+
+A token's hidden state crosses PCIe to the CPU once and comes back once. Layers left on the SSD
+are paged into RAM for that token and dropped after it. In a mixture-of-experts model the router
+picks 8 of 128 experts per layer for every token, and the trace records which ones it picked. The
+next placement decisions are built on that record: hot experts into VRAM, cold ones left on the
+SSD.
+
+## lemur next to llama.cpp, Ollama and LM Studio
+
+**Today lemur is slower, and the numbers below say so.** llama.cpp is the engine that Ollama is
+built on (ggml), and LM Studio runs it on Windows and Linux. It has had years of kernel work, and
+it shows. Where lemur differs is in what it decides and what it tells you:
+
+| | lemur | llama.cpp (and the apps built on it) |
+|---|---|---|
+| how much goes on the GPU | `--vram N` layers now; `lemur tune` will **measure** candidates on your machine and keep the fastest | `-ngl N`, or `--fit` (on by default), which sizes unset parameters from an **estimate** of what fits in free device memory |
+| finer placement | per layer today; per expert next, chosen from the trace of which experts a real prompt used | per tensor by regex (`-ot`), experts to CPU (`--cpu-moe`, `--n-cpu-moe`; LM Studio's "Force Model Expert Weights onto CPU"), and a GPU cache for hot experts (`--moe-cache-mib`) |
+| the SSD | a tier you choose: `--ssd N` layers are dropped from RAM after every token and read again, and the bytes are counted | memory-mapped, so the kernel decides what stays in RAM |
+| what a run tells you | `--trace`: tok/s from the stream, VRAM per process from NVML, RAM residency (`/proc`, `mincore(2)`), SSD bytes per token, KV cache per token, experts read | timings and its own memory estimates |
+
+**Head to head.** Same GGUF file (Qwen3-0.6B, Q8_0), the same prompt bytes with the chat template
+applied once, greedy decoding, 256 tokens, five runs each. The clock belongs to the harness, which
+timestamps the first and last chunk each runtime streams back. No runtime's own speed report is
+used. All three wrote the same opening sentence before their kernels' rounding sent them apart.
+
+| decode tok/s, median of 5 | all layers on the GPU | CPU only |
+|---|---|---|
+| llama.cpp (`llama-server`, build `aa16847`) | **293.3** | 63.5 |
+| Ollama 0.18.2 | 268.3 | **72.7** |
+| lemur | 185.8 | 18.3 |
+
+An RTX 3060 12 GB and a 16-thread desktop CPU. Each runtime's spread across its five runs was
+under 5%. All three held under 0.9 GiB of VRAM with every layer on the GPU. With `-ngl 0`, llama.cpp
+still held 186 MiB on the GPU. `bench/headtohead.py` reproduces the table. The
+tables further down come from lemur's own story tests, which use a shorter prompt and
+`lemur-trace`'s clock, so their numbers differ a little from these.
+
+lemur's GPU matvec reads about a third of the card's 360 GB/s, and its CPU matvec reads about
+12 GB/s. Both are on the list below. A placement that is measured is only as good as the kernels it
+chooses between, so kernel variants are part of what `lemur tune` will search.
+
+## What it measures today
 
 Early. A small Qwen3 model generates text on the CPU, or with any number of its layers in VRAM; a
 30B mixture-of-experts Qwen3 runs on the CPU, and the trace says which experts it read. For every
@@ -130,13 +187,25 @@ is what a placement of experts across VRAM, RAM and the SSD will be built on.
 
 | crate | what it is |
 |---|---|
-| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 and Qwen3-MoE forward passes on the CPU, and the dense the same pass layer by layer on the GPU through `cudarc` — kernels compiled at run time by NVRTC, CUDA loaded dynamically |
+| `lemur` | GGUF reader (F32, F16, BF16, Q8_0), byte-level BPE tokenizer, Qwen3 and Qwen3-MoE forward passes on the CPU, and the dense pass layer by layer on the GPU through `cudarc` — kernels compiled at run time by NVRTC, CUDA loaded dynamically |
 | `lemur-trace` | the witness: timing stamped as tokens arrive on the stream; residency from `/proc/<pid>/smaps`, `/proc/<pid>/io` and `mincore(2)`; VRAM from NVML per process |
 | `lemur-cli` | the `lemur` binary — `lemur run --model … --prompt … [--vram N] [--ssd N] [--trace [--cold] [--trace-out FILE]]` |
 | `story` | the end-to-end tests: the real binary on a real model; skipped when the model or GPU is absent |
 
 The weights are memory-mapped and read in place, so "where they live" is the kernel's answer, and
 `lemur-trace` asks the kernel rather than the runtime.
+
+## Where it is going
+
+1. **`lemur tune`.** A sweep over `--vram` and `--ssd` for a model. Each candidate is measured with
+   the trace, and the winner is saved so that `lemur run` uses it with no flags.
+2. **Experts as the unit of placement.** Hot experts in VRAM, warm ones in RAM, cold ones on the
+   SSD, seeded from the trace of which experts real prompts used. Then the tuner learns from
+   every traced run, so the placement improves while the model is in use.
+3. **Kernels as candidates.** Matvec tile shapes and attention run lengths, compiled at run time by
+   NVRTC and timed on your card. The fastest variant is saved alongside the placement.
+4. **Closing the gap in the table above.** Faster CPU and GPU matvecs, measured against the same
+   harness.
 
 ## Acknowledgements
 

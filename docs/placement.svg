@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 672" width="960" height="672" role="img" aria-label="How lemur places a model. The first layers, the output head and the KV cache in VRAM; the middle layers and the experts of a mixture-of-experts model memory-mapped in RAM; the last layers on the SSD, paged back in every token. A token's hidden state crosses to the CPU and back once, and lemur-trace watches each tier from outside the runtime.">
+<style>
+  .bg{fill:#0d0b26}
+  .tier{fill:#16133a;stroke:#2b1e63;stroke-width:2}
+  .lab{font:700 15px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#ffb21a;letter-spacing:.06em}
+  .sub{font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#b9a7e8}
+  .tiny{font:10px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#8f7fc4}
+  .hi{fill:#ffd27a}
+  .title{font:700 20px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#ff3f7a;letter-spacing:.08em}
+  .n{font:9px ui-monospace,Menlo,Consolas,monospace;fill:#0d0b26;text-anchor:middle}
+  .nw{font:9px ui-monospace,Menlo,Consolas,monospace;fill:#fff;text-anchor:middle}
+  .lv{fill:#ff3f7a}.lr{fill:#b02a7c}.ls{fill:#5e2a8c}
+  .ghost{fill:none;stroke:#b02a7c;stroke-width:1.5;stroke-dasharray:3 2}
+  .hot{fill:#ffb21a}.warm{fill:#b02a7c}.cold{fill:#2b1e63}
+  .wit{fill:#120f30;stroke:#ffb21a;stroke-width:1.5;stroke-dasharray:4 3}
+  .probe{stroke:#ffb21a;stroke-width:1;stroke-dasharray:2 4;opacity:.6}
+  .bus{stroke:#5e2a8c;stroke-width:6;stroke-linecap:round}
+  .tune{fill:#120f30;stroke:#ff3f7a;stroke-width:1.5}
+  .kvgrow{animation:kv 9s steps(9,end) infinite;transform-box:fill-box;transform-origin:left center}
+  @keyframes kv{from{transform:scaleX(.2)}to{transform:scaleX(1)}}
+  .fault{animation:fault 1.5s ease-out infinite}
+  .fault.d1{animation-delay:-.5s}.fault.d2{animation-delay:-1s}
+  @keyframes fault{0%{opacity:0;transform:translateY(0)}30%{opacity:1}100%{opacity:0;transform:translateY(-34px)}}
+  .ghostfill{animation:gf 1.5s ease-in-out infinite}
+  .ghostfill.d1{animation-delay:-.5s}.ghostfill.d2{animation-delay:-1s}
+  @keyframes gf{0%,100%{opacity:.15}50%{opacity:.9}}
+  .route{animation:route 3s ease-in-out infinite}
+  .route.d1{animation-delay:-.75s}.route.d2{animation-delay:-1.5s}.route.d3{animation-delay:-2.25s}
+  @keyframes route{0%,100%{fill:#2b1e63}40%,60%{fill:#ff7b2c}}
+  .spin{animation:spin 5s linear infinite;transform-box:fill-box;transform-origin:center}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @media (prefers-reduced-motion:reduce){.kvgrow,.fault,.ghostfill,.route,.spin{animation:none}.tok{display:none}}
+</style>
+<defs>
+  <radialGradient id="glow"><stop offset="0" stop-color="#fff"/><stop offset=".35" stop-color="#ffb21a"/><stop offset="1" stop-color="#ff3f7a" stop-opacity="0"/></radialGradient>
+  <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0L10,5L0,10z" fill="#ff3f7a"/></marker>
+</defs>
+<rect class="bg" width="960" height="672"/>
+<text class="title" x="28" y="38">LEMUR · WHERE A MODEL LIVES WHILE IT RUNS</text>
+<text class="sub" x="28" y="58">one 28-layer Qwen3, three tiers:  lemur run --vram 14 --ssd 6</text>
+
+<!-- ============ VRAM ============ -->
+<rect class="tier" x="20" y="76" width="680" height="150" rx="10"/>
+<text class="lab" x="36" y="100">VRAM</text><text class="sub" x="90" y="100">the GPU · fastest · scarcest</text>
+<g transform="translate(36,112)">
+  <rect class="lv" rx="3" x="0" y="0" width="30" height="40"/><text class="n" x="15" y="24">0</text>
+  <rect class="lv" rx="3" x="34" y="0" width="30" height="40"/><text class="n" x="49" y="24">1</text>
+  <rect class="lv" rx="3" x="68" y="0" width="30" height="40"/><text class="n" x="83" y="24">2</text>
+  <rect class="lv" rx="3" x="102" y="0" width="30" height="40"/><text class="n" x="117" y="24">3</text>
+  <rect class="lv" rx="3" x="136" y="0" width="30" height="40"/><text class="n" x="151" y="24">4</text>
+  <rect class="lv" rx="3" x="170" y="0" width="30" height="40"/><text class="n" x="185" y="24">5</text>
+  <rect class="lv" rx="3" x="204" y="0" width="30" height="40"/><text class="n" x="219" y="24">…</text>
+  <rect class="lv" rx="3" x="238" y="0" width="30" height="40"/><text class="n" x="253" y="24">12</text>
+  <rect class="lv" rx="3" x="272" y="0" width="30" height="40"/><text class="n" x="287" y="24">13</text>
+  <rect fill="#ffb21a" rx="3" x="560" y="0" width="64" height="40"/><text class="n" x="592" y="24">head</text>
+  <text class="tiny" x="0" y="58">a VRAM layer runs whole on the device: norms, RoPE, split-K attention, SwiGLU</text>
+  <text class="tiny" x="0" y="80">KV cache · 224 KiB a token · grows in VRAM 512 positions at a time</text>
+  <rect fill="#2b1e63" x="420" y="72" width="220" height="10" rx="3"/>
+  <rect class="kvgrow" fill="#ff7b2c" x="420" y="72" width="220" height="10" rx="3"/>
+</g>
+
+<!-- buses -->
+<line class="bus" x1="380" y1="226" x2="380" y2="254"/>
+<line class="bus" x1="672" y1="226" x2="672" y2="254"/>
+<text class="tiny" x="392" y="244">PCIe: the hidden state, down once and back once</text>
+
+<!-- ============ RAM ============ -->
+<rect class="tier" x="20" y="254" width="680" height="170" rx="10"/>
+<text class="lab" x="36" y="278">RAM</text><text class="sub" x="82" y="278">the page cache · the GGUF memory-mapped and read in place</text>
+<g transform="translate(366,292)">
+  <rect class="lr" rx="3" x="0" y="0" width="30" height="40"/><text class="nw" x="15" y="24">14</text>
+  <rect class="lr" rx="3" x="34" y="0" width="30" height="40"/><text class="nw" x="49" y="24">15</text>
+  <rect class="lr" rx="3" x="68" y="0" width="30" height="40"/><text class="nw" x="83" y="24">…</text>
+  <rect class="lr" rx="3" x="102" y="0" width="30" height="40"/><text class="nw" x="117" y="24">21</text>
+  <rect class="lr ghostfill" rx="3" x="146" y="0" width="30" height="40"/><rect class="ghost" rx="3" x="146" y="0" width="30" height="40"/><text class="nw" x="161" y="24">22</text>
+  <rect class="lr ghostfill d1" rx="3" x="180" y="0" width="30" height="40"/><rect class="ghost" rx="3" x="180" y="0" width="30" height="40"/><text class="nw" x="195" y="24">…</text>
+  <rect class="lr ghostfill d2" rx="3" x="214" y="0" width="30" height="40"/><rect class="ghost" rx="3" x="214" y="0" width="30" height="40"/><text class="nw" x="229" y="24">27</text>
+  <text class="tiny" x="0" y="58">layers on the CPU, every thread;</text>
+  <text class="tiny" x="0" y="72">dashed ones are paged in from the SSD</text>
+  <text class="tiny" x="0" y="86">for this token and dropped after it</text>
+</g>
+<g transform="translate(36,292)">
+  <text class="tiny" x="0" y="8">mixture of experts: 128 a layer, 8 routed per token</text>
+  <g transform="translate(0,16)">
+    <rect class="hot" rx="2" x="0" y="0" width="13" height="13"/><rect class="cold route" rx="2" x="16" y="0" width="13" height="13"/><rect class="cold" rx="2" x="32" y="0" width="13" height="13"/><rect class="hot" rx="2" x="48" y="0" width="13" height="13"/><rect class="warm" rx="2" x="64" y="0" width="13" height="13"/><rect class="cold route d1" rx="2" x="80" y="0" width="13" height="13"/><rect class="cold" rx="2" x="96" y="0" width="13" height="13"/><rect class="warm" rx="2" x="112" y="0" width="13" height="13"/><rect class="hot" rx="2" x="128" y="0" width="13" height="13"/><rect class="cold" rx="2" x="144" y="0" width="13" height="13"/><rect class="cold route d2" rx="2" x="160" y="0" width="13" height="13"/><rect class="warm" rx="2" x="176" y="0" width="13" height="13"/><rect class="cold" rx="2" x="192" y="0" width="13" height="13"/><rect class="hot" rx="2" x="208" y="0" width="13" height="13"/><rect class="cold" rx="2" x="224" y="0" width="13" height="13"/><rect class="cold route d3" rx="2" x="240" y="0" width="13" height="13"/><rect class="warm" rx="2" x="256" y="0" width="13" height="13"/><rect class="cold" rx="2" x="272" y="0" width="13" height="13"/><rect class="cold" rx="2" x="288" y="0" width="13" height="13"/>
+    <rect class="warm" rx="2" x="0" y="16" width="13" height="13"/><rect class="cold" rx="2" x="16" y="16" width="13" height="13"/><rect class="hot" rx="2" x="32" y="16" width="13" height="13"/><rect class="cold route d2" rx="2" x="48" y="16" width="13" height="13"/><rect class="cold" rx="2" x="64" y="16" width="13" height="13"/><rect class="warm" rx="2" x="80" y="16" width="13" height="13"/><rect class="cold" rx="2" x="96" y="16" width="13" height="13"/><rect class="hot" rx="2" x="112" y="16" width="13" height="13"/><rect class="cold route d3" rx="2" x="128" y="16" width="13" height="13"/><rect class="cold" rx="2" x="144" y="16" width="13" height="13"/><rect class="warm" rx="2" x="160" y="16" width="13" height="13"/><rect class="cold" rx="2" x="176" y="16" width="13" height="13"/><rect class="cold route" rx="2" x="192" y="16" width="13" height="13"/><rect class="hot" rx="2" x="208" y="16" width="13" height="13"/><rect class="cold" rx="2" x="224" y="16" width="13" height="13"/><rect class="warm" rx="2" x="240" y="16" width="13" height="13"/><rect class="cold" rx="2" x="256" y="16" width="13" height="13"/><rect class="cold route d1" rx="2" x="272" y="16" width="13" height="13"/><rect class="cold" rx="2" x="288" y="16" width="13" height="13"/>
+  </g>
+  <rect class="hot" x="0" y="56" width="9" height="9"/><text class="tiny" x="13" y="64">hot</text>
+  <rect class="warm" x="44" y="56" width="9" height="9"/><text class="tiny" x="57" y="64">read this run</text>
+  <rect fill="#ff7b2c" x="140" y="56" width="9" height="9"/><text class="tiny" x="153" y="64">routed now</text>
+  <rect class="cold" x="226" y="56" width="9" height="9"/><text class="tiny" x="239" y="64">never read</text>
+  <text class="tiny" x="0" y="86">one short answer read about half of each layer's</text>
+  <text class="tiny" x="0" y="100">experts; 44% of a 31 GB file was never touched</text>
+</g>
+
+<!-- ============ SSD ============ -->
+<rect class="tier" x="20" y="444" width="680" height="122" rx="10"/>
+<text class="lab" x="36" y="468">SSD</text><text class="sub" x="82" y="468">the GGUF file · slowest · plentiful</text>
+<g transform="translate(36,480)">
+  <text class="tiny" x="0" y="12">--ssd 6: after every token lemur drops the last</text>
+  <text class="tiny" x="0" y="26">6 layers from RAM (madvise + fadvise DONTNEED),</text>
+  <text class="tiny" x="0" y="40">so the next token reads them off the disk again</text>
+  <text class="tiny" x="0" y="60">--cold: the whole run starts from here; experts</text>
+  <text class="tiny" x="0" y="74">stay here until the router first asks for them</text>
+</g>
+<g transform="translate(366,480)">
+  <rect class="ls" rx="3" x="146" y="0" width="30" height="40"/><text class="nw" x="161" y="24">22</text>
+  <rect class="ls" rx="3" x="180" y="0" width="30" height="40"/><text class="nw" x="195" y="24">…</text>
+  <rect class="ls" rx="3" x="214" y="0" width="30" height="40"/><text class="nw" x="229" y="24">27</text>
+  <rect class="fault" fill="#ffb21a" x="159" y="-6" width="4" height="8" rx="1"/>
+  <rect class="fault d1" fill="#ffb21a" x="193" y="-6" width="4" height="8" rx="1"/>
+  <rect class="fault d2" fill="#ffb21a" x="227" y="-6" width="4" height="8" rx="1"/>
+  <text class="tiny" x="0" y="16">page faults carry</text>
+  <text class="tiny" x="0" y="30">the weights up ↑</text>
+</g>
+
+<!-- ============ the token ============ -->
+<text class="tiny hi" x="36" y="172" style="display:none">token</text>
+<g class="tok">
+  <circle r="10" fill="url(#glow)">
+    <animateMotion dur="6s" repeatCount="indefinite" calcMode="paced"
+      path="M24,132 H380 V312 H650 V312 H672 V132 H628"/>
+  </circle>
+</g>
+<text class="tiny hi" x="598" y="108">token out ↓</text>
+
+<!-- ============ witness ============ -->
+<rect class="wit" x="720" y="76" width="220" height="490" rx="10"/>
+<text class="lab" x="736" y="100">lemur-trace</text>
+<text class="sub" x="736" y="118">the witness: it asks the</text>
+<text class="sub" x="736" y="133">machine, not the runtime</text>
+<line class="probe" x1="700" y1="150" x2="730" y2="160"/>
+<text class="sub hi" x="736" y="164">NVML</text><text class="tiny" x="736" y="178">VRAM held by this process</text>
+<text class="sub hi" x="736" y="204">stream timestamps</text><text class="tiny" x="736" y="218">first token, decode tok/s</text>
+<line class="probe" x1="700" y1="320" x2="730" y2="300"/>
+<text class="sub hi" x="736" y="294">/proc smaps, status</text><text class="tiny" x="736" y="308">resident weights, RSS growth</text>
+<text class="sub hi" x="736" y="334">mincore(2)</text><text class="tiny" x="736" y="348">which pages, which experts</text>
+<line class="probe" x1="700" y1="500" x2="730" y2="478"/>
+<text class="sub hi" x="736" y="472">/proc/&lt;pid&gt;/io</text><text class="tiny" x="736" y="486">bytes read off the SSD</text>
+<text class="tiny" x="736" y="526">every number in this README</text>
+<text class="tiny" x="736" y="540">comes from one of these</text>
+
+<!-- ============ tune ============ -->
+<rect class="tune" x="20" y="586" width="920" height="66" rx="10"/>
+<path class="arrow spin" d="M914,619 A14,14 0 1 1 900,605" stroke="#ff3f7a" stroke-width="2" fill="none" marker-end="url(#ah)"/>
+<text class="lab" x="36" y="612">lemur tune</text><text class="tiny" x="144" y="612" fill="#ff3f7a">being built</text>
+<text class="sub" x="36" y="634">try a placement → measure it with lemur-trace → keep the fastest one that fits and gives the same answer</text>
+</svg>

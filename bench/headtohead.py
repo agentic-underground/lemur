@@ -1,0 +1,217 @@
+"""Head to head: lemur, llama.cpp (llama-server) and Ollama on one GGUF, timed by one stopwatch.
+
+Every runtime gets the same prompt text (Qwen3's chat template, thinking off, applied here so all
+three see identical bytes), greedy sampling, and is asked for --tokens tokens. The clock is this
+script's: it timestamps the first and last chunk each runtime streams back, so no runtime's own
+account of its speed is used. Peak VRAM is the rise in the card's used memory over the run, from
+nvidia-smi polled every 50 ms; it is only meaningful with nothing else starting on the GPU.
+
+    python3 -I bench/headtohead.py --model Qwen3-0.6B-Q8_0.gguf --lemur target/release/lemur \
+        --llama-server llama.cpp/build/bin/llama-server --ollama-model qwen3-0.6b-q8 --where gpu
+
+Standard library only. Prints a markdown table and writes the raw runs as JSON with --out.
+"""
+import argparse, json, statistics, subprocess, threading, time, urllib.request
+from pathlib import Path
+
+USER = "Write a long story about a lemur who learns to run a language model on an old computer."
+PROMPT = f"<|im_start|>user\n{USER}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+CTX = 1024
+
+
+def gpu_used_mib():
+    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, check=True).stdout
+    return int(out.split()[0])
+
+
+class VramPeak:
+    def __enter__(self):
+        self.base, self.peak, self.stop = gpu_used_mib(), 0, False
+        self.t = threading.Thread(target=self._poll, daemon=True)
+        self.t.start()
+        return self
+
+    def _poll(self):
+        while not self.stop:
+            self.peak = max(self.peak, gpu_used_mib())
+            time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        self.stop = True
+        self.t.join()
+        self.rise = max(0, self.peak - self.base)
+
+
+def rate(n, t_first, t_last):
+    return (n - 1) / (t_last - t_first) if n > 1 and t_last > t_first else 0.0
+
+
+def post_stream(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=600)
+
+
+def run_lemur(a, tokens):
+    vram = str(a.layers) if a.where == "gpu" else "0"
+    cmd = [a.lemur, "run", "--model", a.model, "--raw", "--prompt", PROMPT, "--max-tokens", str(tokens),
+           "--ignore-eos", "--vram", vram]
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    first = last = None
+    text = b""
+    while chunk := p.stdout.read1(4096):
+        now = time.monotonic()
+        first = first or now
+        last = now
+        text += chunk
+    err = p.stderr.read().decode(errors="replace")
+    if p.wait() != 0:
+        raise SystemExit(f"lemur failed: {err}")
+    return dict(tokens=tokens, first_s=first - t0, decode=rate(tokens, first, last), text=text.decode(errors="replace"))
+
+
+def run_llama(port, tokens):
+    body = dict(prompt=PROMPT, n_predict=tokens, ignore_eos=True, temperature=0, top_k=1, stream=True,
+                cache_prompt=False)
+    t0 = time.monotonic()
+    first = last = None
+    n, text = 0, ""
+    with post_stream(f"http://127.0.0.1:{port}/completion", body) as r:
+        for line in r:
+            if not line.startswith(b"data: "):
+                continue
+            ev = json.loads(line[6:])
+            if ev.get("content"):
+                now = time.monotonic()
+                first = first or now
+                last = now
+                text += ev["content"]
+            if ev.get("stop"):
+                n = ev.get("tokens_predicted", n)
+    return dict(tokens=n, first_s=first - t0, decode=rate(n, first, last), text=text)
+
+
+def run_ollama(a, tokens):
+    num_gpu = 999 if a.where == "gpu" else 0
+    body = dict(model=a.ollama_model, prompt=PROMPT, raw=True, stream=True,
+                options=dict(temperature=0, top_k=1, num_predict=tokens, num_ctx=CTX, num_gpu=num_gpu))
+    t0 = time.monotonic()
+    first = last = None
+    n, text = 0, ""
+    with post_stream(f"{a.ollama}/api/generate", body) as r:
+        for line in r:
+            ev = json.loads(line)
+            if ev.get("response"):
+                now = time.monotonic()
+                first = first or now
+                last = now
+                text += ev["response"]
+            if ev.get("done"):
+                n = ev.get("eval_count", n)
+    return dict(tokens=n, first_s=first - t0, decode=rate(n, first, last), text=text)
+
+
+def ollama_unload(a):
+    body = dict(model=a.ollama_model, keep_alive=0)
+    with post_stream(f"{a.ollama}/api/generate", body) as r:
+        r.read()
+
+
+def start_llama_server(a, port):
+    ngl = "999" if a.where == "gpu" else "0"
+    log = open(Path(a.out).with_suffix(".llama-server.log") if a.out else "/dev/null", "w")
+    p = subprocess.Popen([a.llama_server, "-m", a.model, "-ngl", ngl, "-c", str(CTX), "--port", str(port),
+                          "--host", "127.0.0.1", "-np", "1"], stdout=log, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                if r.status == 200:
+                    return p
+        except OSError:
+            time.sleep(0.5)
+    p.kill()
+    raise SystemExit("llama-server did not become healthy")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--lemur")
+    ap.add_argument("--llama-server")
+    ap.add_argument("--ollama-model")
+    ap.add_argument("--ollama", default="http://127.0.0.1:11434")
+    ap.add_argument("--where", choices=["gpu", "cpu"], default="gpu")
+    ap.add_argument("--layers", type=int, default=28, help="the model's layer count: lemur's --vram for 'gpu'")
+    ap.add_argument("--tokens", type=int, default=256)
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--out")
+    a = ap.parse_args()
+
+    runs = {}
+
+    def measure(name, fn, warm=None):
+        if warm:
+            warm()
+        rs = []
+        for _ in range(a.reps):
+            with VramPeak() as v:
+                r = fn()
+            r["vram_rise_mib"] = v.rise
+            rs.append(r)
+        runs[name] = rs
+
+    if a.lemur:
+        measure("lemur", lambda: run_lemur(a, a.tokens))
+    if a.llama_server:
+        port = 18080
+        p = start_llama_server(a, port)
+        try:
+            measure("llama.cpp", lambda: run_llama(port, a.tokens), warm=lambda: run_llama(port, 8))
+            for r in runs["llama.cpp"]:
+                r["vram_rise_mib"] = None  # the server held its memory before the clock started
+            runs["llama.cpp_vram_mib"] = vram_of_pid(p.pid)
+        finally:
+            p.terminate()
+            p.wait(timeout=30)
+    if a.ollama_model:
+        try:
+            measure("ollama", lambda: run_ollama(a, a.tokens), warm=lambda: run_ollama(a, 8))
+            runs["ollama_vram_mib"] = vram_of_ollama()
+        finally:
+            ollama_unload(a)
+
+    print(f"\nwhere={a.where}  tokens={a.tokens}  reps={a.reps}  ctx={CTX}\n")
+    print("| runtime | decode tok/s (median) | runs | tokens |")
+    print("|---|---|---|---|")
+    for name in ("lemur", "llama.cpp", "ollama"):
+        if name in runs:
+            d = [r["decode"] for r in runs[name]]
+            print(f"| {name} | {statistics.median(d):.1f} | {' · '.join(f'{x:.1f}' for x in d)} | "
+                  f"{runs[name][0]['tokens']} |")
+    for k in ("llama.cpp_vram_mib", "ollama_vram_mib"):
+        if k in runs:
+            print(f"{k}: {runs[k]}")
+    if "lemur" in runs:
+        print(f"lemur vram rise: {[r['vram_rise_mib'] for r in runs['lemur']]}")
+    if a.out:
+        Path(a.out).write_text(json.dumps(dict(args=vars(a), prompt=PROMPT, runs=runs), indent=1))
+
+
+def compute_apps():
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
+                          "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True).stdout
+    return [[c.strip() for c in line.split(",")] for line in out.strip().splitlines() if line.strip()]
+
+
+def vram_of_pid(pid):
+    return sum(int(m) for p, _, m in compute_apps() if int(p) == pid)
+
+
+def vram_of_ollama():
+    return [(name, int(m)) for _, name, m in compute_apps() if "ollama" in name]
+
+
+if __name__ == "__main__":
+    main()
