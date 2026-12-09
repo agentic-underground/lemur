@@ -366,8 +366,15 @@ impl Qwen3 {
     /// Feed one token at `s.pos`; returns the greedy next token, the argmax of the logits. With the
     /// head in VRAM the argmax is taken there, so the logits never cross to the host.
     pub fn next_token(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32) -> Result<u32, String> {
+        self.next_token_packed(file, gpu, s, token, None)
+    }
+
+    /// `next_token`, reading the matrices in `packs` from their packing rather than the file's rows:
+    /// the same bits, and those rows are never read.
+    pub fn next_token_packed(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32, packs: Option<&CpuPacks>) -> Result<u32, String> {
+        let mvg = |jobs: &mut [(Mat, &[f32], &mut [f32])]| matvec_group_packed_on(file, jobs, packs, crate::threads::active_team());
         let mv = |m: Mat, x: &[f32], out: &mut [f32]| -> Result<(), String> {
-            matvec(file, m, x, out);
+            mvg(&mut [(m, x, out)]);
             Ok(())
         };
         let c = &self.cfg;
@@ -399,7 +406,7 @@ impl Qwen3 {
         let rope = rope_table_scaled(hd, pos, c.rope_theta, c.yarn.as_ref());
         for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
             rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
-            matvec_group(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
+            mvg(&mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
             let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
             let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: c.eps };
             let (heads, team) = (Heads { hd, nh, nkv }, crate::threads::active_team());
@@ -415,9 +422,9 @@ impl Qwen3 {
 
             rmsnorm(&mut h, &x, &vec_of(file, l.ffn_norm), c.eps);
             let swiglu = |[gm, um, dm]: [Mat; 3], h: &[f32], g: &mut [f32], up: &mut [f32], out: &mut [f32]| {
-                matvec_group(file, &mut [(gm, h, &mut *g), (um, h, &mut *up)]);
+                mvg(&mut [(gm, h, &mut *g), (um, h, &mut *up)]);
                 silu_mul_on(g, up, crate::threads::active_team());
-                matvec(file, dm, g, out);
+                mvg(&mut [(dm, g, out)]);
             };
             match &l.ffn {
                 Ffn::Dense { gate, up: u, down } => {
@@ -487,12 +494,18 @@ impl Qwen3 {
         Ok(self.head_logits(file, &last))
     }
 
-    /// Every dense layer's Q8_0 matrices packed for the CPU's 8-bit prompt, from the mapped `file`;
-    /// None where the CPU cannot run the packed dot, for a model with experts, whose prompt keeps
-    /// f32 activations, or past `PACK_LIMIT`. The packing is new memory beside the file's pages:
-    /// about 1.18 times the matrices' bytes.
+    /// Every dense layer's Q8_0 matrices packed for the CPU, from the mapped `file`; None where the
+    /// CPU cannot run the packed dot, for a model with experts, whose prompt keeps f32 activations,
+    /// or past `PACK_LIMIT`. The prompt and decode then read the packing in place of the matrices'
+    /// rows: new memory, the same size as those rows (and 1/17 more for the prompt's sums).
     pub fn pack_for_cpu(&self, file: &[u8]) -> Option<CpuPacks> {
         self.pack_for_cpu_within(file, PACK_LIMIT)
+    }
+
+    /// `pack_for_cpu`, calling `packed(offset, length)` with each matrix's bytes in the file as soon
+    /// as it is packed, so the caller can let those pages go one matrix at a time.
+    pub fn pack_for_cpu_releasing(&self, file: &[u8], packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), packed)
     }
 
     /// `pack_for_cpu`, packing nothing where the packing would hold more than `limit` bytes.
@@ -502,6 +515,10 @@ impl Qwen3 {
 
     /// `pack_for_cpu_within` on a CPU with AVX-VNNI or without it, as `vnni` says.
     fn pack_where(&self, file: &[u8], limit: usize, vnni: bool) -> Option<CpuPacks> {
+        self.pack_where_releasing(file, limit, vnni, &mut |_, _| {})
+    }
+
+    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
         if !vnni || !self.moe_layers().is_empty() {
             return None;
         }
@@ -517,8 +534,16 @@ impl Qwen3 {
         if mats.iter().map(|m| quant::Packed8::bytes_for(m.rows, m.cols)).sum::<usize>() > limit {
             return None;
         }
-        let by_offset = mats.iter().map(|m| (m.offset, quant::Packed8::of(&file[m.offset..m.offset + m.bytes()], m.rows, m.cols))).collect();
-        Some(CpuPacks { by_offset })
+        let by_offset = mats
+            .iter()
+            .map(|m| {
+                let p = quant::Packed8::of(&file[m.offset..m.offset + m.bytes()], m.rows, m.cols);
+                packed(m.offset, m.bytes());
+                (m.offset, p)
+            })
+            .collect();
+        let ranges = mats.iter().map(|m| (m.offset, m.bytes())).collect();
+        Some(CpuPacks { by_offset, ranges })
     }
 
     /// Feed `tokens` from `s.pos` on with the whole model in VRAM, `chunk` at a time; return the
@@ -691,6 +716,7 @@ pub fn matvec(file: &[u8], m: Mat, x: &[f32], out: &mut [f32]) {
 /// One task's share of a matvec: rows `r0..r0 + len` of `m`, written from `out` on.
 struct Rows<'a> {
     m: Mat,
+    pk: Option<&'a quant::Packed8>,
     x: &'a [f32],
     r0: usize,
     out: *mut f32,
@@ -708,36 +734,54 @@ pub fn matvec_group(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])]) {
 
 /// `matvec_group` on `team`, or on the rayon pool when `None`.
 pub(crate) fn matvec_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])], team: Option<&Team>) {
+    matvec_group_packed_on(file, jobs, None, team)
+}
+
+/// Rows `r0..r0 + o.len()` of `m` dotted with `x` into `o`: whole groups of eight from the packing
+/// where `m` has one, which gives `quant::dot`'s bits without reading the file's rows; the rest from
+/// the file.
+fn dot_rows(file: &[u8], m: Mat, pk: Option<&quant::Packed8>, x: &[f32], r0: usize, o: &mut [f32]) {
+    let mut j = 0;
+    if let Some(p) = pk {
+        while j + 8 <= o.len() && (r0 + j) % 8 == 0 && (r0 + j) / 8 < p.groups() {
+            p.dot_f32((r0 + j) / 8, x, &mut o[j..j + 8]);
+            j += 8;
+        }
+    }
+    for (i, v) in o.iter_mut().enumerate().skip(j) {
+        *v = quant::dot(m.dtype, m.row(file, r0 + i), x);
+    }
+}
+
+/// `matvec_group_on`, reading the matrices in `packs` from their packing: the same bits.
+pub(crate) fn matvec_group_packed_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])], packs: Option<&CpuPacks>, team: Option<&Team>) {
+    let pk = |m: &Mat| packs.and_then(|p| p.get(m));
     let Some(team) = team else {
-        let mut tasks: Vec<(Mat, &[f32], usize, &mut [f32])> = Vec::new();
+        let mut tasks: Vec<(Mat, Option<&quant::Packed8>, &[f32], usize, &mut [f32])> = Vec::new();
         for (m, x, out) in jobs.iter_mut() {
             debug_assert_eq!(x.len(), m.cols);
             debug_assert_eq!(out.len(), m.rows);
+            let p = pk(m);
             for (ci, o) in out.chunks_mut(16).enumerate() {
-                tasks.push((*m, *x, ci * 16, o));
+                tasks.push((*m, p, *x, ci * 16, o));
             }
         }
-        return tasks.into_par_iter().for_each(|(m, x, r0, o)| {
-            for (j, v) in o.iter_mut().enumerate() {
-                *v = quant::dot(m.dtype, m.row(file, r0 + j), x);
-            }
-        });
+        return tasks.into_par_iter().for_each(|(m, p, x, r0, o)| dot_rows(file, m, p, x, r0, o));
     };
     let mut tasks: Vec<Rows> = Vec::new();
     for (m, x, out) in jobs.iter_mut() {
         debug_assert_eq!(x.len(), m.cols);
         debug_assert_eq!(out.len(), m.rows);
+        let p = pk(m);
         for (ci, o) in out.chunks_mut(16).enumerate() {
-            tasks.push(Rows { m: *m, x, r0: ci * 16, out: o.as_mut_ptr(), len: o.len() });
+            tasks.push(Rows { m: *m, pk: p, x, r0: ci * 16, out: o.as_mut_ptr(), len: o.len() });
         }
     }
     team.run(tasks.len(), &|t| {
         let r = &tasks[t];
         // SAFETY: task `t` alone writes these rows, and `jobs` outlives the dispatch.
         let o = unsafe { std::slice::from_raw_parts_mut(r.out, r.len) };
-        for (j, v) in o.iter_mut().enumerate() {
-            *v = quant::dot(r.m.dtype, r.m.row(file, r.r0 + j), r.x);
-        }
+        dot_rows(file, r.m, r.pk, r.x, r.r0, o);
     });
 }
 
@@ -750,9 +794,16 @@ pub const PACK_LIMIT: usize = 2 << 30;
 /// found by where it starts in the file.
 pub struct CpuPacks {
     by_offset: std::collections::HashMap<usize, quant::Packed8>,
+    /// Each packed matrix's bytes in the file, `(offset, length)`.
+    ranges: Vec<(usize, usize)>,
 }
 
 impl CpuPacks {
+    /// Each packed matrix's bytes in the file, `(offset, length)`: what the CPU no longer reads.
+    pub fn ranges(&self) -> &[(usize, usize)] {
+        &self.ranges
+    }
+
     fn get(&self, m: &Mat) -> Option<&quant::Packed8> {
         self.by_offset.get(&m.offset)
     }
@@ -805,7 +856,7 @@ pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
         debug_assert_eq!(x.len(), b * m.cols);
         debug_assert_eq!(out.len(), b * m.rows);
         let qx = if q8 && packed(m) && m.dtype == DType::Q8_0 { quants.iter().find(|(p, _)| *p == x.as_ptr()).map(|(_, q)| q) } else { None };
-        let pk = qx.and(packs).and_then(|p| p.get(m));
+        let pk = packs.and_then(|p| p.get(m));
         for r0 in (0..m.rows).step_by(16) {
             tasks.push(ColRows { m: *m, x, qx, pk, r0, len: 16.min(m.rows - r0), out: out.as_mut_ptr() });
         }
@@ -817,10 +868,19 @@ pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
         for c0 in (0..b).step_by(quant::TILE) {
             let cols = quant::TILE.min(b - c0);
             // Whole groups of eight rows from the packing (r0 is a multiple of 16), the rest one by one.
+            // In 8 bits from the columns rounded to bytes; in f32 (a chunk under GEMM_MIN) one column
+            // at a time, `quant::dot`'s bits, without reading the file's rows either way.
             let mut from = t.r0;
-            if let (Some(p), Some(q)) = (t.pk, t.qx) {
+            if let Some(p) = t.pk {
                 while from + 8 <= t.r0 + t.len && from / 8 < p.groups() {
-                    p.dot(from / 8, q, c0, &mut eights[..cols * 8]);
+                    match t.qx {
+                        Some(q) => p.dot(from / 8, q, c0, &mut eights[..cols * 8]),
+                        None => {
+                            for j in 0..cols {
+                                p.dot_f32(from / 8, &t.x[(c0 + j) * n..(c0 + j + 1) * n], &mut eights[j * 8..j * 8 + 8]);
+                            }
+                        }
+                    }
                     for j in 0..cols {
                         for i in 0..8 {
                             // SAFETY: row from + i of column c0 + j is this task's alone, inside the output.
@@ -2038,6 +2098,27 @@ mod tests {
                 };
                 let ((l37, _), (l64, s64)) = (read(37), read(64));
                 assert!(bits(&l37) == bits(&l64), "{kv:?}: one chunk of 37 tokens differs between chunks of 37 and 64");
+                // Packed, the matrices' rows in the file are never read again: with them scrambled
+                // after packing, decode, a short prompt and a long one leave the same bits.
+                if let Some(packs) = &packs {
+                    let mut scrambled = file.clone();
+                    for &(off, len) in packs.ranges() {
+                        for b in &mut scrambled[off..off + len] {
+                            *b ^= 0x5a;
+                        }
+                    }
+                    assert!(scrambled != file, "the packed matrices' rows were scrambled");
+                    let mut dec = net.session(64, kv);
+                    for &t in &tokens[..tokens.len() - 1] {
+                        net.next_token_packed(&scrambled, None, &mut dec, t, Some(packs)).unwrap();
+                    }
+                    let l = net.prefill_packed(&scrambled, &mut dec, &tokens[tokens.len() - 1..], 1, Some(packs)).unwrap();
+                    let at = bits(&l).iter().zip(bits(&want)).position(|(a, b)| *a != b);
+                    assert!(at.is_none(), "{kv:?}: decode from the packing reads the file's rows, first difference at {at:?}");
+                    let mut s = net.session(64, kv);
+                    let l = net.prefill_packed(&scrambled, &mut s, &tokens, 64, Some(packs)).unwrap();
+                    assert!(bits(&l) == bits(&l64), "{kv:?}: a 37-token prompt from the packing reads the file's rows");
+                }
                 let mut worst = rel_err(&l64, &want);
                 if let (Cache::F32 { k, v }, Cache::F32 { k: k1, v: v1 }) = (&s64.cache, &one.cache) {
                     for (a, b) in k.iter().zip(k1).chain(v.iter().zip(v1)) {

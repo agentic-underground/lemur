@@ -261,33 +261,35 @@ unsafe fn dot_q8_q8_tile_avx2<const N: usize>(row: &[u8], xs: &Q8Cols, c0: usize
     unsafe { dot_q8_q8_tile::<N, false>(row, xs, c0, out) }
 }
 
-/// 32 bytes on a 32-byte boundary: one AVX2 register's worth.
-#[repr(C, align(32))]
-#[derive(Clone, Copy)]
-struct Lane32([u8; 32]);
+/// What a group of eight rows holds per block in a `Packed8`: their eight f16 scales (16 bytes),
+/// then their 32 bytes each, interleaved four at a time (256 bytes). 272 bytes, as the file's eight
+/// Q8_0 blocks are: decode reads the packing at the file's own cost.
+const PACKED_BLOCK: usize = 16 + 256;
 
-/// What a group of eight rows holds per block in a `Packed8`: their scales, their bias, and their
-/// 32 bytes each in eight registers.
-const PACKED_LANES: usize = 10;
-
-/// A Q8_0 matrix's rows in groups of eight, packed once for the CPU's 8-bit prompt. Per group and
-/// block, ten registers: the eight rows' scales as f32; each row's bytes summed and times -128; then
-/// eight registers each holding four consecutive bytes of all eight rows, so one AVX-VNNI
-/// instruction does four multiply-adds for each of the eight rows. The columns go in as unsigned
-/// bytes, their own plus 128 (`Q8Cols::u`), and the bias takes the 128 back off: each block's sum
-/// is exact, and is scaled and summed as the card does (`gpu.rs`), so the result is the card's to
-/// the bit. Rows past the last whole group are not held: the caller dots them one at a time.
+/// A Q8_0 matrix's rows in groups of eight, packed once for the CPU. Per group and block: the eight
+/// rows' f16 scales, then eight 32-byte registers each holding four consecutive bytes of all eight
+/// rows, so one AVX-VNNI instruction does four multiply-adds for each of the eight rows. The same
+/// bytes as the file's blocks, rearranged. Beside them, each row's block of bytes summed and
+/// negated (`-Σw`, within ±4064, an i16), which only the prompt reads: its columns go in as
+/// unsigned bytes, their own plus 128 (`Q8Cols::u`), and `128 · -Σw` takes the 128 back off, so
+/// each block's sum is exact and is scaled and summed as the card does (`gpu.rs`), the card's
+/// result to the bit. Rows past the last whole group are not held: the caller dots them one at a
+/// time.
 pub struct Packed8 {
-    data: Vec<Lane32>,
+    data: Vec<u8>,
+    neg_sums: Vec<i16>,
     groups: usize,
     nb: usize,
 }
 
 impl Packed8 {
-    /// Whether this CPU can run the packed dot: AVX2, FMA and AVX-VNNI.
+    /// Whether this CPU can run the packed dot: AVX2, FMA, F16C and AVX-VNNI.
     pub fn available() -> bool {
         #[cfg(target_arch = "x86_64")]
-        return std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avxvnni");
+        return std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+            && std::is_x86_feature_detected!("avxvnni");
         #[cfg(not(target_arch = "x86_64"))]
         false
     }
@@ -298,22 +300,21 @@ impl Packed8 {
         let (nb, groups) = (n / 32, rows / 8);
         let rb = nb * 34;
         assert!(n % 32 == 0 && bytes.len() >= rows * rb);
-        let mut data = vec![Lane32([0; 32]); groups * nb * PACKED_LANES];
-        data.par_chunks_mut(nb * PACKED_LANES).enumerate().for_each(|(g, grp)| {
-            for (b, o) in grp.chunks_exact_mut(PACKED_LANES).enumerate() {
+        let mut data = vec![0u8; groups * nb * PACKED_BLOCK];
+        let mut neg_sums = vec![0i16; groups * nb * 8];
+        data.par_chunks_mut(nb * PACKED_BLOCK).zip(neg_sums.par_chunks_mut(nb * 8)).enumerate().for_each(|(g, (grp, sums))| {
+            for (b, (o, s)) in grp.chunks_exact_mut(PACKED_BLOCK).zip(sums.chunks_exact_mut(8)).enumerate() {
                 for r in 0..8 {
                     let blk = &bytes[(g * 8 + r) * rb + b * 34..][..34];
-                    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-                    o[0].0[r * 4..r * 4 + 4].copy_from_slice(&d.to_le_bytes());
-                    let sum: i32 = blk[2..].iter().map(|&w| w as i8 as i32).sum();
-                    o[1].0[r * 4..r * 4 + 4].copy_from_slice(&(-128 * sum).to_le_bytes());
+                    o[r * 2..r * 2 + 2].copy_from_slice(&blk[..2]);
+                    s[r] = -blk[2..].iter().map(|&w| w as i8 as i16).sum::<i16>();
                     for j in 0..8 {
-                        o[2 + j].0[r * 4..r * 4 + 4].copy_from_slice(&blk[2 + 4 * j..2 + 4 * j + 4]);
+                        o[16 + j * 32 + r * 4..16 + j * 32 + r * 4 + 4].copy_from_slice(&blk[2 + 4 * j..2 + 4 * j + 4]);
                     }
                 }
             }
         });
-        Packed8 { data, groups, nb }
+        Packed8 { data, neg_sums, groups, nb }
     }
 
     /// Whole groups of eight rows held.
@@ -323,12 +324,24 @@ impl Packed8 {
 
     /// Bytes held.
     pub fn bytes(&self) -> usize {
-        self.data.len() * 32
+        self.data.len() + self.neg_sums.len() * 2
     }
 
     /// The bytes `of` would hold for `rows` rows of `n` values.
     pub fn bytes_for(rows: usize, n: usize) -> usize {
-        rows / 8 * (n / 32) * PACKED_LANES * 32
+        rows / 8 * (n / 32) * (PACKED_BLOCK + 16)
+    }
+
+    /// Group `g`'s eight rows dotted with `x`, f32 activations, into `out[..8]`: decode's dot, each
+    /// row `dot_q8_0` of its row in the file, bit for bit. Needs `available()`.
+    pub fn dot_f32(&self, g: usize, x: &[f32], out: &mut [f32]) {
+        assert!(Self::available() && g < self.groups && x.len() == self.nb * 32 && out.len() >= 8);
+        let grp = &self.data[g * self.nb * PACKED_BLOCK..(g + 1) * self.nb * PACKED_BLOCK];
+        // SAFETY: `available` was just asserted, so the features the kernel is compiled for are here.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            packed_dot_f32(grp, x, out)
+        }
     }
 
     /// Group `g`'s eight rows dotted with columns `c0..` of `xs`: column `c0 + c`'s eight results in
@@ -336,7 +349,8 @@ impl Packed8 {
     /// whichever columns share its call. Needs `available()`.
     pub fn dot(&self, g: usize, xs: &Q8Cols, c0: usize, out: &mut [f32]) {
         assert!(Self::available() && g < self.groups && xs.n == self.nb * 32 && out.len() % 8 == 0);
-        let grp = &self.data[g * self.nb * PACKED_LANES..(g + 1) * self.nb * PACKED_LANES];
+        let grp = &self.data[g * self.nb * PACKED_BLOCK..(g + 1) * self.nb * PACKED_BLOCK];
+        let sums = &self.neg_sums[g * self.nb * 8..(g + 1) * self.nb * 8];
         let cols = out.len() / 8;
         let mut c = 0;
         while c < cols {
@@ -345,10 +359,10 @@ impl Packed8 {
             #[cfg(target_arch = "x86_64")]
             unsafe {
                 match cols - c {
-                    1 => packed_tile::<1>(grp, xs, c0 + c, o),
-                    2 => packed_tile::<2>(grp, xs, c0 + c, o),
-                    3 => packed_tile::<3>(grp, xs, c0 + c, o),
-                    _ => packed_tile::<4>(grp, xs, c0 + c, o),
+                    1 => packed_tile::<1>(grp, sums, xs, c0 + c, o),
+                    2 => packed_tile::<2>(grp, sums, xs, c0 + c, o),
+                    3 => packed_tile::<3>(grp, sums, xs, c0 + c, o),
+                    _ => packed_tile::<4>(grp, sums, xs, c0 + c, o),
                 }
             }
             c += 4;
@@ -356,25 +370,81 @@ impl Packed8 {
     }
 }
 
+/// One group's eight rows, one lane each, against f32 activations, in `dot_q8_0_avx2`'s arithmetic:
+/// that function keeps eight lanes per row, lane l summing elements l, 8+l, 16+l and 24+l of each
+/// block (a multiply, then three fused steps) and taking the block into its total by the scale.
+/// Here `acc[l]` holds lane l of all eight rows, so each row sees the same operations in the same
+/// order, and the lanes are folded as that function folds them: ((0+4)+(2+6))+((1+5)+(3+7)).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn packed_dot_f32(grp: &[u8], x: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = x.len() / 32;
+    assert!(grp.len() >= nb * PACKED_BLOCK && out.len() >= 8);
+    // SAFETY: block b is grp[b*272 .. b*272+272] and x[b*32 .. b*32+32]; out holds 8; all in bounds
+    // by the assert.
+    unsafe {
+        let (gp, xp) = (grp.as_ptr(), x.as_ptr());
+        // A register holds bytes t = 0..4 of eight rows, a 32-bit lane per row. One byte shuffle
+        // turns each 128-bit half's 4×4 bytes around (dword t = byte t of its four rows) and one
+        // dword permute pairs the halves, so 64-bit lane t holds byte t of rows 0..8 in order, ready
+        // to widen: shuffle-port work, leaving the multiply ports to the arithmetic.
+        let turn = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let pair = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let wide = |v: __m128i| _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v));
+        let mut acc = [_mm256_setzero_ps(); 8];
+        for b in 0..nb {
+            let p = gp.add(b * PACKED_BLOCK);
+            let d = _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i));
+            let xb = xp.add(b * 32);
+            // Element k = l + 8m sits in register k / 4 = 2m + l / 4, byte k % 4 = l % 4: lanes
+            // 0..4 come from the even registers, 4..8 from the odd, m rising through each.
+            for half in 0..2 {
+                let mut s = [_mm256_setzero_ps(); 4];
+                for m in 0..4 {
+                    let v = _mm256_loadu_si256(p.add(16 + (2 * m + half) * 32) as *const __m256i);
+                    let v = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(v, turn), pair);
+                    let (lo, hi) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                    let f = [wide(lo), wide(_mm_srli_si128::<8>(lo)), wide(hi), wide(_mm_srli_si128::<8>(hi))];
+                    for (t, st) in s.iter_mut().enumerate() {
+                        let xv = _mm256_set1_ps(*xb.add(8 * m + 4 * half + t));
+                        *st = if m == 0 { _mm256_mul_ps(f[t], xv) } else { _mm256_fmadd_ps(f[t], xv, *st) };
+                    }
+                }
+                for (t, st) in s.iter().enumerate() {
+                    acc[4 * half + t] = _mm256_fmadd_ps(d, *st, acc[4 * half + t]);
+                }
+            }
+        }
+        let sum = _mm256_add_ps(
+            _mm256_add_ps(_mm256_add_ps(acc[0], acc[4]), _mm256_add_ps(acc[2], acc[6])),
+            _mm256_add_ps(_mm256_add_ps(acc[1], acc[5]), _mm256_add_ps(acc[3], acc[7])),
+        );
+        _mm256_storeu_ps(out.as_mut_ptr(), sum);
+    }
+}
+
 /// One group's eight rows against `N` columns from `c0`. Per block and column: eight AVX-VNNI
 /// steps from the bias give each row's exact integer sum, which is fused into its f32 total with
 /// the product of the two scales, block after block, as the card does.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn packed_tile<const N: usize>(grp: &[Lane32], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn packed_tile<const N: usize>(grp: &[u8], sums: &[i16], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
     use std::arch::x86_64::*;
     let (n, nb) = (xs.n, xs.n / 32);
-    assert!(grp.len() >= nb * PACKED_LANES && xs.u.len() >= (c0 + N) * n && xs.d.len() >= (c0 + N) * nb && out.len() >= N * 8);
-    // SAFETY: block b's registers are grp[b*10 .. b*10+10]; column c's bytes up[c*n + b*32 .. + 32]
-    // and its scale dp[c*nb + b]; out holds N groups of 8; all in bounds by the assert.
+    assert!(grp.len() >= nb * PACKED_BLOCK && sums.len() >= nb * 8 && xs.u.len() >= (c0 + N) * n && xs.d.len() >= (c0 + N) * nb && out.len() >= N * 8);
+    // SAFETY: block b is grp[b*272 .. b*272+272] and sums[b*8 .. b*8+8]; column c's bytes
+    // up[c*n + b*32 .. + 32] and its scale dp[c*nb + b]; out holds N groups of 8; all in bounds by
+    // the assert.
     unsafe {
-        let (gp, up, dp) = (grp.as_ptr() as *const __m256i, xs.u.as_ptr().add(c0 * n), xs.d.as_ptr().add(c0 * nb));
+        let (gp, sp, up, dp) = (grp.as_ptr(), sums.as_ptr(), xs.u.as_ptr().add(c0 * n), xs.d.as_ptr().add(c0 * nb));
         let mut acc = [_mm256_setzero_ps(); N];
         for b in 0..nb {
-            let p = gp.add(b * PACKED_LANES);
-            let dw = _mm256_load_ps(p as *const f32);
-            let bias = _mm256_load_si256(p.add(1));
-            let w: [__m256i; 8] = std::array::from_fn(|j| _mm256_load_si256(p.add(2 + j)));
+            let p = gp.add(b * PACKED_BLOCK);
+            let dw = _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i));
+            // 128 · -Σw: the 128 the unsigned columns carry, taken back off.
+            let bias = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_loadu_si128(sp.add(b * 8) as *const __m128i)));
+            let w: [__m256i; 8] = std::array::from_fn(|j| _mm256_loadu_si256(p.add(16 + j * 32) as *const __m256i));
             for (c, a) in acc.iter_mut().enumerate() {
                 let x = up.add(c * n + b * 32) as *const i32;
                 let mut s = bias;
@@ -635,6 +705,43 @@ mod tests {
                             assert_eq!(got.to_bits(), want.to_bits(), "{cols} columns from {c0}: row {} column {c} is {got}, the card's {want}", g * 8 + r);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_packed_group_dotted_with_f32_activations_is_each_row_by_dot_q8_0_bit_for_bit() {
+        if !Packed8::available() {
+            return println!("SKIPPED — this CPU has no AVX-VNNI");
+        }
+        let mut seed = 0x6a09_e667_f3bc_c908u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Decode reads the packing in place of the file's rows: each row's result must be the one it
+        // gave from the file, so decode's text does not move. Every byte, -128 included.
+        let (rows, nb) = (24, 40);
+        let n = nb * 32;
+        let mut bytes = Vec::new();
+        for _ in 0..rows * nb {
+            let d = (rnd() % 1000 + 1) as f32 * 1e-4 * if rnd() % 2 == 0 { 1.0 } else { -1.0 };
+            let qs: Vec<u8> = (0..32).map(|_| rnd() as u8).collect();
+            bytes.extend(block(d, |i| qs[i] as i8));
+        }
+        let p = Packed8::of(&bytes, rows, n);
+        let rb = nb * 34;
+        for _ in 0..3 {
+            let x: Vec<f32> = (0..n).map(|_| (rnd() % 20001) as f32 * 1e-3 - 10.0).collect();
+            for g in 0..p.groups() {
+                let mut out = [f32::NAN; 8];
+                p.dot_f32(g, &x, &mut out);
+                for r in 0..8 {
+                    let want = dot_q8_0(&bytes[(g * 8 + r) * rb..(g * 8 + r + 1) * rb], &x);
+                    assert_eq!(out[r].to_bits(), want.to_bits(), "row {}: {} packed, {want} from the file", g * 8 + r, out[r]);
                 }
             }
         }

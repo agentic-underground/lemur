@@ -527,6 +527,36 @@ bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-
 context less the 256 tokens to generate and the chat template. `bench-press` is the harness at
 [agentic-underground/bench-press](https://github.com/agentic-underground/bench-press).
 
+## A CPU prompt in equal chunks — Qwen3-0.6B, lemur `b17ed0a` against `4006594`, the server, 2026-12-09
+
+The CPU reads a prompt `--prompt-chunk` tokens at a time, 64 by default, and reads every layer's
+weights once per chunk. Before `4006594`, 535 tokens were read as eight chunks of 64 and a 23-token
+tail. A chunk under 32 tokens keeps decode's f32 sums, so that tail read the whole model again a few
+columns at a time. From `4006594` a packed run splits the prompt into equal chunks, as the card
+already did: nine of 59 or 60 tokens, all read in 8 bits. A run with nothing packed (a model with
+experts, or a CPU without AVX-VNNI) keeps chunks of 64 and a remainder. It landed on main as
+`0f3cf6f` and `b0cbea5`.
+
+Qwen3-0.6B Q8_0 (`Qwen3-0.6B-Q8_0.gguf`) on the server's CPU, the GPUs hidden, lemur's default
+threads. The prompt is one sentence, "On day N the lemur read page N of the manual and wrote down
+what it learned.", repeated for N from 1 up, to 259 and 535 tokens. Each run is a fresh process that
+generates 32 tokens; the rate is [`lemur-trace`](trace.md)'s prompt tokens per second. The two
+builds ran alternately, 7 runs each, with the order swapped every round. The box was shared
+(loadavg 5.6 to 8.4), so the claim is the ratio of the two medians, not either rate. Every run's
+text was the same.
+
+| prompt | `b17ed0a`, median of 7 | `4006594`, median of 7 | ratio of medians | rounds faster |
+|---|---|---|---|---|
+| 259 tokens | 1,032.7 tok/s | 1,038.9 tok/s | 1.01× | 5 of 7 |
+| 535 tokens | 879.1 tok/s | **939.0 tok/s** | **1.07×** | 7 of 7 |
+
+**535 tokens read 1.07× faster, and every round was faster.** At 259 tokens the tail was only
+3 tokens, so the two builds are level.
+
+```sh
+just remote prompt-ab b17ed0a 4006594 --runs 7
+```
+
 ## A first-ever prompt with the experts' pages mapped ahead — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `5c49cfd` against `cf84cb2`, 2026-12-10
 
 A run with no counts file copies every expert its prompt chooses from the mapped file to the card,

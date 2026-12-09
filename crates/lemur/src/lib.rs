@@ -84,16 +84,31 @@ impl Model {
         })
     }
 
-    /// With every layer on the CPU, pack a dense model's Q8_0 matrices eight rows at a time for the
-    /// prompt (`qwen3::Qwen3::pack_for_cpu`), once: call it after placing the model and before
-    /// timing, or the first prompt pays for it. The file's own pages stay mapped as they are; the
-    /// packing is new memory. Returns the bytes packed: 0 where nothing is (layers elsewhere, a
-    /// model with experts, a CPU without AVX-VNNI).
+    /// With every layer on the CPU, pack a dense model's Q8_0 matrices eight rows at a time
+    /// (`qwen3::Qwen3::pack_for_cpu`), once: call it after placing the model and before timing, or
+    /// the first prompt pays for it. The prompt and decode then read the packing and never the
+    /// matrices' rows in the file, so this process's pages of those rows are dropped: the map stays,
+    /// and a later read would fault them back from the page cache. The packing is the same size as
+    /// the rows it replaces. Returns the bytes packed: 0 where nothing is (layers elsewhere, a model
+    /// with experts, a CPU without AVX-VNNI).
     pub fn pack_for_cpu(&self) -> usize {
         if self.gpu.is_some() || !self.ssd_ranges.is_empty() {
             return 0;
         }
-        self.packs.get_or_init(|| self.net.pack_for_cpu(&self.map)).as_ref().map_or(0, qwen3::CpuPacks::bytes)
+        let packs = self.packs.get_or_init(|| {
+            let page = page_size();
+            // Each matrix's pages go as soon as it is packed, so the peak holds one matrix twice, not all.
+            self.net.pack_for_cpu_releasing(&self.map, &mut |off, len| {
+                // inward, so a neighbouring tensor's pages are left alone
+                let (start, end) = (off.div_ceil(page) * page, (off + len) / page * page);
+                if end > start {
+                    // SAFETY: the range lies inside our read-only shared file mapping. MADV_DONTNEED
+                    // on it drops our page-table entries only; a read would fault them back in.
+                    unsafe { libc::madvise(self.map.as_ptr().add(start) as *mut libc::c_void, end - start, libc::MADV_DONTNEED) };
+                }
+            })
+        });
+        packs.as_ref().map_or(0, qwen3::CpuPacks::bytes)
     }
 
     /// Run the first `n` layers whole on the GPU, their weights and KV cache in VRAM (and the
@@ -283,10 +298,14 @@ impl Model {
             g.begin_kv(prompt_ids.len() + max_new, self.kv == qwen3::KvType::F16)?;
         }
         let mut next = 0;
-        if self.gpu.is_none() && self.ssd_ranges.is_empty() && !prompt_ids.is_empty() {
-            // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
+        let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
+        if cpu_only {
             self.pack_for_cpu();
-            let packs = self.packs.get().and_then(Option::as_ref);
+        }
+        // Decode reads the packed matrices from their packing, as the prompt does.
+        let packs = self.packs.get().and_then(Option::as_ref).filter(|_| cpu_only);
+        if cpu_only && !prompt_ids.is_empty() {
+            // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
             let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.prompt_chunk, packs)?;
             next = qwen3::argmax_on(&logits, threads::active_team());
         } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
@@ -313,7 +332,7 @@ impl Model {
             if n == max_new {
                 break;
             }
-            next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, next)?;
+            next = self.net.next_token_packed(&self.map, self.gpu.as_ref(), &mut s, next, packs)?;
             self.release_ssd_layers();
         }
         Ok(n)
