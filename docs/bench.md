@@ -561,6 +561,65 @@ lemur run --model qwen3-30b-a3b --raw --ignore-eos --max-tokens 32 --experts-fil
     --prompt-file prompt.txt --trace --trace-out trace.json
 ```
 
+## A long document's first token, same text — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `45f5e49` against `37708b0`, 2026-12-10
+
+From `37708b0`, the 30B's prompt attention reads its queries once per block instead of once per
+64-position tile, and reads K and V from shared memory 16 bytes at a time. Every output keeps the
+same summation order as before, so it reads the prompt to the same bits and writes the same text.
+A unit test compares the new kernel's outputs with a frozen copy of the old one, bit for bit. It
+covers 7 shapes: Qwen3-30B-A3B's and Qwen3-0.6B's heads, caches of 0 to 4,097 positions, prompt
+chunks of 1 to 1,024 rows with ragged tails, and f16 and f32 caches. Run with the old kernel's
+summation order reversed, it fails. When these runs were timed, **the test covered caches only up
+to 4,097 positions**, and at 16k and 65k the evidence was that both builds wrote the same text,
+byte for byte. The test now covers caches up to 65,000 positions: two more shapes check the 30B
+after 16,383 and 65,000 cached positions, and it fails if the summation order is reversed only
+from position 8,192 on, which none of the first 7 shapes reach. The change landed on
+main as `920d00b`, rebased onto other work, so `920d00b` itself was not timed here. Between
+`45f5e49` and `37708b0`, main also gained `7250d25`, a change to the CPU's prompt attention. The
+30B's attention here runs on the card.
+
+Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on one RTX 3090
+(24 GB) of the server, lemur's default placement with `--experts-file none`. Past 40,960 tokens
+lemur reads with YaRN. The document states one number, 48213, in its first sentence, then
+repeats "On day N the lemur read page N of the manual and wrote down what it learned." Its last
+line asks for the number. Each run generates 16 tokens. One run per build and length: the `45f5e49`
+runs came first, and the `37708b0` runs about 90 minutes later the same night. The first-token
+clock is lemur's own, from the model being ready to the first token; load is shown apart.
+
+| prompt tokens | lemur | first token | prompt tok/s | load |
+|---|---|---|---|---|
+| 16,272 | `45f5e49` | 35.23 s | 484.6 | 1.66 s |
+| 16,272 | `37708b0` | **29.97 s** | **598.7** | 2.79 s |
+| 65,486 | `45f5e49` | 275.12 s | 238.6 | 0.68 s |
+| 65,486 | `37708b0` | **204.40 s** | **321.4** | 0.64 s |
+
+**The first token comes 1.18× sooner at 16k and 1.35× sooner at 65k, and both builds wrote the same
+text at both lengths:** " 48213" at 16k and " 48213." at 65k, each followed by "Okay, let's see.
+The user provided". Measured alone, the attention kernel reads one 1,024-row prompt chunk 1.59×
+faster after 15,360 cached positions and 1.52× faster after 64,512. The rest of the run is
+unchanged, so the whole first token gains less.
+
+```sh
+lemur run --model qwen3-30b-a3b --raw --max-tokens 16 --experts-file none \
+    --prompt-file doc.txt --trace --trace-out trace.json
+```
+
+### The same document at 121,808 tokens — lemur `920d00b`, 2026-12-10
+
+The same model, card, document and placement as above, with no placement flags. The document is
+built the same way, with the fact still in its first sentence, and runs to 121,808 tokens, inside
+the 131,072 that YaRN reaches. lemur's fit placed all 48 layers and 10 GiB of experts on the card
+and sized it for 121,824 positions. One run of main at `920d00b`, which carries the attention above.
+
+| prompt tokens | lemur | first token | prompt tok/s | load | decode tok/s, 16 tokens |
+|---|---|---|---|---|---|
+| 121,808 | `920d00b` | 611.32 s | 199.6 | 1.08 s | 9.8 |
+
+**The 30B read 121,808 tokens on one 24 GB card and recalled the fact:** " 48213", then "Okay,
+let's try to figure out what". **No other build was run at this length**, so there is no baseline
+time and no reference text to compare it with. The run shows that the fact was found, not that the
+text matches an earlier build's. The bit test above does not reach this length.
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at

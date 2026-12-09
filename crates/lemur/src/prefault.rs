@@ -84,14 +84,16 @@ mod tests {
     use memmap2::Mmap;
     use std::io::Write;
 
-    /// Resident pages of this process backed by a file: RssFile, plus RssShmem, which is where a
-    /// file on tmpfs (a /tmp that lives in memory) is counted.
-    fn rss_file_kib() -> u64 {
-        let s = std::fs::read_to_string("/proc/self/status").unwrap();
-        let kib = |key: &str| -> u64 {
-            s.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.split_whitespace().next()).unwrap().parse().unwrap()
-        };
-        kib("RssFile:") + kib("RssShmem:")
+    /// Pages of `map` this process has mapped, in KiB: the Rss of its own entry in /proc/self/smaps.
+    /// One mapping's count, so pages other threads map elsewhere in the process do not reach it,
+    /// and it holds for a file on disk and on tmpfs alike.
+    fn mapped_kib(map: &[u8]) -> u64 {
+        let start = format!("{:x}-", map.as_ptr() as usize);
+        let s = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut lines = s.lines().skip_while(|l| !l.starts_with(&start));
+        assert!(lines.next().is_some(), "no smaps entry starts at {start}");
+        let rss = lines.find_map(|l| l.strip_prefix("Rss:")).expect("the entry's Rss");
+        rss.split_whitespace().next().unwrap().parse().unwrap()
     }
 
     #[test]
@@ -102,7 +104,15 @@ mod tests {
         f.flush().unwrap();
         // SAFETY: the file is ours and read-only from here.
         let map = unsafe { Mmap::map(&f) }.unwrap();
-        let before = rss_file_kib();
+        // Another mapping touched while the helper runs, as the tests beside this one do.
+        let mut g = tempfile_in_target();
+        g.write_all(&vec![9u8; mib << 20]).unwrap();
+        g.flush().unwrap();
+        // SAFETY: the file is ours and read-only from here.
+        let bystander = unsafe { Mmap::map(&g) }.unwrap();
+        let before = mapped_kib(&map);
+        let touched: u64 = bystander.iter().step_by(4096).map(|&b| u64::from(b)).sum();
+        assert_eq!(touched, 9 * (bystander.len() / 4096) as u64, "the bystander's pages were read");
         // The first half only.
         // SAFETY: `map` outlives the helper, which is joined below.
         if let Err(errno) = unsafe { Prefault::start(&map, vec![(0, (mib / 2) << 20)]) }.join() {
@@ -111,7 +121,7 @@ mod tests {
             eprintln!("skipped: the kernel refused MADV_POPULATE_READ with errno {errno}");
             return;
         }
-        let grew = rss_file_kib() - before;
+        let grew = mapped_kib(&map) - before;
         assert!(grew >= ((mib as u64 / 2) << 10) * 9 / 10, "the helper mapped {grew} KiB of the {} KiB it was given", (mib / 2) << 10);
         assert!(grew <= ((mib as u64 / 2) << 10) * 11 / 10 + 1024, "the helper mapped {grew} KiB, past the {} KiB it was given", (mib / 2) << 10);
     }

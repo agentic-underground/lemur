@@ -3170,8 +3170,10 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
         let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         let module = flash_module(&ctx);
         // The 30B's heads and the 0.6B's; chunks from one row to a full 1024 after short and long
-        // caches, ragged where B*G is not a multiple of 64 and where p0 + b is not of 64.
-        let shapes = [(32, 4, 0, 1), (32, 4, 0, 300), (32, 4, 1000, 1024), (32, 4, 4097, 77), (16, 8, 37, 300), (16, 8, 0, 64), (16, 8, 130, 5)];
+        // caches, ragged where B*G is not a multiple of 64 and where p0 + b is not of 64. The 30B's
+        // at ~16k and ~65k cached positions too: the lengths its long documents run at.
+        let shapes = [(32, 4, 0, 1), (32, 4, 0, 300), (32, 4, 1000, 1024), (32, 4, 4097, 77), (16, 8, 37, 300), (16, 8, 0, 64), (16, 8, 130, 5),
+                      (32, 4, 16_383, 300), (32, 4, 65_000, 77)];
         for (n, &(nh, nkv, p0, b)) in shapes.iter().enumerate() {
             let (q, kc, vc) = flash_inputs(0x5eed_f1a5_0000_0001 + n as u64, nh, nkv, p0, b);
             for (half, new, old) in [(true, "attn_flash_h", "attn_flash_main_h"), (false, "attn_flash", "attn_flash_main")] {
