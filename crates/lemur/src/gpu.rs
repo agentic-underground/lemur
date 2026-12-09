@@ -527,9 +527,10 @@ extern "C" __global__ void attn_partial_h(float* part, const float* q, const uns
 template <typename C>
 __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C* kc, const C* vc,
                                              int nh, int nkv, const int* posp, float scale, int B) {
-    // Qs[32][68] and Ks[32][65] for a slice of 32 dimensions, or Vs[32][128] for half a tile; then Ps[64][65].
-    __shared__ __align__(16) float sh[4256 + 64 * 65];
-    float *Qs = sh, *Ks = sh + 32 * 68, *Vs = sh, *Ps = sh + 4256;
+    // Qs[128][64]: the block's 64 query vectors, read from q once; then Ks[32][65] for a slice of 32
+    // dimensions, or Vs[32][128] for half a tile, in the 16 KiB after them. 48 KiB in all.
+    __shared__ __align__(16) float sh[128 * 64 + 32 * 128];
+    float *Qs = sh, *Ks = sh + 128 * 64, *Vs = sh + 128 * 64;
     const int hd = 128;
     int kvh = blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp;
     int g0 = blockIdx.y * 64, ng = B * G;
@@ -546,6 +547,11 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
 #pragma unroll
         for (int j = 0; j < 8; j++) o[i][j] = 0.0f;
     }
+#pragma unroll 4
+    for (int u = 0; u < 32; u++) {
+        int i = tid + 256 * u, r = i >> 7, d = i & 127, g = g0 + r;
+        Qs[d * 64 + r] = g < ng ? q[((size_t)(g / G) * nh + kvh * G + g % G) * hd + d] : 0.0f;
+    }
     for (int t0 = 0; t0 < top; t0 += 64) {
         float s[4][4];
 #pragma unroll
@@ -554,19 +560,25 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
             for (int j = 0; j < 4; j++) s[i][j] = 0.0f;
         for (int d0 = 0; d0 < hd; d0 += 32) {
             __syncthreads();
+            // Ks[32][68], positions x, x+16, x+32, x+48 side by side at 4x: the four a thread scores
+            // come in one 16-byte read. Thread (dd, x) stores one such run of four.
 #pragma unroll
-            for (int u = 0; u < 8; u++) {
-                int i = tid + 256 * u, r = i >> 5, dd = i & 31, g = g0 + r, t = t0 + r;
-                Qs[dd * 68 + r] = g < ng ? q[((size_t)(g / G) * nh + kvh * G + g % G) * hd + d0 + dd] : 0.0f;
-                Ks[dd * 65 + r] = t < top ? kv_ld(kc, (size_t)t * kvd + kvh * hd + d0 + dd) : 0.0f;
+            for (int u = 0; u < 2; u++) {
+                int dd = tid & 31, x = (tid >> 5) + 8 * u;
+                float k4[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    int t = t0 + x + 16 * j;
+                    k4[j] = t < top ? kv_ld(kc, (size_t)t * kvd + kvh * hd + d0 + dd) : 0.0f;
+                }
+                *(float4*)&Ks[dd * 68 + 4 * x] = make_float4(k4[0], k4[1], k4[2], k4[3]);
             }
             __syncthreads();
 #pragma unroll 8
             for (int dd = 0; dd < 32; dd++) {
-                float4 qv = *(const float4*)&Qs[dd * 68 + 4 * ty];
-                float qa[4] = {qv.x, qv.y, qv.z, qv.w}, kv[4];
-#pragma unroll
-                for (int j = 0; j < 4; j++) kv[j] = Ks[dd * 65 + tx + 16 * j];
+                float4 qv = *(const float4*)&Qs[(d0 + dd) * 64 + 4 * ty];
+                float4 k4 = *(const float4*)&Ks[dd * 68 + 4 * tx];
+                float qa[4] = {qv.x, qv.y, qv.z, qv.w}, kv[4] = {k4.x, k4.y, k4.z, k4.w};
 #pragma unroll
                 for (int i = 0; i < 4; i++)
 #pragma unroll
@@ -588,7 +600,7 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float p = expf(s[i][j] - mx);
-                Ps[(4 * ty + i) * 65 + tx + 16 * j] = p;
+                s[i][j] = p;
                 sum += p;
             }
 #pragma unroll
@@ -598,6 +610,10 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
 #pragma unroll
             for (int j = 0; j < 8; j++) o[i][j] *= alpha;
         }
+        // Position r's probabilities are s[.][r / 16] of lane r % 16 in this thread's half-warp: a
+        // shuffle hands the values themselves over, so every product and its order are main's.
+        int half = tid & 16;
+#pragma unroll
         for (int h = 0; h < 2; h++) {
             __syncthreads();
 #pragma unroll
@@ -606,13 +622,15 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
                 *(float4*)&Vs[r * 128 + d4] = t < top ? kv_ld4(vc, (size_t)t * kvd + kvh * hd + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             __syncthreads();
-#pragma unroll 4
+#pragma unroll
             for (int r = 0; r < 32; r++) {
                 float p[4], v[8];
 #pragma unroll
-                for (int i = 0; i < 4; i++) p[i] = Ps[(4 * ty + i) * 65 + 32 * h + r];
-#pragma unroll
-                for (int j = 0; j < 8; j++) v[j] = Vs[r * 128 + tx + 16 * j];
+                for (int i = 0; i < 4; i++) p[i] = __shfl_sync(0xffffffffu, s[i][(32 * h + r) >> 4], half | (r & 15));
+                // Output dimensions 4tx..4tx+3 and 64+4tx..64+4tx+3: two 16-byte reads of V a
+                // position. No sum crosses threads here, so which thread owns a dimension is free.
+                float4 va = *(const float4*)&Vs[r * 128 + 4 * tx], vb = *(const float4*)&Vs[r * 128 + 64 + 4 * tx];
+                v[0] = va.x, v[1] = va.y, v[2] = va.z, v[3] = va.w, v[4] = vb.x, v[5] = vb.y, v[6] = vb.z, v[7] = vb.w;
 #pragma unroll
                 for (int i = 0; i < 4; i++)
 #pragma unroll
@@ -626,15 +644,15 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
         if (g < ng) {
             float* out = att + ((size_t)(g / G) * nh + kvh * G + g % G) * hd;
 #pragma unroll
-            for (int j = 0; j < 8; j++) out[tx + 16 * j] = o[i][j] / l[i];
+            for (int j = 0; j < 8; j++) out[(j >> 2) * 64 + 4 * tx + (j & 3)] = o[i][j] / l[i];
         }
     }
 }
-extern "C" __global__ void __launch_bounds__(256) attn_flash(float* att, const float* q, const float* kc, const float* vc,
+extern "C" __global__ void __launch_bounds__(256, 2) attn_flash(float* att, const float* q, const float* kc, const float* vc,
                                                              int nh, int nkv, const int* posp, float scale, int B) {
     attn_flash_t(att, q, kc, vc, nh, nkv, posp, scale, B);
 }
-extern "C" __global__ void __launch_bounds__(256) attn_flash_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+extern "C" __global__ void __launch_bounds__(256, 2) attn_flash_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                                int nh, int nkv, const int* posp, float scale, int B) {
     attn_flash_t(att, q, kc, vc, nh, nkv, posp, scale, B);
 }
@@ -2962,6 +2980,229 @@ mod tests {
         assert!(bits(&stream.clone_dtoh(&gb).unwrap(), &want_g), "silu(gate) * up");
         assert_eq!(i8s(stream.clone_dtoh(&sq).unwrap()), want_sq, "silu(gate) * up rounded to int8");
         assert!(bits(&stream.clone_dtoh(&sd).unwrap(), &want_sd), "silu(gate) * up's scales");
+    }
+
+    /// attn_flash_t as main 5c49cfd has it, renamed: the bits every faster attn_flash must keep.
+    const ATTN_FLASH_MAIN: &str = r#"
+template <typename C>
+__device__ __forceinline__ void attn_flash_main_t(float* att, const float* q, const C* kc, const C* vc,
+                                             int nh, int nkv, const int* posp, float scale, int B) {
+    __shared__ __align__(16) float sh[4256 + 64 * 65];
+    float *Qs = sh, *Ks = sh + 32 * 68, *Vs = sh, *Ps = sh + 4256;
+    const int hd = 128;
+    int kvh = blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp;
+    int g0 = blockIdx.y * 64, ng = B * G;
+    int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    int top = p0 + (min(g0 + 64, ng) - 1) / G + 1;
+    int qpos[4];
+    float m[4], l[4], o[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int g = g0 + 4 * ty + i;
+        qpos[i] = g < ng ? p0 + g / G : -1;
+        m[i] = -3.0e38f;
+        l[i] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j++) o[i][j] = 0.0f;
+    }
+    for (int t0 = 0; t0 < top; t0 += 64) {
+        float s[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) s[i][j] = 0.0f;
+        for (int d0 = 0; d0 < hd; d0 += 32) {
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                int i = tid + 256 * u, r = i >> 5, dd = i & 31, g = g0 + r, t = t0 + r;
+                Qs[dd * 68 + r] = g < ng ? q[((size_t)(g / G) * nh + kvh * G + g % G) * hd + d0 + dd] : 0.0f;
+                Ks[dd * 65 + r] = t < top ? kv_ld(kc, (size_t)t * kvd + kvh * hd + d0 + dd) : 0.0f;
+            }
+            __syncthreads();
+#pragma unroll 8
+            for (int dd = 0; dd < 32; dd++) {
+                float4 qv = *(const float4*)&Qs[dd * 68 + 4 * ty];
+                float qa[4] = {qv.x, qv.y, qv.z, qv.w}, kv[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) kv[j] = Ks[dd * 65 + tx + 16 * j];
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 4; j++) s[i][j] = fmaf(qa[i], kv[j], s[i][j]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float mx = m[i];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int t = t0 + tx + 16 * j;
+                s[i][j] = t <= qpos[i] ? s[i][j] * scale : -3.0e38f;
+                mx = fmaxf(mx, s[i][j]);
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            float alpha = expf(m[i] - mx), sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float p = expf(s[i][j] - mx);
+                Ps[(4 * ty + i) * 65 + tx + 16 * j] = p;
+                sum += p;
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            l[i] = l[i] * alpha + sum;
+            m[i] = mx;
+#pragma unroll
+            for (int j = 0; j < 8; j++) o[i][j] *= alpha;
+        }
+        for (int h = 0; h < 2; h++) {
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int i = tid + 256 * u, r = i >> 5, d4 = (i & 31) * 4, t = t0 + 32 * h + r;
+                *(float4*)&Vs[r * 128 + d4] = t < top ? kv_ld4(vc, (size_t)t * kvd + kvh * hd + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            __syncthreads();
+#pragma unroll 4
+            for (int r = 0; r < 32; r++) {
+                float p[4], v[8];
+#pragma unroll
+                for (int i = 0; i < 4; i++) p[i] = Ps[(4 * ty + i) * 65 + 32 * h + r];
+#pragma unroll
+                for (int j = 0; j < 8; j++) v[j] = Vs[r * 128 + tx + 16 * j];
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 8; j++) o[i][j] = fmaf(p[i], v[j], o[i][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int g = g0 + 4 * ty + i;
+        if (g < ng) {
+            float* out = att + ((size_t)(g / G) * nh + kvh * G + g % G) * hd;
+#pragma unroll
+            for (int j = 0; j < 8; j++) out[tx + 16 * j] = o[i][j] / l[i];
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) attn_flash_main(float* att, const float* q, const float* kc, const float* vc,
+                                                             int nh, int nkv, const int* posp, float scale, int B) {
+    attn_flash_main_t(att, q, kc, vc, nh, nkv, posp, scale, B);
+}
+extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                               int nh, int nkv, const int* posp, float scale, int B) {
+    attn_flash_main_t(att, q, kc, vc, nh, nkv, posp, scale, B);
+}
+"#;
+
+    /// attn_flash and the main copy, compiled in one module as the app compiles attn_flash.
+    fn flash_module(ctx: &std::sync::Arc<cudarc::driver::CudaContext>) -> std::sync::Arc<cudarc::driver::CudaModule> {
+        ctx.load_module(cudarc::nvrtc::compile_ptx(format!("{}\n{ATTN_FLASH_MAIN}", super::KERNELS)).unwrap()).unwrap()
+    }
+
+    /// One launch of a chunk-attention kernel as Gpu::prefill launches attn_flash: (nh, nkv, p0, b)
+    /// over caches of p0 + b positions, f16 (`half`) or f32. Returns att and the launch's seconds.
+    #[allow(clippy::too_many_arguments)]
+    fn flash_run(ctx: &std::sync::Arc<cudarc::driver::CudaContext>, f: &cudarc::driver::CudaFunction, half: bool,
+                 q: &[f32], kc: &[f32], vc: &[f32], nh: usize, nkv: usize, p0: usize, b: usize, reps: usize) -> (Vec<f32>, f64) {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let hd = 128usize;
+        let stream = ctx.new_stream().unwrap();
+        let h = |c: &[f32]| -> Vec<u16> { c.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect() };
+        let qs = stream.clone_htod(q).unwrap();
+        let pos = stream.clone_htod(&[p0 as i32]).unwrap();
+        let mut att = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+        let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
+        let cfg = LaunchConfig { grid_dim: (nkv as u32, (b * nh / nkv).div_ceil(64) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let (k16, v16, k32, v32) = if half {
+            (Some(stream.clone_htod(&h(kc)).unwrap()), Some(stream.clone_htod(&h(vc)).unwrap()), None, None)
+        } else {
+            (None, None, Some(stream.clone_htod(kc).unwrap()), Some(stream.clone_htod(vc).unwrap()))
+        };
+        let launch = |att: &mut cudarc::driver::CudaSlice<f32>| {
+            let mut l = stream.launch_builder(f);
+            l.arg(att).arg(&qs);
+            if half {
+                l.arg(k16.as_ref().unwrap()).arg(v16.as_ref().unwrap());
+            } else {
+                l.arg(k32.as_ref().unwrap()).arg(v32.as_ref().unwrap());
+            }
+            l.arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
+            // SAFETY: q and att hold b*nh*hd floats; the caches (p0 + b)*nkv*hd values; hd == 128.
+            unsafe { l.launch(cfg) }.unwrap();
+        };
+        launch(&mut att);
+        stream.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            launch(&mut att);
+        }
+        stream.synchronize().unwrap();
+        let secs = t.elapsed().as_secs_f64() / reps.max(1) as f64;
+        (stream.clone_dtoh(&att).unwrap(), secs)
+    }
+
+    fn flash_inputs(seed: u64, nh: usize, nkv: usize, p0: usize, b: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let mut s = seed;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (hd, cap) = (128usize, p0 + b);
+        let q: Vec<f32> = (0..b * nh * hd).map(|_| (rnd() % 8001) as f32 / 1000.0 - 4.0).collect();
+        // Mostly in [-1, 1], with every 97th value large, so some rows' scores span far and their
+        // probabilities underflow, as a real head's do.
+        let mut cache = || -> Vec<f32> {
+            (0..cap * nkv * hd).map(|i| (rnd() % 2001) as f32 / 1000.0 - 1.0 + if i % 97 == 0 { 6.0 } else { 0.0 }).collect()
+        };
+        let (kc, vc) = (cache(), cache());
+        (q, kc, vc)
+    }
+
+    #[test]
+    fn a_faster_flash_attention_keeps_every_bit_of_mains() {
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let module = flash_module(&ctx);
+        // The 30B's heads and the 0.6B's; chunks from one row to a full 1024 after short and long
+        // caches, ragged where B*G is not a multiple of 64 and where p0 + b is not of 64.
+        let shapes = [(32, 4, 0, 1), (32, 4, 0, 300), (32, 4, 1000, 1024), (32, 4, 4097, 77), (16, 8, 37, 300), (16, 8, 0, 64), (16, 8, 130, 5)];
+        for (n, &(nh, nkv, p0, b)) in shapes.iter().enumerate() {
+            let (q, kc, vc) = flash_inputs(0x5eed_f1a5_0000_0001 + n as u64, nh, nkv, p0, b);
+            for (half, new, old) in [(true, "attn_flash_h", "attn_flash_main_h"), (false, "attn_flash", "attn_flash_main")] {
+                let (got, _) = flash_run(&ctx, &module.load_function(new).unwrap(), half, &q, &kc, &vc, nh, nkv, p0, b, 0);
+                let (want, _) = flash_run(&ctx, &module.load_function(old).unwrap(), half, &q, &kc, &vc, nh, nkv, p0, b, 0);
+                let moved = got.iter().zip(&want).position(|(a, w)| a.to_bits() != w.to_bits());
+                assert!(moved.is_none(), "{new} at nh {nh} nkv {nkv} p0 {p0} b {b}: att[{0}] = {1:e}, main {2:e}",
+                        moved.unwrap(), got[moved.unwrap()], want[moved.unwrap()]);
+            }
+        }
+    }
+
+    /// How long one 1024-row chunk of the 30B attends after 15k and 64k cached positions, main's
+    /// kernel against this one.  just remote quiet gpu-test flash_bench
+    #[test]
+    #[ignore]
+    fn flash_bench() {
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let module = flash_module(&ctx);
+        for name in ["attn_flash_main_h", "attn_flash_h"] {
+            let f = module.load_function(name).unwrap();
+            println!("flash_bench {name}: {} registers, {} B spilled a thread, {} B shared, {} blocks an SM", f.num_regs().unwrap(),
+                     f.local_size_bytes().unwrap(), f.shared_size_bytes().unwrap(),
+                     f.occupancy_max_active_blocks_per_multiprocessor(256, 0, None).unwrap());
+        }
+        for p0 in [15_360usize, 64_512] {
+            let (q, kc, vc) = flash_inputs(7, 32, 4, p0, 1024);
+            let (_, old) = flash_run(&ctx, &module.load_function("attn_flash_main_h").unwrap(), true, &q, &kc, &vc, 32, 4, p0, 1024, 3);
+            let (_, new) = flash_run(&ctx, &module.load_function("attn_flash_h").unwrap(), true, &q, &kc, &vc, 32, 4, p0, 1024, 3);
+            println!("flash_bench p0 {p0} b 1024: main {:.2} ms · this {:.2} ms · {:.2}x", old * 1e3, new * 1e3, old / new);
+        }
     }
 
     #[test]

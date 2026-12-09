@@ -140,12 +140,14 @@ fn a_person_with_a_short_prompt_on_the_cpu_gets_the_token_by_token_answer() {
     same_answer(24, 528);
 }
 
-// PENDING, not failing: the race is red until lemur beats llama.cpp, and a red race on main would
-// make every release check read red. The commit that beats 718.6 / 789.8 at lemur's default thread
-// count removes these `ignore`s.
-// Run them on the board's machine with `cargo test -p story --test cpu_prompt_race -- --ignored`.
+// ON DEMAND, not a landing gate. At lemur 5c49cfd's default 14 threads the server's sweep harness
+// (n=5, medians [min–max]) read 1,074.9 [1,028.2–1,223.8] tok/s against 718.6, and 878.0
+// [826.4–943.1] against 789.8: the second's worst run is only 5% clear, taken under load. A gate
+// that a neighbouring lane's load can turn red is worse than none, so these stay `ignore`d and run
+// at the integration level: on the board's machine, quiet and under the server lock, with
+// `cargo test -p story --test cpu_prompt_race -- --ignored`.
 #[test]
-#[ignore = "PENDING until lemur at its default thread count beats llama.cpp on the CPU: llama.cpp reads 718.6 tok/s at 264 tokens (board at 7250d25); lemur 7250d25 reads 1272.5 there at a hand-picked 24 threads, and its default is untested"]
+#[ignore = "ON DEMAND, under the server lock: llama.cpp reads 718.6 tok/s at 264 tokens (board at 7250d25); lemur 5c49cfd at its default 14 threads read a median 1,074.9 in the sweep harness, not yet in this test"]
 fn a_person_with_a_264_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
     let _file = story::model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {
@@ -155,7 +157,7 @@ fn a_person_with_a_264_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp
 }
 
 #[test]
-#[ignore = "PENDING until lemur at its default thread count beats llama.cpp on the CPU: llama.cpp reads 789.8 tok/s at 528 tokens (board at 7250d25); lemur 7250d25 reads 1035.0 there at a hand-picked 24 threads, and its default is untested"]
+#[ignore = "ON DEMAND, under the server lock: llama.cpp reads 789.8 tok/s at 528 tokens (board at 7250d25); lemur 5c49cfd at its default 14 threads read a median 878.0 in the sweep harness, worst run 826.4 under load (5% clear), not yet in this test"]
 fn a_person_with_a_528_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
     let _file = story::model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {

@@ -473,8 +473,15 @@ impl Qwen3 {
         if s.pos + tokens.len() > s.cap {
             return Err(format!("context full at {} tokens", s.cap));
         }
+        // Equal chunks of at most `chunk`, as `prefill_gpu` reads them: 535 tokens in chunks of 64
+        // are nine of 59 or 60, all read in 8 bits, not eight of 64 and a 23-token tail under
+        // GEMM_MIN that reads the whole model again in decode's f32. Only a packed run splits so:
+        // an unpacked one (a model with experts, a CPU without AVX-VNNI) reads every chunk in f32,
+        // so it keeps chunks of `chunk` and a remainder, as it always has.
+        let parts = tokens.len().div_ceil(chunk.max(1));
+        let size = if packs.is_some() { tokens.len().div_ceil(parts) } else { chunk.max(1) };
         let mut last = Vec::new();
-        for part in tokens.chunks(chunk.max(1)) {
+        for part in tokens.chunks(size) {
             last = self.forward_chunk(file, s, part, packs);
         }
         Ok(self.head_logits(file, &last))
@@ -1943,6 +1950,31 @@ mod tests {
             let k16: Vec<f16> = kf.iter().map(|&x| f16::from_f32(x)).collect();
             let v16: Vec<f16> = vf.iter().map(|&x| f16::from_f32(x)).collect();
             check::<f16>(&q, &k16, &v16, pos0, b, heads, &bits);
+        }
+    }
+
+    #[test]
+    fn a_packed_prompt_with_a_short_remainder_reads_every_token_in_8_bits_in_even_chunks() {
+        // 70 tokens in chunks of at most 64 are 35 + 35, as the card splits them, not 64 and a 6-token
+        // tail read in decode's f32: a tail under GEMM_MIN read the whole model again for a few tokens.
+        let mut rnd = xorshift(0x3c6e_f372_fe94_f82b);
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false]);
+        let Some(packs) = net.pack_for_cpu(&file) else {
+            println!("no AVX-VNNI here: nothing is packed and every chunk keeps f32, so there is nothing to split");
+            return;
+        };
+        let tokens: Vec<u32> = (0..70).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        assert!(70 - 64 < crate::gpu::GEMM_MIN && 35 >= crate::gpu::GEMM_MIN, "64 leaves a tail under GEMM_MIN and 35 does not");
+        for kv in [KvType::F32, KvType::F16] {
+            let read = |chunk: usize| {
+                let mut s = net.session(80, kv);
+                let l = net.prefill_packed(&file, &mut s, &tokens, chunk, Some(&packs)).unwrap();
+                assert_eq!(s.pos, 70, "{kv:?}, chunks of {chunk}: position");
+                l
+            };
+            let at = bits(&read(64)).iter().zip(bits(&read(35))).position(|(a, b)| *a != b);
+            assert!(at.is_none(), "{kv:?}: 70 tokens in chunks of 64 differ from 35 + 35, first at {at:?}");
         }
     }
 
