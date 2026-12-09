@@ -855,9 +855,14 @@ pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
     // so with no packing (no AVX-VNNI, or past PACK_LIMIT) the prompt keeps f32 and is never slower.
     let packed = |m: &Mat| packs.and_then(|p| p.get(m)).is_some();
     let mut quants: Vec<(*const f32, quant::Q8Cols)> = Vec::new();
+    // The roundings are made into the last call's buffers, kept on this thread (`Q8Cols::refill_on`).
+    let mut spare = Q8_SPARE.with(|s| std::mem::take(&mut *s.borrow_mut()));
     for (m, x, _) in jobs.iter() {
         if q8 && packed(m) && m.dtype == DType::Q8_0 && m.cols % 32 == 0 && !quants.iter().any(|(p, _)| *p == x.as_ptr()) {
-            quants.push((x.as_ptr(), quant::Q8Cols::of_on(x, m.cols, team)));
+            // The spare that held this size last time, so its buffers neither grow nor shrink.
+            let at = spare.iter().position(|s| s.q.len() == x.len());
+            let into = at.map(|i| spare.remove(i)).unwrap_or_else(|| quant::Q8Cols { q: Vec::new(), u: Vec::new(), d: Vec::new(), n: m.cols });
+            quants.push((x.as_ptr(), into.refill_on(x, m.cols, team)));
         }
     }
     let mut tasks: Vec<ColRows> = Vec::new();
@@ -915,6 +920,21 @@ pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
         Some(team) => team.run(tasks.len(), &|i| one(&tasks[i])),
         None => tasks.par_iter().for_each(one),
     }
+    drop(tasks);
+    spare.extend(quants.into_iter().map(|(_, q)| q));
+    let keep = spare.len().saturating_sub(Q8_SPARES);
+    spare.drain(..keep);
+    Q8_SPARE.with(|s| *s.borrow_mut() = spare);
+}
+
+/// Roundings kept per thread: one per input size a dense layer rounds (q/k/v's and gate/up's input,
+/// o's, down's), with one to spare.
+const Q8_SPARES: usize = 4;
+
+thread_local! {
+    /// `matmul_group_on`'s roundings of its inputs, kept for the next call on this thread, the
+    /// least recently used dropped past Q8_SPARES; each is reused only for an input of its size.
+    static Q8_SPARE: std::cell::RefCell<Vec<quant::Q8Cols>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {

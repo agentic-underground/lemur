@@ -114,12 +114,21 @@ impl Q8Cols {
     /// `of`, its blocks shared out over `team` (the rayon pool without one). Each block is rounded
     /// alone, so the bytes are the same however the blocks are shared out.
     pub fn of_on(xs: &[f32], n: usize, team: Option<&crate::threads::Team>) -> Q8Cols {
+        Q8Cols { q: Vec::new(), u: Vec::new(), d: Vec::new(), n }.refill_on(xs, n, team)
+    }
+
+    /// `of_on` into this one's buffers, grown where they are short and never cleared: every byte
+    /// and scale is written before it is read, so the result is `of_on`'s, byte for byte. A
+    /// prompt's every layer rounds inputs of the same sizes, and fresh buffers of megabytes each
+    /// were fresh pages, faulted in on every call.
+    pub fn refill_on(self, xs: &[f32], n: usize, team: Option<&crate::threads::Team>) -> Q8Cols {
         use rayon::prelude::*;
         debug_assert!(n % 32 == 0 && xs.len() % n.max(1) == 0);
         let blocks = xs.len() / 32;
-        let mut q = vec![0i8; blocks * 32];
-        let mut u = vec![0u8; blocks * 32];
-        let mut d = vec![0.0f32; blocks];
+        let Q8Cols { mut q, mut u, mut d, .. } = self;
+        q.resize(blocks * 32, 0);
+        u.resize(blocks * 32, 0);
+        d.resize(blocks, 0.0);
         const PER: usize = 128;
         struct Out(*mut i8, *mut u8, *mut f32);
         // SAFETY: each task writes its own blocks of the three buffers, which outlive the dispatch.
@@ -141,10 +150,7 @@ impl Q8Cols {
         let one = |t: usize| {
             let (b0, b1) = (t * PER, (t * PER + PER).min(blocks));
             let (qs, us, ds) = out.at(b0, b1 - b0);
-            round_blocks(&xs[b0 * 32..b1 * 32], qs, ds);
-            for (o, &v) in us.iter_mut().zip(qs.iter()) {
-                *o = v as u8 ^ 0x80;
-            }
+            round_blocks(&xs[b0 * 32..b1 * 32], qs, us, ds);
         };
         let tasks = blocks.div_ceil(PER);
         match team {
@@ -157,35 +163,38 @@ impl Q8Cols {
 
 /// Blocks of 32 values to a scale and 32 signed bytes, as the card's `quant_q8` kernel rounds them:
 /// the scale is amax / 127 and each value times its inverse goes to the nearest byte, ties to even.
-/// AVX2 where the CPU has it, which rounds the same products the same way.
-fn round_blocks(xs: &[f32], q: &mut [i8], d: &mut [f32]) {
+/// AVX2 where the CPU has it, which rounds the same products the same way. Each byte also goes to
+/// `u` plus 128 (`Q8Cols::u`) in the same pass.
+fn round_blocks(xs: &[f32], q: &mut [i8], u: &mut [u8], d: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the feature this function is compiled for was just detected.
-        return unsafe { round_blocks_avx2(xs, q, d) };
+        return unsafe { round_blocks_avx2(xs, q, u, d) };
     }
-    for ((blk, qb), db) in xs.chunks_exact(32).zip(q.chunks_exact_mut(32)).zip(d) {
+    for (((blk, qb), ub), db) in xs.chunks_exact(32).zip(q.chunks_exact_mut(32)).zip(u.chunks_exact_mut(32)).zip(d) {
         let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let s = amax / 127.0;
         *db = s;
         // 1 / s, not 127 / amax: the card's quant_q8 kernel rounds with this one, and the two can
         // differ in the last bit, which moves a byte now and then.
         let id = if s > 0.0 { 1.0 / s } else { 0.0 };
-        for (o, v) in qb.iter_mut().zip(blk) {
+        for ((o, ou), v) in qb.iter_mut().zip(ub.iter_mut()).zip(blk) {
             *o = (v * id).round_ties_even() as i8;
+            *ou = *o as u8 ^ 0x80;
         }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn round_blocks_avx2(xs: &[f32], q: &mut [i8], d: &mut [f32]) {
+unsafe fn round_blocks_avx2(xs: &[f32], q: &mut [i8], u: &mut [u8], d: &mut [f32]) {
     use std::arch::x86_64::*;
     let nb = xs.len() / 32;
-    assert!(q.len() >= nb * 32 && d.len() >= nb);
-    // SAFETY: block b spans xs[b*32 .. b*32+32] and q[b*32 .. b*32+32], in bounds by the assert.
+    assert!(q.len() >= nb * 32 && u.len() >= nb * 32 && d.len() >= nb);
+    // SAFETY: block b spans xs[b*32 .. b*32+32], q[b*32 .. b*32+32] and u's, in bounds by the assert.
     unsafe {
         let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let flip = _mm256_set1_epi8(0x80u8 as i8);
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         for b in 0..nb {
             let x = xs.as_ptr().add(b * 32);
@@ -200,7 +209,9 @@ unsafe fn round_blocks_avx2(xs: &[f32], q: &mut [i8], d: &mut [f32]) {
             // The default rounding mode: nearest, ties to even.
             let i = v.map(|vi| _mm256_cvtps_epi32(_mm256_mul_ps(vi, id)));
             let p = _mm256_packs_epi16(_mm256_packs_epi32(i[0], i[1]), _mm256_packs_epi32(i[2], i[3]));
-            _mm256_storeu_si256(q.as_mut_ptr().add(b * 32) as *mut __m256i, _mm256_permutevar8x32_epi32(p, order));
+            let p = _mm256_permutevar8x32_epi32(p, order);
+            _mm256_storeu_si256(q.as_mut_ptr().add(b * 32) as *mut __m256i, p);
+            _mm256_storeu_si256(u.as_mut_ptr().add(b * 32) as *mut __m256i, _mm256_xor_si256(p, flip));
         }
     }
 }
@@ -811,6 +822,38 @@ mod tests {
                 best = best.min(t.elapsed().as_secs_f64() / experts as f64);
             }
             println!("n={n}: {:.3} ms per expert, {:.4} ms per expert-row", best * 1e3, best * 1e3 / n as f64);
+        }
+    }
+
+    #[test]
+    fn columns_rounded_into_old_buffers_are_the_bytes_of_columns_rounded_afresh() {
+        // Rounded into buffers that held other values, of the same size, a smaller and a larger:
+        // every byte, unsigned byte and scale must be a fresh rounding's, none left from before. The
+        // blocks run past one task's 128 so several tasks share the work, and the last block differs.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut cols = |n: usize, b: usize| -> Vec<f32> {
+            (0..n * b)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    ((seed % 2_000_001) as f32 / 1e6 - 1.0) * 4.0
+                })
+                .collect()
+        };
+        let n = 1024;
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        // Old buffers for 9 columns, filled with what no rounding of these columns writes everywhere.
+        let blocks = 9 * n / 32;
+        let old = Q8Cols { q: vec![0x55; blocks * 32], u: vec![0xaa; blocks * 32], d: vec![-7.0; blocks], n };
+        for (b, team) in [(9, None), (5, Some(&team)), (13, Some(&team))] {
+            let xs = cols(n, b);
+            let fresh = Q8Cols::of(&xs, n);
+            let again = Q8Cols { q: old.q.clone(), u: old.u.clone(), d: old.d.clone(), n }.refill_on(&xs, n, team);
+            assert!(again.q == fresh.q, "{b} columns: a byte differs from a fresh rounding's, first at {:?}", again.q.iter().zip(&fresh.q).position(|(a, f)| a != f));
+            assert!(again.u == fresh.u, "{b} columns: an unsigned byte differs from a fresh rounding's");
+            assert!(again.d.iter().map(|d| d.to_bits()).eq(fresh.d.iter().map(|d| d.to_bits())), "{b} columns: a scale differs from a fresh rounding's");
+            assert!(fresh.u.iter().zip(&fresh.q).all(|(u, q)| *u == (*q as u8 ^ 0x80)), "{b} columns: u is not q plus 128");
         }
     }
 

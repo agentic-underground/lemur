@@ -331,6 +331,8 @@ fn a_person_names_two_placements_and_tune_measures_only_those_and_crowns_one() {
 
 /// Another run holds the model (a story, `just ab`, a tune in another lane): tune waits for it, says
 /// so, and measures only once it is alone with the file, so neither run's numbers are the other's.
+/// Waiting is the story: whether it then crowns a winner or finds the machine busy is the busy
+/// story's question, and both are right answers here.
 #[test]
 fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
     let _alone = alone();
@@ -339,28 +341,36 @@ fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
     }
     const HOLD: std::time::Duration = std::time::Duration::from_secs(15);
     let held = model_lock_saying(MODEL_FILE);
-    let start = std::time::Instant::now();
     let holder = std::thread::spawn(move || {
         std::thread::sleep(HOLD);
+        let released = std::time::SystemTime::now();
         drop(held);
+        released
     });
     let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-wait-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
+    let placement = dir.0.join("placement.json");
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "4", "--reps", "1"])
             // Waiting is the story, not the ranking: two placements any machine can run.
             .args(["--only", "--vram 0 --ssd 0", "--only", "--vram 0 --ssd 7"])
             .arg("--out")
-            .arg(dir.0.join("placement.json")),
+            .arg(&placement),
     )
     .wait();
-    let took = start.elapsed();
-    holder.join().unwrap();
+    let released = holder.join().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "lemur tune exited {:?}\n{stderr}", out.status);
-    assert!(took > HOLD, "tune finished in {took:?} while another run held {MODEL_FILE} for {HOLD:?}:\n{stderr}");
-    assert!(stderr.contains("waiting"), "tune waited without saying so:\n{stderr}");
+    assert!(
+        stderr.lines().any(|l| l.starts_with("lemur tune: waiting — another run holds")),
+        "tune did not say it was waiting for the run that held {MODEL_FILE}:\n{stderr}"
+    );
+    // Measured only once the holder let go: the table it wrote is younger than the release.
+    let written = std::fs::metadata(&placement).and_then(|m| m.modified()).unwrap_or_else(|e| panic!("tune wrote no placement file ({e}):\n{stderr}"));
+    assert!(written > released, "tune wrote its table at {written:?}, before the holder released at {released:?}:\n{stderr}");
+    // Then either answer is right: a winner, or the machine was too busy to crown one.
+    let busy = out.status.code() == Some(8) && stderr.contains("lemur tune: the machine was busy");
+    assert!(out.status.success() || busy, "lemur tune exited {:?}, neither a winner nor the busy verdict:\n{stderr}", out.status);
 }
 
 /// Something else keeps four cores busy for the whole tune — a build, another lane's benchmark. Tune
