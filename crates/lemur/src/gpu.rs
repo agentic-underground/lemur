@@ -331,8 +331,9 @@ __device__ __forceinline__ void q8_lane(float v, signed char* q, float* dq, size
     if ((threadIdx.x & 31) == 0) dq[i / 32] = s;
 }
 
-// add_rmsnorm that also writes h rounded to int8 for the next matmuls: n a multiple of 32.
-extern "C" __global__ void add_rmsnorm_q8(float* x, float* h, const float* w, int n, float eps, signed char* q, float* dq) {
+// add_rmsnorm that writes only h rounded to int8, for the next matmuls: n a multiple of 32. h is read
+// as the addend and left holding it; nothing after the rounding reads the f32 norm.
+extern "C" __global__ void add_rmsnorm_q8(float* x, const float* h, const float* w, int n, float eps, signed char* q, float* dq) {
     __shared__ float red[32];
     size_t row = (size_t)blockIdx.x * n;
     x += row;
@@ -343,7 +344,6 @@ extern "C" __global__ void add_rmsnorm_q8(float* x, float* h, const float* w, in
     float r = 1.0f / sqrtf(s / (float)n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         float v = x[i] * r * w[i];
-        h[i] = v;
         q8_lane(v, q, dq, row + i);
     }
 }
@@ -830,13 +830,28 @@ extern "C" __global__ void swiglu(float* g, const float* u, int n) {
     if (i < n) { float a = g[i]; g[i] = a / (1.0f + expf(-a)) * u[i]; }
 }
 
-// swiglu that also writes g rounded to int8 for the down matmul: n a multiple of 32.
-extern "C" __global__ void swiglu_q8(float* g, const float* u, int n, signed char* q, float* dq) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float a = g[i], v = a / (1.0f + expf(-a)) * u[i];
-        g[i] = v;
-        q8_lane(v, q, dq, i);
+// swiglu that writes only g rounded to int8, for the down matmul: n a multiple of 32, g and u 16-byte
+// aligned. g is left holding the gate. Each thread takes four neighbouring values, read 16 bytes at a
+// time, so a Q8_0 block of 32 is 8 lanes and its absmax their shuffle max: a max in any order, and
+// every value's arithmetic is q8_lane's. Launch n / 4 threads.
+extern "C" __global__ void swiglu_q8(const float* g, const float* u, int n, signed char* q, float* dq) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    bool on = i < n;
+    float4 a = on ? *(const float4*)&g[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 b = on ? *(const float4*)&u[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 v;
+    v.x = a.x / (1.0f + expf(-a.x)) * b.x;
+    v.y = a.y / (1.0f + expf(-a.y)) * b.y;
+    v.z = a.z / (1.0f + expf(-a.z)) * b.z;
+    v.w = a.w / (1.0f + expf(-a.w)) * b.w;
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float s = m / 127.0f;
+    float inv = s > 0.0f ? 1.0f / s : 0.0f;
+    if (on) {
+        *(char4*)&q[i] = make_char4((signed char)__float2int_rn(v.x * inv), (signed char)__float2int_rn(v.y * inv),
+                                    (signed char)__float2int_rn(v.z * inv), (signed char)__float2int_rn(v.w * inv));
+        if ((threadIdx.x & 7) == 0) dq[i / 32] = s;
     }
 }
 
@@ -2118,6 +2133,8 @@ impl Gpu {
 
     /// `add_rmsnorm_rows` over a chunk of `rows`, which on the int8 path also rounds h into qx in the
     /// same pass: whether qx now holds h rounded, so the matmuls after it need not round it again.
+    /// When it does, h is left unwritten: rounding happens only on a dense model (`int8_prompt`), whose
+    /// matmuls after a norm read qx, and the head's norm is `add_rmsnorm_rows`.
     fn add_rmsnorm_rounding(&self, x: &mut CudaSlice<f32>, h: &mut CudaSlice<f32>, w: &CudaSlice<f32>, n: i32, rows: u32, qx: &mut Q8x) -> Result<bool, String> {
         let len = rows as usize * n as usize;
         if !self.rounds(rows as usize) || qx.q.len() < len || qx.d.len() < len / 32 {
@@ -2132,13 +2149,13 @@ impl Gpu {
     }
 
     /// `g = silu(g) * u` over `b` rows of `dff`, which on the int8 path also rounds g into qx: whether
-    /// qx now holds g rounded.
+    /// qx now holds g rounded. When it does, g is left unwritten, since the down matmul reads qx.
     fn swiglu_rounding(&self, g: &mut CudaSlice<f32>, u: &CudaSlice<f32>, b: usize, dff: i32, qx: &mut Q8x) -> Result<bool, String> {
         let n = b as i32 * dff;
         if !self.rounds(b) || qx.q.len() < n as usize || qx.d.len() < n as usize / 32 {
             return self.elementwise(&self.f.swiglu, g, u, n).map(|_| false);
         }
-        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: ((n as u32 / 4).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(&self.f.swiglu_q8);
         l.arg(g).arg(u).arg(&n).arg(&mut qx.q).arg(&mut qx.d);
         // SAFETY: g and u each hold n floats, n a multiple of 32; qx holds n bytes and n/32 scales,
@@ -3134,7 +3151,7 @@ mod tests {
         // SAFETY: x and h hold rows*n floats, w n.
         unsafe { l.launch(ncfg) }.unwrap();
         let (want_nq, want_nd) = quantize(&ha, rows * n);
-        let (want_x, want_h) = (stream.clone_dtoh(&xa).unwrap(), stream.clone_dtoh(&ha).unwrap());
+        let want_x = stream.clone_dtoh(&xa).unwrap();
         let (mut ga, ua) = (stream.clone_htod(&g0).unwrap(), stream.clone_htod(&u0).unwrap());
         let gn = (rows * dff) as i32;
         let gcfg = LaunchConfig { grid_dim: ((gn as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
@@ -3143,9 +3160,8 @@ mod tests {
         // SAFETY: g and u hold rows*dff floats.
         unsafe { l.launch(gcfg) }.unwrap();
         let (want_sq, want_sd) = quantize(&ga, rows * dff);
-        let want_g = stream.clone_dtoh(&ga).unwrap();
 
-        // Fused: each kernel writes its output and that output's rounding in one pass.
+        // Fused: each kernel writes only its output's rounding, and leaves its f32 input as it was.
         let (mut xb, mut hb) = (stream.clone_htod(&x0).unwrap(), stream.clone_htod(&h0).unwrap());
         let (mut nq, mut nd) = (stream.alloc_zeros::<u8>(rows * n).unwrap(), stream.alloc_zeros::<f32>(rows * n / 32).unwrap());
         let mut l = stream.launch_builder(&norm_q);
@@ -3156,16 +3172,17 @@ mod tests {
         let (mut sq, mut sd) = (stream.alloc_zeros::<u8>(rows * dff).unwrap(), stream.alloc_zeros::<f32>(rows * dff / 32).unwrap());
         let mut l = stream.launch_builder(&swiglu_q);
         l.arg(&mut gb).arg(&ub).arg(&gn).arg(&mut sq).arg(&mut sd);
+        let qcfg = LaunchConfig { grid_dim: ((gn as u32 / 4).div_ceil(256), 1, 1), ..gcfg };
         // SAFETY: g and u hold rows*dff floats; q rows*dff bytes, d rows*dff/32 floats.
-        unsafe { l.launch(gcfg) }.unwrap();
+        unsafe { l.launch(qcfg) }.unwrap();
 
         let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
         let i8s = |v: Vec<u8>| -> Vec<i8> { v.iter().map(|&b| b as i8).collect() };
         assert!(bits(&stream.clone_dtoh(&xb).unwrap(), &want_x), "the residual sum");
-        assert!(bits(&stream.clone_dtoh(&hb).unwrap(), &want_h), "the normed rows");
+        assert!(bits(&stream.clone_dtoh(&hb).unwrap(), &h0), "h left holding the addend");
         assert_eq!(i8s(stream.clone_dtoh(&nq).unwrap()), want_nq, "the normed rows rounded to int8");
         assert!(bits(&stream.clone_dtoh(&nd).unwrap(), &want_nd), "the normed rows' scales");
-        assert!(bits(&stream.clone_dtoh(&gb).unwrap(), &want_g), "silu(gate) * up");
+        assert!(bits(&stream.clone_dtoh(&gb).unwrap(), &g0), "g left holding the gate");
         assert_eq!(i8s(stream.clone_dtoh(&sq).unwrap()), want_sq, "silu(gate) * up rounded to int8");
         assert!(bits(&stream.clone_dtoh(&sd).unwrap(), &want_sd), "silu(gate) * up's scales");
     }
