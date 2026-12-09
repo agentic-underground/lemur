@@ -99,9 +99,10 @@ impl Model {
     }
 
     /// Give a MoE model's experts up to `bytes` of VRAM. The experts earlier runs chose most — their
-    /// counts are in `experts_file` — are copied now; the rest of the budget fills as tokens choose
-    /// experts. Needs the MoE layers placed with `place_in_vram`; `0` is no expert cache.
-    pub fn cache_experts_in_vram(&mut self, bytes: u64) -> Result<(), String> {
+    /// counts are in `experts_file` — are copied now, as many as a run of `positions` (prompt and
+    /// answer) repays; the rest of the budget fills as tokens choose experts. Needs the MoE layers
+    /// placed with `place_in_vram`; `0` is no expert cache.
+    pub fn cache_experts_in_vram(&mut self, bytes: u64, positions: usize) -> Result<(), String> {
         if bytes == 0 {
             return Ok(());
         }
@@ -117,7 +118,7 @@ impl Model {
                 Err(e) => return Err(format!("{}: {e}", f.display())),
             },
         };
-        g.cache_experts(bytes, prior, &self.net, &self.map)?;
+        g.cache_experts(bytes, prior, positions, &self.net, &self.map)?;
         self.expert_budget = bytes;
         Ok(())
     }

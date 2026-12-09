@@ -62,3 +62,118 @@ fn a_person_runs_the_30b_with_no_flags_and_it_decodes_on_the_card() {
     let (chosen, in_vram) = decode_line(&stderr).unwrap_or_else(|| panic!("no decode expert line: the run gave the experts no VRAM\n{stderr}"));
     assert!(2 * in_vram >= chosen, "only {in_vram} of {chosen} decode expert choices ran in VRAM\n{stderr}");
 }
+
+
+/// The run's stderr line `lemur: fitted L of N layers + E GiB experts to ...`, as the flags it
+/// amounts to: `["--vram", L, "--vram-experts", E]`.
+fn fitted_flags(stderr: &str) -> Option<[String; 4]> {
+    let line = stderr.lines().find(|l| l.starts_with("lemur: fitted "))?;
+    let mut words = line["lemur: fitted ".len()..].split_whitespace();
+    let layers = words.next()?.to_string();
+    let experts = words.skip_while(|w| *w != "+").nth(1)?.to_string();
+    Some(["--vram".into(), layers, "--vram-experts".into(), experts])
+}
+
+/// One short 30B run: (wall seconds the person waited, decode tok/s from the trace, the flags a
+/// plain run was fitted to). `counts` is the counts file the run reads and writes; `extra` are
+/// placement flags (none: the plain run).
+fn short_run(tokens: u32, counts: &std::path::Path, extra: &[&str]) -> (f64, f64, Option<[String; 4]>) {
+    let trace = std::env::temp_dir().join(format!("lemur-short-{}-{tokens}-{}.json", std::process::id(), extra.len()));
+    let _ = std::fs::remove_file(&trace);
+    let n = tokens.to_string();
+    let started = std::time::Instant::now();
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--max-tokens", &n, "--trace"])
+            .arg("--experts-file")
+            .arg(counts)
+            .args(["--prompt", "Explain how a CPU cache works."])
+            .args(extra)
+            .arg("--trace-out")
+            .arg(&trace),
+    )
+    .wait();
+    let wall = started.elapsed().as_secs_f64();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "a run with {extra:?} exited {:?}\n{stderr}", out.status);
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&trace).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&trace);
+    (wall, v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).expect("decode rate in the trace"), fitted_flags(&stderr))
+}
+
+#[test]
+fn a_first_short_answer_from_a_plain_run_decodes_as_fast_as_from_a_small_fixed_expert_budget() {
+    short_answers(false);
+}
+
+#[test]
+#[ignore = "PENDING: the plain run's preload is priced, so its wall before the first token matches 8 GiB's (3090: 1.03x at 64 tokens, 1.05x at 256)"]
+fn a_short_answer_from_a_plain_run_is_no_slower_than_from_a_small_fixed_expert_budget() {
+    short_answers(true);
+}
+
+/// The short-answer runs at 64 and 256 tokens: always the first plain run's decode rate against
+/// the first 8 GiB run's; with `check_walls`, also the wall a person waits over three warm pairs.
+fn short_answers(check_walls: bool) {
+    let _file = model_lock(MODEL_FILE);
+    let path = match model(MODEL_FILE) {
+        Ok(p) => p,
+        Err(skip) => return println!("{skip}"),
+    };
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let placement = path.with_extension("placement.json");
+    if placement.exists() {
+        return println!("SKIPPED — {} exists, so a run without flags is not the plain case", placement.display());
+    }
+    // Each arm keeps its own counts file, as a person's model would, and starts from none. The
+    // first run of each is the cold one; then three warm pairs, the order alternating, so each pair
+    // sees the same machine. Run-to-run spread is ~±5%.
+    let fixed = ["--vram", "48", "--vram-experts", "8"];
+    let dir = std::env::temp_dir().join(format!("lemur-short-counts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("counts dir");
+    // One run first, its counts thrown away, so the model's pages are in RAM before either arm's cold
+    // run: on a machine whose page cache had let them go, the arm run first read them from disk (a
+    // 3060 desktop: plain 5.3 tok/s cold against 8 GiB's 24.9, with both fitted to the same 8 GiB).
+    short_run(16, &dir.join("warm.experts.json"), &fixed);
+    let mut failed = Vec::new();
+    for tokens in [64, 256] {
+        let plain_counts = dir.join(format!("plain-{tokens}.experts.json"));
+        let small_counts = dir.join(format!("small-{tokens}.experts.json"));
+        let _ = std::fs::remove_file(&plain_counts);
+        let _ = std::fs::remove_file(&small_counts);
+        let (_, plain_cold, plain_fit) = short_run(tokens, &plain_counts, &[]);
+        let (_, small_cold, _) = short_run(tokens, &small_counts, &fixed);
+        println!("{tokens} tokens, cold: plain {plain_cold:.1} tok/s, 8 GiB {small_cold:.1} tok/s");
+        let mut walls: Vec<f64> = (0..if check_walls { 3 } else { 0 })
+            .map(|pair| {
+                let (plain, small) = if pair % 2 == 0 {
+                    let p = short_run(tokens, &plain_counts, &[]);
+                    (p, short_run(tokens, &small_counts, &fixed))
+                } else {
+                    let s = short_run(tokens, &small_counts, &fixed);
+                    (short_run(tokens, &plain_counts, &[]), s)
+                };
+                println!("{tokens} tokens, warm pair {pair}: plain {:.2} s ({:.1} tok/s), 8 GiB {:.2} s ({:.1} tok/s)", plain.0, plain.1, small.0, small.1);
+                plain.0 / small.0
+            })
+            .collect();
+        walls.sort_by(f64::total_cmp);
+        let _ = std::fs::remove_dir_all(&dir).and_then(|_| std::fs::create_dir_all(&dir));
+        // Every half is judged, so a run names each one that fails rather than the first.
+        if plain_cold < 0.95 * small_cold {
+            failed.push(format!("at {tokens} tokens a first plain run decodes at {plain_cold:.1} tok/s against {small_cold:.1} on 8 GiB of experts: it copies into an empty cache the answer is too short to repay"));
+        }
+        // Where the fit chose the fixed arm's own flags, the walls compare one placement with
+        // itself and measure only run-to-run spread.
+        let same_placement = plain_fit.as_ref().is_some_and(|f| f.iter().map(String::as_str).eq(fixed));
+        if check_walls && same_placement {
+            println!("{tokens} tokens: wall comparison SKIPPED — plain fitted {}, identical to the fixed arm", fixed.join(" "));
+        } else if check_walls && walls[1] > 1.02 {
+            failed.push(format!("at {tokens} tokens a person waits {:.2}× as long for a plain run's answer as for 8 GiB of experts (median of {walls:.2?}): the preload costs a short answer more than it gives", walls[1]));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

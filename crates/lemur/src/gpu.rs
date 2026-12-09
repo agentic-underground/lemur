@@ -6,8 +6,10 @@
 //! A mixture-of-experts layer splits: attention, norms and the router run here, and its experts —
 //! too many for the card — run on the CPU from RAM. Given an expert budget, the card holds the
 //! experts tokens choose most: the ones counted hottest by earlier runs are loaded up front, the
-//! rest of the budget fills on first use, and once it is full a newcomer chosen SWAP_MARGIN more
-//! times than the coldest resident takes its place. Once the prompt is read, a long prompt's choices
+//! rest of the budget fills on first use while enough of the run is left to repay it, and once it
+//! is full a newcomer chosen COPY_PRICE more times than the coldest resident takes its place. Every
+//! such decision is made from the tokens' choices and fixed prices, never a timing taken in the run,
+//! so the same tokens hold the same experts every run. Once the prompt is read, a long prompt's choices
 //! weigh as a short one's would, so decode is not held to its routing. The CPU's share overlaps the GPU's.
 //!
 //! The arithmetic mirrors `qwen3.rs` operation for operation; the CPU path is its reference.
@@ -799,6 +801,10 @@ struct ExpertCache {
     /// so a long prompt's counts cannot hold the cache against what decode chooses.
     base: Vec<u32>,
     per_layer: usize,
+    /// Experts each token chooses in a layer.
+    used: usize,
+    /// Positions left in the run at the token being decoded, set by `forward`.
+    left: usize,
     stats: ExpertStats,
     /// `stats` when the prompt ended; None until then.
     at_decode: Option<ExpertStats>,
@@ -842,9 +848,29 @@ impl ExpertStats {
     }
 }
 
-/// A newcomer replaces the coldest resident only once it has been chosen this many more times, so
-/// two experts of equal heat do not trade places on every token.
-const SWAP_MARGIN: u32 = 2;
+/// What a copy of an expert to VRAM costs, in CPU runs of it: a newcomer replaces the coldest
+/// resident only once it has been chosen this many more times, and a preload must expect this many
+/// uses. Fixed, so the same tokens make the same decisions every run — a price timed in the run
+/// changed which experts were held from run to run. A 3090 measured a copy at 11 CPU runs.
+const COPY_PRICE: u32 = 11;
+
+/// What a copy into free room during decode costs, in uses of the expert before the run ends: more
+/// than COPY_PRICE, because decode waits for it. On a 3090 the 30B decoded slower filling with 256
+/// positions left (39.1 against 52.6 tok/s) and faster with 1024 (60.4 against 57.1).
+const FILL_PRICE: u32 = 32;
+
+/// Whether copying an expert before the run pays: counted `uses` times over `prior_positions`, it is
+/// expected uses × positions ÷ prior_positions times in a run of `positions`, and must be expected
+/// COPY_PRICE times.
+fn preload_pays(uses: u32, positions: usize, prior_positions: f64) -> bool {
+    f64::from(uses) * positions as f64 / prior_positions.max(1.0) >= f64::from(COPY_PRICE)
+}
+
+/// The resident a newcomer would displace: the one of least `heat`, the lowest (layer, expert) among
+/// equals — never whichever the map yields first, whose order changes from run to run.
+fn coldest(residents: impl Iterator<Item = (usize, usize)>, heat: impl Fn((usize, usize)) -> u32) -> Option<(usize, usize)> {
+    residents.min_by_key(|&k| (heat(k), k))
+}
 
 /// At the end of a prompt, its counts weigh against decode's as if it were at most this many tokens.
 const PROMPT_WEIGHT_TOKENS: usize = 256;
@@ -875,9 +901,11 @@ impl ExpertCache {
     }
 
     /// Count a choice of expert `ex` of layer `li`, and bring it to VRAM if it has earned a place.
-    fn chosen(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<(), String> {
+    /// `left` is the positions left in the run at a decoded token; None while the prompt is read,
+    /// whose misses go to the card for the chunk anyway.
+    fn chosen(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe, left: Option<usize>) -> Result<(), String> {
         self.count(li, ex);
-        self.place(stream, file, li, ex, m)
+        self.place(stream, file, li, ex, m, left)
     }
 
     /// Count a choice of expert `ex` of layer `li`. Every choice is counted, in the order tokens make
@@ -888,19 +916,18 @@ impl ExpertCache {
     }
 
     /// Run a counted choice of expert `ex` of layer `li` where it now belongs: in VRAM if resident,
-    /// copied in if the budget has room or it has been chosen SWAP_MARGIN more times than the coldest
-    /// resident, on the CPU otherwise.
-    fn place(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<(), String> {
+    /// copied in if the budget has room and what is `left` of the run repays the copy, or if it has
+    /// been chosen COPY_PRICE more times than the coldest resident, on the CPU otherwise.
+    fn place(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe, left: Option<usize>) -> Result<(), String> {
         let i = li * self.per_layer + ex;
         if self.mats.contains_key(&(li, ex)) {
             self.stats.in_vram += 1;
             return Ok(());
         }
-        if self.budget > 0 && self.copy_in(stream, file, li, ex, m)? {
+        if self.budget > 0 && self.fill_pays(left) && self.copy_in(stream, file, li, ex, m)? {
             return Ok(());
         }
-        let coldest = self.mats.keys().copied().min_by_key(|&(l, x)| self.heat(l * self.per_layer + x));
-        if let Some((l, x)) = coldest {
+        if let Some((l, x)) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) {
             if self.displaces(i, l * self.per_layer + x) {
                 let (_, bytes) = self.mats.remove(&(l, x)).expect("a resident");
                 self.held -= bytes;
@@ -919,17 +946,18 @@ impl ExpertCache {
         self.heat(newcomer) >= self.heat(resident) + self.margin()
     }
 
-    /// How many more choices a newcomer needs than the resident it would displace: the CPU runs its
-    /// copy must save to pay for itself, from what a copy and a CPU run have cost on this machine so
-    /// far — and never fewer than SWAP_MARGIN.
+    /// How many more choices a newcomer needs than the resident it would displace: COPY_PRICE.
     fn margin(&self) -> u32 {
-        let s = &self.stats;
-        if s.timed_copies == 0 || s.cpu_runs == 0 || s.cpu_ns == 0 {
-            return SWAP_MARGIN;
-        }
-        // copy / cpu, each a mean: (copy_ns / copies) / (cpu_ns / runs), rounded up.
-        let (num, den) = (u128::from(s.copy_ns) * u128::from(s.cpu_runs), u128::from(s.cpu_ns) * u128::from(s.timed_copies));
-        (num.div_ceil(den).min(u128::from(u32::MAX)) as u32).max(SWAP_MARGIN)
+        COPY_PRICE
+    }
+
+    /// Whether a miss is worth copying into free room with `left` positions of the run to go: an
+    /// expert is chosen `used` positions in `per_layer`, so it will be chosen about
+    /// left × used ÷ per_layer more times; the copy pays once that reaches FILL_PRICE. A prompt's
+    /// misses (None) go to the card anyway, so they are kept.
+    fn fill_pays(&self, left: Option<usize>) -> bool {
+        let Some(left) = left else { return true };
+        (left * self.used) as u64 >= u64::from(FILL_PRICE) * self.per_layer as u64
     }
 
     /// Record a copy to VRAM that took `ns`.
@@ -1133,13 +1161,15 @@ impl Gpu {
         };
         stream.synchronize().map_err(e("sync"))?;
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
-        let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, ..Default::default() });
+        let used = net.moe_layers().first().map_or(0, |m| m.used);
+        let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
         Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed })
     }
 
     /// Give MoE experts up to `bytes` of VRAM. With `prior` — the use counts an earlier run left —
-    /// the hottest experts are copied now, hottest first, until the budget is spent.
-    pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>, net: &Qwen3, file: &[u8]) -> Result<(), String> {
+    /// the hottest experts are copied now, hottest first, while the budget lasts and a run of
+    /// `positions` is expected to choose each often enough to repay its copy ([`preload_pays`]).
+    pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>, positions: usize, net: &Qwen3, file: &[u8]) -> Result<(), String> {
         let mut cache = self.cache.lock().unwrap();
         cache.budget = bytes;
         let Some(prior) = prior else { return Ok(()) };
@@ -1149,7 +1179,14 @@ impl Gpu {
         cache.uses = prior;
         let mut hot: Vec<usize> = (0..cache.uses.len()).filter(|&i| cache.uses[i] > 0).collect();
         hot.sort_by(|&a, &b| cache.uses[b].cmp(&cache.uses[a]).then(a.cmp(&b)));
+        // Each position chooses `used` experts in every layer.
+        let layers = cache.uses.len() / self.experts.max(1);
+        let total: u64 = cache.uses.iter().map(|&u| u64::from(u)).sum();
+        let prior_positions = total as f64 / (layers * cache.used).max(1) as f64;
         for i in hot {
+            if !preload_pays(cache.uses[i], positions, prior_positions) {
+                break;
+            }
             let (li, ex) = (i / self.experts, i % self.experts);
             let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else { continue };
             if !cache.admit(&self.stream, file, li, ex, m)? {
@@ -1537,7 +1574,7 @@ impl Gpu {
                     let mut by: BTreeMap<usize, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
                     for (r, row) in sv.chunks_exact_mut(ne).enumerate() {
                         for (ex, w) in crate::qwen3::route(row, m.used) {
-                            cache.chosen(&self.stream, file, li, ex, m)?;
+                            cache.chosen(&self.stream, file, li, ex, m, None)?;
                             let (rs, ws) = by.entry(ex).or_default();
                             rs.push(r as i32);
                             ws.push(w);
@@ -1636,6 +1673,7 @@ impl Gpu {
             }
             st.graph.as_ref().expect("captured above").0.launch().map_err(e("launch forward"))?;
         } else {
+            self.cache.lock().unwrap().left = st.cap - pos;
             self.layers_on(st, net, file)?;
         }
         if head.is_some() {
@@ -1707,7 +1745,8 @@ impl Gpu {
                     self.stream.memset_zeros(&mut *moe).map_err(e("zero experts"))?;
                     let mut on_cpu = Vec::new();
                     for (ex, w) in crate::qwen3::route(&mut sv, m.used) {
-                        cache.chosen(&self.stream, file, li, ex, m)?;
+                        let left = Some(cache.left);
+                        cache.chosen(&self.stream, file, li, ex, m, left)?;
                         match cache.mats.get(&(li, ex)) {
                             Some(([gm, um, dm], _)) => {
                                 self.matvec(gm, h, g)?;
@@ -1748,14 +1787,14 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_q8_0, ExpertCache, PROMPT_WEIGHT_TOKENS, SWAP_MARGIN};
+    use super::{split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
 
     #[test]
     fn a_short_prompt_leaves_the_counts_decode_swaps_on_as_they_were() {
         // A prompt no longer than the window chose expert 0 a hundred times: decode is judged as before.
         let mut c = ExpertCache { uses: vec![100, 0, 0, 0], per_layer: 4, ..Default::default() };
         c.rebase(PROMPT_WEIGHT_TOKENS);
-        c.uses[1] += 100 + SWAP_MARGIN - 1;
+        c.uses[1] += 100 + COPY_PRICE - 1;
         assert!(!c.displaces(1, 0), "a short prompt's counts were discounted: {:?}", c.uses);
         c.uses[1] += 1;
         assert!(c.displaces(1, 0), "a newcomer past the margin did not displace: {:?}", c.uses);
@@ -1766,11 +1805,23 @@ mod tests {
         // A prompt sixteen windows long chose expert 0 1600 times: decode meets it as 100.
         let mut c = ExpertCache { uses: vec![1600, 0, 0, 0], per_layer: 4, ..Default::default() };
         c.rebase(16 * PROMPT_WEIGHT_TOKENS);
-        c.uses[1] += 100 + SWAP_MARGIN - 1;
+        c.uses[1] += 100 + COPY_PRICE - 1;
         assert!(!c.displaces(1, 0), "the long prompt's counts were thrown away, not scaled: {:?}", c.uses);
         c.uses[1] += 1;
         assert!(c.displaces(1, 0), "the long prompt's counts still hold the cache: {:?}", c.uses);
-        assert_eq!(c.uses, vec![1600, 100 + SWAP_MARGIN, 0, 0], "the lifetime counts changed");
+        assert_eq!(c.uses, vec![1600, 100 + COPY_PRICE, 0, 0], "the lifetime counts changed");
+    }
+
+    #[test]
+    fn the_resident_a_newcomer_displaces_does_not_depend_on_the_order_residents_are_held_in() {
+        // Four residents, two of them equally cold: the victim is the same whichever order the
+        // cache's map yields them in, so two runs of the same tokens hold the same experts.
+        let heat = |(l, x): (usize, usize)| [5, 1, 7, 1][l * 2 + x];
+        let keys = [(0, 0), (0, 1), (1, 0), (1, 1)];
+        let forward = super::coldest(keys.into_iter(), heat);
+        let backward = super::coldest(keys.into_iter().rev(), heat);
+        assert_eq!(forward, backward, "the victim among equals followed the map's order");
+        assert_eq!(forward, Some((0, 1)));
     }
 
     #[test]
@@ -1783,27 +1834,44 @@ mod tests {
     }
 
     #[test]
-    fn a_swap_must_win_back_its_copy_in_runs_the_cpu_no_longer_makes() {
-        // On this machine a copy took 2 ms and an expert ran on the CPU in 0.2 ms: a newcomer must be
-        // chosen ten more times than the resident before the copy pays for itself.
+    fn a_swap_must_win_back_its_copy_at_a_price_no_timing_in_the_run_moves() {
+        // A newcomer must be chosen COPY_PRICE more times than the resident, however fast this run's
+        // copies and CPU runs happened to be: the same tokens make the same swaps every run.
         let mut c = ExpertCache { uses: vec![0, 0, 0, 0], per_layer: 4, ..Default::default() };
         c.copied(2_000_000);
-        c.copied(2_000_000);
         c.ran_on_cpu(5, 1_000_000);
-        assert_eq!(c.margin(), 10, "the margin is not the measured copy over the measured CPU run");
-        c.uses[1] = 9;
+        assert_eq!(c.margin(), super::COPY_PRICE, "a timing taken in the run moved the price");
+        c.copied(90_000_000);
+        assert_eq!(c.margin(), super::COPY_PRICE, "a slow copy moved the price");
+        c.uses[1] = super::COPY_PRICE - 1;
         assert!(!c.displaces(1, 0), "a newcomer short of what its copy costs displaced: {:?}", c.uses);
-        c.uses[1] = 10;
+        c.uses[1] = super::COPY_PRICE;
         assert!(c.displaces(1, 0), "a newcomer that pays for its copy did not displace: {:?}", c.uses);
     }
 
     #[test]
-    fn where_a_copy_is_cheaper_than_a_cpu_run_the_margin_still_stops_two_equals_trading_places() {
-        let mut c = ExpertCache::default();
-        assert_eq!(c.margin(), SWAP_MARGIN, "before anything is measured");
-        c.copied(100_000);
-        c.ran_on_cpu(1, 1_000_000);
-        assert_eq!(c.margin(), SWAP_MARGIN, "a cheap copy took the margin below the floor");
+    fn an_expert_is_preloaded_only_when_the_run_will_choose_it_often_enough_to_repay_the_copy() {
+        // The counts cover 213 positions and this run 71: an expert counted 30 times is expected 10
+        // times, one short of COPY_PRICE's 11 CPU runs; 33 times is expected 11, which repays it.
+        assert_eq!(super::COPY_PRICE, 11);
+        assert!(!super::preload_pays(30, 71, 213.0), "a copy its run cannot repay was preloaded");
+        assert!(super::preload_pays(33, 71, 213.0), "a copy its run repays was not preloaded");
+        assert!(super::preload_pays(30, 4 * 71, 213.0), "a run four times longer did not preload it");
+    }
+
+    #[test]
+    fn a_copy_into_free_room_waits_until_what_is_left_of_the_run_can_pay_it_back() {
+        // 128 experts a layer, 8 chosen a token: an expert is chosen 1 position in 16, so FILL_PRICE's
+        // 32 uses are 512 positions of run left. On a 3090 a fill with 256 left decoded 39.1 tok/s
+        // against 52.6 without; with 1024 left, 60.4 against 57.1. No timing in the run moves it.
+        let mut c = ExpertCache { per_layer: 128, used: 8, ..Default::default() };
+        assert!(!c.fill_pays(Some(256)), "a copy was made with 256 positions left");
+        assert!(!c.fill_pays(Some(511)), "a copy was made one position short of paying");
+        assert!(c.fill_pays(Some(512)), "a copy that pays was refused");
+        c.ran_on_cpu(1, 120_000);
+        c.copied(90_000_000);
+        assert!(c.fill_pays(Some(512)), "a timing taken in the run moved the fill price");
+        assert!(c.fill_pays(None), "the prompt's copies, which it makes anyway, were refused");
     }
 
     #[test]

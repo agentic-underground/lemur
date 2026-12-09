@@ -469,11 +469,11 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
         None => {}
     }
-    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64) {
+    let ids = prompt_ids(&model, a);
+    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64, ids.len() + a.max_tokens) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
-    let ids = prompt_ids(&model, a);
     let mut out = std::io::stdout().lock();
     if a.frames {
         let _ = out.write_all(&[lemur_trace::READY]);
