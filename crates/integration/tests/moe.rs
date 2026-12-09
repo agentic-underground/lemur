@@ -437,7 +437,7 @@ fn a_person_runs_the_30b_with_its_experts_on_the_card_and_a_long_answer_decodes_
 /// INTEGRATION — a person pins more experts than the card has room for, and the answer still
 /// comes: when the card runs out of room for an expert copy, that expert and the rest run on the
 /// CPU, and one line says where the room ran out of what was asked. A run never dies half-way for
-/// want of expert room. A card that holds every expert the run copies does not test this: it skips.
+/// want of expert room. A run whose copies all fit has not tested this, and fails.
 #[test]
 fn a_person_pins_more_experts_than_the_card_holds_and_the_answer_still_comes() {
     let _file = exclusive();
@@ -447,17 +447,18 @@ fn a_person_pins_more_experts_than_the_card_holds_and_the_answer_still_comes() {
     if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
-    let asked_mib = 20 * 1024;
-    let (run, text, err) = prompt_run_err(&prompt_of(300), &["--vram-experts", "20"], 32, "overfull");
-    let v = run.unwrap_or_else(|status| panic!("a run pinned to 20 GiB of experts died with {status}:\n{err}"));
+    // 30 GiB is past what a 24 GiB card has free beside the layers, and this prompt copies more than
+    // that free room: on the 3090 the room ran out at 21 563 MiB of 21 639 copied. At 20 GiB the
+    // budget, not the card, ran out first, and nothing here was tested.
+    let asked_mib = 30 * 1024;
+    let (run, text, err) = prompt_run_err(&prompt_of(300), &["--vram-experts", "30"], 32, "overfull");
+    let v = run.unwrap_or_else(|status| panic!("a run pinned to 30 GiB of experts died with {status}:\n{err}"));
     let generated = v.pointer("/tokens/generated").and_then(|x| x.as_f64()).unwrap_or(0.0);
     assert_eq!(generated, 32.0, "the answer stopped at {generated} of 32 tokens:\n{err}");
     assert!(!text.is_empty(), "no answer text");
     let ran_out: Vec<&str> = err.lines().filter(|l| l.starts_with("lemur: the card ran out of room at ")).collect();
     let held = cache_line(&err).held_mib;
-    if ran_out.is_empty() {
-        return println!("SKIPPED — the card held every expert the run copied ({held} MiB of {asked_mib} asked)");
-    }
+    assert!(!ran_out.is_empty(), "the card held every expert the run copied ({held} MiB of {asked_mib} asked), so the out-of-room path never ran:\n{err}");
     println!("{}", ran_out[0]);
     assert_eq!(ran_out.len(), 1, "the line is said once per run, not per failed copy:\n{err}");
     assert!(ran_out[0].contains(&format!("of the {asked_mib} MiB of experts asked for; the rest run on the CPU")), "{}", ran_out[0]);

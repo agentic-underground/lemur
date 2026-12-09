@@ -355,6 +355,7 @@ impl Packed8 {
         let mut c = 0;
         while c < cols {
             let o = &mut out[c * 8..];
+            let step = if cols - c >= 8 { 8 } else { 4 };
             // SAFETY: `available` was just asserted, so the features the tile is compiled for are here.
             #[cfg(target_arch = "x86_64")]
             unsafe {
@@ -362,10 +363,11 @@ impl Packed8 {
                     1 => packed_tile::<1>(grp, sums, xs, c0 + c, o),
                     2 => packed_tile::<2>(grp, sums, xs, c0 + c, o),
                     3 => packed_tile::<3>(grp, sums, xs, c0 + c, o),
-                    _ => packed_tile::<4>(grp, sums, xs, c0 + c, o),
+                    4..=7 => packed_tile::<4>(grp, sums, xs, c0 + c, o),
+                    _ => packed_tile8(grp, sums, xs, c0 + c, o),
                 }
             }
-            c += 4;
+            c += step;
         }
     }
 }
@@ -452,6 +454,47 @@ unsafe fn packed_tile<const N: usize>(grp: &[u8], sums: &[i16], xs: &Q8Cols, c0:
                     s = _mm256_dpbusd_avx_epi32(s, _mm256_set1_epi32(x.add(j).read_unaligned()), *wj);
                 }
                 *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(dw, _mm256_set1_ps(*dp.add(c * nb + b))), *a);
+            }
+        }
+        for (c, a) in acc.iter().enumerate() {
+            _mm256_storeu_ps(out.as_mut_ptr().add(c * 8), *a);
+        }
+    }
+}
+
+/// `packed_tile` for eight columns, the loops turned around: each of a block's eight weight registers
+/// is loaded once and used for all eight columns, and the eight columns' sums are eight independent
+/// chains, where `packed_tile` keeps one chain of eight steps per column and reloads the weights for
+/// every four columns. The integer sums are exact in any order, and each column's f32 total takes
+/// them in the same order as `packed_tile`, so every result is its bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn packed_tile8(grp: &[u8], sums: &[i16], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    const N: usize = 8;
+    let (n, nb) = (xs.n, xs.n / 32);
+    assert!(grp.len() >= nb * PACKED_BLOCK && sums.len() >= nb * 8 && xs.u.len() >= (c0 + N) * n && xs.d.len() >= (c0 + N) * nb && out.len() >= N * 8);
+    // SAFETY: as `packed_tile`: block b is grp[b*272 .. b*272+272] and sums[b*8 .. b*8+8]; column
+    // c's bytes up[c*n + b*32 .. + 32] and its scale dp[c*nb + b]; out holds N groups of 8; all in
+    // bounds by the assert.
+    unsafe {
+        let (gp, sp, up, dp) = (grp.as_ptr(), sums.as_ptr(), xs.u.as_ptr().add(c0 * n), xs.d.as_ptr().add(c0 * nb));
+        let mut acc = [_mm256_setzero_ps(); N];
+        for b in 0..nb {
+            let p = gp.add(b * PACKED_BLOCK);
+            // 128 · -Σw: the 128 the unsigned columns carry, taken back off.
+            let bias = _mm256_slli_epi32::<7>(_mm256_cvtepi16_epi32(_mm_loadu_si128(sp.add(b * 8) as *const __m128i)));
+            let mut s = [bias; N];
+            for j in 0..8 {
+                let wj = _mm256_loadu_si256(p.add(16 + j * 32) as *const __m256i);
+                for (c, sc) in s.iter_mut().enumerate() {
+                    let x = (up.add(c * n + b * 32) as *const i32).add(j).read_unaligned();
+                    *sc = _mm256_dpbusd_avx_epi32(*sc, _mm256_set1_epi32(x), wj);
+                }
+            }
+            let dw = _mm256_cvtph_ps(_mm_loadu_si128(p as *const __m128i));
+            for (c, a) in acc.iter_mut().enumerate() {
+                *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s[c]), _mm256_mul_ps(dw, _mm256_set1_ps(*dp.add(c * nb + b))), *a);
             }
         }
         for (c, a) in acc.iter().enumerate() {
@@ -691,12 +734,14 @@ mod tests {
         }
         let p = Packed8::of(&bytes, rows, n);
         assert_eq!(p.groups(), 2, "19 rows pack as two groups of eight");
-        for cols in [1, 2, 3, 4, 5, 8, 11] {
+        // Up to 53 columns, a 264-token prompt's chunk: whole tiles of eight and every remainder.
+        for cols in [1, 2, 3, 4, 5, 8, 11, 16, 17, 53] {
             let xs: Vec<f32> = (0..cols * n).map(|_| (rnd() % 20001) as f32 * 1e-4 - 1.0).collect();
             let qc = Q8Cols::of(&xs, n);
             for g in 0..p.groups() {
-                // From column 0, and from column 1 on: a column's bits do not depend on its tile.
-                for c0 in [0, 1.min(cols - 1)] {
+                // From column 0, from column 1 on, and from a later tile's start: a column's bits do
+                // not depend on its tile.
+                for c0 in [0, 1.min(cols - 1), 8.min(cols - 1)] {
                     let mut out = vec![f32::NAN; (cols - c0) * 8];
                     p.dot(g, &qc, c0, &mut out);
                     for c in c0..cols {
