@@ -1026,17 +1026,19 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
     }
 }
 
+// Column tiles along x, row tiles along y: blocks are scheduled x first, so the blocks that read
+// one 64-row slice of W run together and all but the first find it in L2.
 extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
-    q8_mma_tile(w, xq, xd, y, rows, cols, B, blockIdx.x * 64, blockIdx.y * 64);
+    q8_mma_tile(w, xq, xd, y, rows, cols, B, blockIdx.y * 64, blockIdx.x * 64);
 }
 
 // Up to three matrices of the same input in one launch (q, k and v; gate and up): their row tiles
 // one after another along x, each written to its own y. A matrix of 0 rows has no tiles.
 extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm3(const unsigned char* w0, float* y0, int r0, const unsigned char* w1, float* y1, int r1, const unsigned char* w2, float* y2, int r2, const signed char* xq, const float* xd, int cols, int B) {
-    int t = blockIdx.x, t0 = (r0 + 63) / 64, t1 = (r1 + 63) / 64;
-    if (t < t0) q8_mma_tile(w0, xq, xd, y0, r0, cols, B, t * 64, blockIdx.y * 64);
-    else if (t < t0 + t1) q8_mma_tile(w1, xq, xd, y1, r1, cols, B, (t - t0) * 64, blockIdx.y * 64);
-    else q8_mma_tile(w2, xq, xd, y2, r2, cols, B, (t - t0 - t1) * 64, blockIdx.y * 64);
+    int t = blockIdx.y, t0 = (r0 + 63) / 64, t1 = (r1 + 63) / 64;
+    if (t < t0) q8_mma_tile(w0, xq, xd, y0, r0, cols, B, t * 64, blockIdx.x * 64);
+    else if (t < t0 + t1) q8_mma_tile(w1, xq, xd, y1, r1, cols, B, (t - t0) * 64, blockIdx.x * 64);
+    else q8_mma_tile(w2, xq, xd, y2, r2, cols, B, (t - t0 - t1) * 64, blockIdx.x * 64);
 }
 
 // Two f32 to one f16 pair, lo in the low half: the order an mma fragment holds neighbouring columns in.
@@ -1688,6 +1690,12 @@ impl ChunkFloats {
 const ROWS_QN: usize = 16;
 /// The fewest columns `matmul` runs as a tiled GEMM: below it a 64-column tile is mostly empty.
 pub(crate) const GEMM_MIN: usize = 32;
+
+/// The grid of an int8 GEMM launch over `row_tiles` tiles of 64 rows and `b` columns: column tiles
+/// along x and row tiles along y, the order `q8_mma_gemm` and `q8_mma_gemm3` read them in.
+fn mma_grid(row_tiles: u32, b: usize) -> (u32, u32, u32) {
+    ((b as u32).div_ceil(64), row_tiles, 1)
+}
 /// Columns per warp of `q8_0_matmul`; must match `MM_COLS` in the kernel source.
 const MM_COLS: u32 = 8;
 /// Blocks in the first pass of the device argmax; the second pass is one block of this many threads.
@@ -2105,7 +2113,7 @@ impl Gpu {
         }
         let tiles: u32 = ms.iter().map(|(m, _)| (m.rows as u32).div_ceil(64)).sum();
         let (bi, zero) = (b as i32, 0i32);
-        let cfg = LaunchConfig { grid_dim: (tiles, (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: mma_grid(tiles, b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let two = ms.len() == 2;
         let mut l = self.stream.launch_builder(mma3);
         for (m, y) in ms.iter_mut() {
@@ -2150,11 +2158,7 @@ impl Gpu {
                 if round {
                     self.round_q8(x, b, m.cols as usize, qx)?;
                 }
-                let cfg = LaunchConfig {
-                    grid_dim: ((m.rows as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
-                    block_dim: (128, 1, 1),
-                    shared_mem_bytes: 0,
-                };
+                let cfg = LaunchConfig { grid_dim: mma_grid((m.rows as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 let mut l = self.stream.launch_builder(mma);
                 l.arg(&m.w).arg(&qx.q).arg(&qx.d).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
                 // SAFETY: w holds rows*cols/32 Q8_0 blocks; qx holds b*cols int8 and b*cols/32
@@ -2712,7 +2716,7 @@ mod tests {
         // SAFETY: xs holds b*cols floats; xq b*cols bytes; xd b*cols/32 floats.
         unsafe { l.launch(cfg) }.unwrap();
         let (ri, ci, bi) = (rows as i32, cols as i32, b as i32);
-        let cfg = LaunchConfig { grid_dim: ((rows as u32).div_ceil(64), (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let cfg = LaunchConfig { grid_dim: super::mma_grid((rows as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let mut l = stream.launch_builder(&mma);
         l.arg(&w).arg(&xq).arg(&xd).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
         // SAFETY: w holds rows*cols/32 Q8_0 blocks; xq, xd as above; y b*rows floats.
@@ -2781,7 +2785,7 @@ mod tests {
                     let ri = r as i32;
                     let mut l = stream.launch_builder(&mma);
                     l.arg(w).arg(&xq).arg(&xd).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
-                    let cfg = LaunchConfig { grid_dim: ((r as u32).div_ceil(64), (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    let cfg = LaunchConfig { grid_dim: super::mma_grid((r as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                     // SAFETY: w holds r*cols/32 Q8_0 blocks; xq, xd as above; y b*r floats.
                     unsafe { l.launch(cfg) }.unwrap();
                 }
@@ -2794,7 +2798,7 @@ mod tests {
             let mut l = stream.launch_builder(&mma3);
             l.arg(&ws[0]).arg(y0).arg(&r[0]).arg(&ws[1]).arg(y1).arg(&r[1]).arg(&ws[2]).arg(y2).arg(&r[2]);
             l.arg(&xq).arg(&xd).arg(&ci).arg(&bi);
-            let cfg = LaunchConfig { grid_dim: (tiles, (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let cfg = LaunchConfig { grid_dim: super::mma_grid(tiles, b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
             // SAFETY: each w holds its rows*cols/32 Q8_0 blocks and each y b*rows floats; xq, xd as above.
             unsafe { l.launch(cfg) }.unwrap();
             for (i, y) in ys.iter().enumerate() {

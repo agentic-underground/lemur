@@ -5,6 +5,7 @@
 
 pub mod gguf;
 pub mod gpu;
+pub mod prefault;
 pub mod quant;
 pub mod qwen3;
 pub mod threads;
@@ -17,6 +18,9 @@ use std::path::{Path, PathBuf};
 pub struct Model {
     pub path: PathBuf,
     file: std::fs::File,
+    /// Maps the experts' pages ahead of a run that copies them to the card. Declared before `map`
+    /// so it is stopped and joined before the mapping goes.
+    prefault: Option<prefault::Prefault>,
     map: Mmap,
     pub gguf: gguf::Gguf,
     pub net: qwen3::Qwen3,
@@ -63,6 +67,7 @@ impl Model {
         Ok(Model {
             path: path.to_path_buf(),
             file,
+            prefault: None,
             map,
             gguf,
             net,
@@ -134,6 +139,16 @@ impl Model {
                 Err(e) => return Err(format!("{}: {e}", f.display())),
             },
         };
+        // Every expert a run copies to the card is read through the mapping on one thread; map the
+        // pages first, in layer order, the order a prompt reads them in. Only the card's layers:
+        // an --ssd layer's pages are released after every use and must not be mapped back.
+        let ranges = (self.net.layers.iter().take(self.vram_layers))
+            .filter_map(|l| if let qwen3::Ffn::Moe(m) = &l.ffn { Some([m.gate, m.up, m.down]) } else { None })
+            .flatten()
+            .map(|t| (t.offset, t.bytes()))
+            .collect();
+        // SAFETY: the helper is a field declared before `map`, so it is joined before the map is unmapped.
+        self.prefault = Some(unsafe { prefault::Prefault::start(&self.map, ranges) });
         g.cache_experts(bytes, prior, positions, &self.net, &self.map)?;
         self.expert_budget = bytes;
         Ok(())
@@ -318,7 +333,7 @@ fn read_uses(bytes: &[u8]) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-fn page_size() -> usize {
+pub(crate) fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
