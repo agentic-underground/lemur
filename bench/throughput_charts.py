@@ -54,15 +54,16 @@ DECODE = [
      {"lemur": 21.1, "llama.cpp": 27.8}),
 ]
 PROMPT = [
-    # lemur 75e84bd and llama.cpp re-raced together; vLLM's are from its earlier ffd9621-table race.
-    ("Qwen3-0.6B", "264-token prompt · vLLM from its earlier race", GPU_3090,
-     {"lemur": 26590.2, "llama.cpp": 20264.0, "vLLM": 32825}),
-    ("Qwen3-0.6B", "528-token prompt · vLLM from its earlier race", GPU_3090,
-     {"lemur": 36179.8, "llama.cpp": 23925.0, "vLLM": 51231}),
-    ("Qwen3-0.6B", "264-token prompt", CPU_SERVER,
-     {"lemur": 417.3, "llama.cpp": 672.6, "OpenVINO GenAI": 1436.3}),
-    ("Qwen3-0.6B", "528-token prompt", CPU_SERVER,
-     {"lemur": 347.0, "llama.cpp": 568.9, "OpenVINO GenAI": 1696.2}),
+    # lemur c82bdc9, llama.cpp and vLLM re-raced together in one hold.
+    ("Qwen3-0.6B", "264-token prompt", GPU_3090,
+     {"lemur": 39411.5, "llama.cpp": 20564.0, "vLLM": 32981.2}),
+    ("Qwen3-0.6B", "528-token prompt", GPU_3090,
+     {"lemur": 47008.8, "llama.cpp": 23776.3, "vLLM": 51040.2}),
+    # lemur 13c2ee3, llama.cpp and OpenVINO GenAI re-raced together, each at its fastest thread count.
+    ("Qwen3-0.6B", "264-token prompt · each at its fastest thread count", CPU_SERVER,
+     {"lemur": 1089.7, "llama.cpp": 806.1, "OpenVINO GenAI": 1532.0}),
+    ("Qwen3-0.6B", "528-token prompt · each at its fastest thread count", CPU_SERVER,
+     {"lemur": 763.0, "llama.cpp": 832.3, "OpenVINO GenAI": 1749.5}),
     ("Qwen3-30B-A3B", "240-token prompt", GPU_3090,
      {"lemur": 33.0, "llama.cpp": 153.5}),
     ("Qwen3-30B-A3B", "1008-token prompt", GPU_3090,

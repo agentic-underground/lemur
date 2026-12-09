@@ -918,14 +918,15 @@ extern "C" __global__ void quant_q8(const float* x, signed char* q, float* d, in
 // Shared rows are 36 words (32 + 4 of padding), so a fragment load touches 32 distinct banks.
 #define MS 36
 #define KB 4
-extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
+// The tile of rows row0.. and columns b0.. of one launch: every launch shape runs this, so a tile's
+// bits do not depend on which launch it was in.
+__device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B, int row0, int b0) {
     __shared__ __align__(16) int as_[2][64 * MS];
     __shared__ __align__(16) int bs_[2][64 * MS];
     __shared__ float dw[2][64 * KB], dx[2][64 * KB];
     int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     int g = lane >> 2, tq = lane & 3;
     int wm = warp >> 1, wn = warp & 1;
-    int row0 = blockIdx.x * 64, b0 = blockIdx.y * 64;
     const signed char* q = (const signed char*)w;
     const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols);
     int nblk = cols / 32;
@@ -1023,6 +1024,19 @@ extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm(const unsigned cha
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
+    q8_mma_tile(w, xq, xd, y, rows, cols, B, blockIdx.x * 64, blockIdx.y * 64);
+}
+
+// Up to three matrices of the same input in one launch (q, k and v; gate and up): their row tiles
+// one after another along x, each written to its own y. A matrix of 0 rows has no tiles.
+extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm3(const unsigned char* w0, float* y0, int r0, const unsigned char* w1, float* y1, int r1, const unsigned char* w2, float* y2, int r2, const signed char* xq, const float* xd, int cols, int B) {
+    int t = blockIdx.x, t0 = (r0 + 63) / 64, t1 = (r1 + 63) / 64;
+    if (t < t0) q8_mma_tile(w0, xq, xd, y0, r0, cols, B, t * 64, blockIdx.y * 64);
+    else if (t < t0 + t1) q8_mma_tile(w1, xq, xd, y1, r1, cols, B, (t - t0) * 64, blockIdx.y * 64);
+    else q8_mma_tile(w2, xq, xd, y2, r2, cols, B, (t - t0 - t1) * 64, blockIdx.y * 64);
 }
 
 // Two f32 to one f16 pair, lo in the low half: the order an mma fragment holds neighbouring columns in.
@@ -1265,6 +1279,8 @@ struct Kernels {
     /// The int8 tensor-core GEMM and its activation rounding, on a card with mma over s8.
     quant: Option<CudaFunction>,
     mma: Option<CudaFunction>,
+    /// The same GEMM over up to three matrices of one input in one launch.
+    mma3: Option<CudaFunction>,
     /// A prompt's attention over an f16 cache on tensor cores, on a card with mma over f16.
     attn_mma: Option<CudaFunction>,
     f32_matvec: CudaFunction,
@@ -1738,6 +1754,7 @@ impl Gpu {
             gemm: k("q8_0_gemm")?,
             quant: km("quant_q8")?,
             mma: km("q8_mma_gemm")?,
+            mma3: km("q8_mma_gemm3")?,
             attn_mma: km("attn_mma_h")?,
             f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
@@ -2070,29 +2087,68 @@ impl Gpu {
         self.matmul_q(m, x, y, b, qx, true)
     }
 
-    /// `matmul` of the same x as the matmul just before it, unchanged since: on the int8 path qx
-    /// already holds x rounded, so it is not rounded again.
-    fn matmul_again(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize, qx: &mut Q8x) -> Result<(), String> {
-        self.matmul_q(m, x, y, b, qx, false)
+    /// `matmul` of one x by two or three matrices: on the int8 path x is rounded once (unless `round`
+    /// is false: qx holds it already) and every matrix's tiles run in one launch, each tile's bits
+    /// those of its own matrix's launch. Elsewhere, the matmuls one after another.
+    fn matmul_group(&self, ms: &mut [(&DevMat, &mut CudaSlice<f32>)], x: &CudaSlice<f32>, b: usize, qx: &mut Q8x, round: bool) -> Result<(), String> {
+        let cols = ms[0].0.cols;
+        let grouped = b >= GEMM_MIN && self.int8_prompt() && (2..=3).contains(&ms.len()) && ms.iter().all(|(m, _)| m.cols == cols);
+        let (Some(mma3), true) = (&self.f.mma3, grouped) else {
+            for (i, (m, y)) in ms.iter_mut().enumerate() {
+                self.matmul_q(m, x, y, b, qx, round && i == 0)?;
+            }
+            return Ok(());
+        };
+        self.q8_scratch(b, cols as usize, qx)?;
+        if round {
+            self.round_q8(x, b, cols as usize, qx)?;
+        }
+        let tiles: u32 = ms.iter().map(|(m, _)| (m.rows as u32).div_ceil(64)).sum();
+        let (bi, zero) = (b as i32, 0i32);
+        let cfg = LaunchConfig { grid_dim: (tiles, (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let two = ms.len() == 2;
+        let mut l = self.stream.launch_builder(mma3);
+        for (m, y) in ms.iter_mut() {
+            l.arg(&m.w).arg(&mut **y).arg(&m.rows);
+        }
+        if two {
+            // A third group of no rows: it has no tiles, so nothing reads or writes these.
+            l.arg(&qx.q).arg(&qx.d).arg(&zero);
+        }
+        l.arg(&qx.q).arg(&qx.d).arg(&cols).arg(&bi);
+        // SAFETY: each w holds its rows*cols/32 Q8_0 blocks and each y b*rows floats; every matrix has
+        // `cols` columns; qx holds b*cols int8 and b*cols/32 scales, checked above.
+        unsafe { l.launch(cfg) }.map_err(e("q8_mma_gemm3")).map(|_| ())
+    }
+
+    /// Whether qx can hold `b` columns of `cols` values rounded to int8.
+    fn q8_scratch(&self, b: usize, cols: usize, qx: &Q8x) -> Result<(), String> {
+        if qx.q.len() < b * cols || qx.d.len() < b * cols / 32 {
+            return Err(format!("GPU: int8 scratch holds {} values, a {b}-column matmul needs {}", qx.q.len(), b * cols));
+        }
+        Ok(())
+    }
+
+    /// x's `b` columns of `cols` values rounded to int8 into qx, a scale per 32.
+    fn round_q8(&self, x: &CudaSlice<f32>, b: usize, cols: usize, qx: &mut Q8x) -> Result<(), String> {
+        let quant = self.f.quant.as_ref().ok_or("GPU: no int8 rounding on this card")?;
+        let nbi = (b * cols / 32) as i32;
+        let cfg = LaunchConfig { grid_dim: ((nbi as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(quant);
+        l.arg(x).arg(&mut qx.q).arg(&mut qx.d).arg(&nbi);
+        // SAFETY: x holds b*cols floats, cols a multiple of 32; qx holds at least b*cols bytes and
+        // b*cols/32 scales, checked by q8_scratch before every call.
+        unsafe { l.launch(cfg) }.map_err(e("quant_q8")).map(|_| ())
     }
 
     fn matmul_q(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize, qx: &mut Q8x, round: bool) -> Result<(), String> {
         let bi = b as i32;
         if b >= GEMM_MIN {
             // 8-bit activations move the 30B's text at ~4k tokens; the user keeps it exact.
-            if let (Some(quant), Some(mma), true) = (&self.f.quant, &self.f.mma, self.int8_prompt()) {
-                let nb = b * m.cols as usize / 32;
-                if qx.q.len() < b * m.cols as usize || qx.d.len() < nb {
-                    return Err(format!("GPU: int8 scratch holds {} values, a {b}-column matmul needs {}", qx.q.len(), b * m.cols as usize));
-                }
+            if let (Some(mma), true) = (&self.f.mma, self.int8_prompt()) {
+                self.q8_scratch(b, m.cols as usize, qx)?;
                 if round {
-                    let nbi = nb as i32;
-                    let cfg = LaunchConfig { grid_dim: ((nb as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                    let mut l = self.stream.launch_builder(quant);
-                    l.arg(x).arg(&mut qx.q).arg(&mut qx.d).arg(&nbi);
-                    // SAFETY: x holds b*cols floats, cols a multiple of 32; qx holds at least b*cols bytes
-                    // and b*cols/32 scales, checked above.
-                    unsafe { l.launch(cfg) }.map_err(e("quant_q8"))?;
+                    self.round_q8(x, b, m.cols as usize, qx)?;
                 }
                 let cfg = LaunchConfig {
                     grid_dim: ((m.rows as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
@@ -2229,9 +2285,7 @@ impl Gpu {
         // Whether qx holds h rounded by the norm that wrote it, so the next matmul need not round it.
         let mut rounded = false;
         for (li, l) in self.layers.iter().enumerate() {
-            self.matmul_q(&l.q, &h, &mut q, b, &mut qx, !rounded)?;
-            self.matmul_again(&l.k, &h, &mut k, b, &mut qx)?;
-            self.matmul_again(&l.v, &h, &mut v, b, &mut qx)?;
+            self.matmul_group(&mut [(&l.q, &mut q), (&l.k, &mut k), (&l.v, &mut v)], &h, b, &mut qx, !rounded)?;
             {
                 let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(store_f);
@@ -2301,8 +2355,7 @@ impl Gpu {
             let normed = self.add_rmsnorm_rounding(&mut x, &mut h, &l.ffn_norm, d, rows, &mut qx)?;
             match &l.ffn {
                 DevFfn::Dense { gate, up, down } => {
-                    self.matmul_q(gate, &h, &mut g, b, &mut qx, !normed)?;
-                    self.matmul_again(up, &h, &mut u, b, &mut qx)?;
+                    self.matmul_group(&mut [(gate, &mut g), (up, &mut u)], &h, b, &mut qx, !normed)?;
                     let gated = self.swiglu_rounding(&mut g, &u, b, dff, &mut qx)?;
                     self.matmul_q(down, &g, &mut h, b, &mut qx, !gated)?;
                 }
@@ -2670,6 +2723,86 @@ mod tests {
         assert!(got_d.iter().zip(&want_d).all(|(a, b)| a.to_bits() == b.to_bits()), "the activations' scales");
         let bad = got_y.iter().zip(&want_y).position(|(a, b)| a.to_bits() != b.to_bits());
         assert!(bad.is_none(), "y[{}] = {} on the card, {} by the reference", bad.unwrap_or(0), got_y[bad.unwrap_or(0)], want_y[bad.unwrap_or(0)]);
+    }
+
+    #[test]
+    fn one_launch_over_three_matrices_leaves_the_bits_of_three_launches() {
+        use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        let mut seed = 0x77aa_1234_9e37_79b9u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let stream = ctx.new_stream().unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let (quant, mma, mma3) = (
+            module.load_function("quant_q8").unwrap(),
+            module.load_function("q8_mma_gemm").unwrap(),
+            module.load_function("q8_mma_gemm3").unwrap(),
+        );
+        // The 0.6B's q, k, v (then gate, up, and nothing) over 70 columns: a full tile and a ragged one.
+        // A ragged row count proves a group's last tile stops at its own rows.
+        let (cols, b) = (1024usize, 70usize);
+        for rows in [[2048usize, 1024, 1024], [3072, 3072, 0], [2048, 96, 40]] {
+            let nblk = cols / 32;
+            let x: Vec<f32> = (0..b * cols).map(|_| (rnd() % 20001) as f32 / 1000.0 - 10.0).collect();
+            let xs = stream.clone_htod(&x).unwrap();
+            let mut xq = stream.alloc_zeros::<u8>(b * cols).unwrap();
+            let mut xd = stream.alloc_zeros::<f32>(b * nblk).unwrap();
+            let nb = (b * nblk) as i32;
+            let mut l = stream.launch_builder(&quant);
+            l.arg(&xs).arg(&mut xq).arg(&mut xd).arg(&nb);
+            // SAFETY: xs holds b*cols floats; xq b*cols bytes; xd b*cols/32 floats.
+            unsafe { l.launch(LaunchConfig { grid_dim: ((nb as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let ws: Vec<_> = rows
+                .iter()
+                .map(|&r| {
+                    let raw: Vec<u8> = (0..r * nblk)
+                        .flat_map(|_| {
+                            let d = half::f16::from_f32(0.001 + (rnd() % 1000) as f32 * 1e-5).to_le_bytes();
+                            d.into_iter().chain((0..32).map(|_| (rnd() % 255) as u8)).collect::<Vec<u8>>()
+                        })
+                        .collect();
+                    stream.clone_htod(&split_q8_0(&raw, cols).iter().copied().chain([0u8]).collect::<Vec<u8>>()).unwrap()
+                })
+                .collect();
+            let (ci, bi) = (cols as i32, b as i32);
+            let mut want = Vec::new();
+            for (w, &r) in ws.iter().zip(&rows) {
+                let mut y = stream.alloc_zeros::<f32>((b * r).max(1)).unwrap();
+                if r > 0 {
+                    let ri = r as i32;
+                    let mut l = stream.launch_builder(&mma);
+                    l.arg(w).arg(&xq).arg(&xd).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
+                    let cfg = LaunchConfig { grid_dim: ((r as u32).div_ceil(64), (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    // SAFETY: w holds r*cols/32 Q8_0 blocks; xq, xd as above; y b*r floats.
+                    unsafe { l.launch(cfg) }.unwrap();
+                }
+                want.push(stream.clone_dtoh(&y).unwrap());
+            }
+            let mut ys: Vec<_> = rows.iter().map(|&r| stream.alloc_zeros::<f32>((b * r).max(1)).unwrap()).collect();
+            let r = rows.map(|r| r as i32);
+            let tiles: u32 = rows.iter().map(|&r| (r as u32).div_ceil(64)).sum();
+            let [y0, y1, y2] = &mut ys[..] else { unreachable!() };
+            let mut l = stream.launch_builder(&mma3);
+            l.arg(&ws[0]).arg(y0).arg(&r[0]).arg(&ws[1]).arg(y1).arg(&r[1]).arg(&ws[2]).arg(y2).arg(&r[2]);
+            l.arg(&xq).arg(&xd).arg(&ci).arg(&bi);
+            let cfg = LaunchConfig { grid_dim: (tiles, (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            // SAFETY: each w holds its rows*cols/32 Q8_0 blocks and each y b*rows floats; xq, xd as above.
+            unsafe { l.launch(cfg) }.unwrap();
+            for (i, y) in ys.iter().enumerate() {
+                let got = stream.clone_dtoh(y).unwrap();
+                let bad = got.iter().zip(&want[i]).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert!(bad.is_none(), "rows {rows:?}, matrix {i}: y[{bad:?}] differs from its own launch");
+            }
+        }
     }
 
     /// Attention in f64 of `b` rows at positions `p0..` over an f16 cache: row r's head h attends

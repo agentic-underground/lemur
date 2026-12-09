@@ -58,6 +58,26 @@ the hold began. vLLM was not re-raced: its numbers are the table's above.
 7.5× and 11.1× its own `ffd9621` rate. vLLM's earlier figures are still faster, by 1.23× and 1.42×.**
 lemur decodes 1.42× and 1.40× faster than llama.cpp.
 
+**Re-raced three ways at lemur `c82bdc9`**, 2026-12-09, against the same llama.cpp `aa16847` and
+vLLM 0.25.1 (W8A8 INT8): the same card, containers, prompts and 256 tokens; the three alternated in
+one hold, the card's idle process stepped aside so the card was empty, and the machine's 1-minute
+load average under 2 when the hold began. vLLM's first 528-token run read 35652.1 tok/s against
+about 51000 in its other two; the median is unaffected.
+
+| prompt tokens | runtime | prompt tok/s, median of 3 | runs | decode tok/s, median of 3 | runs |
+|---|---|---|---|---|---|
+| 264 | lemur (`c82bdc9`) | **39411.5** | 39891.4 · 39411.5 · 39310.0 | **628.3** | 628.7 · 627.6 · 628.3 |
+| 264 | llama.cpp (`aa16847`) | 20564.0 | 20565.6 · 20082.2 · 20564.0 | 444.6 | 445.4 · 444.6 · 442.9 |
+| 264 | vLLM (0.25.1, W8A8) | 32981.2 | 33417.4 · 32981.2 · 32443.3 | 392.8 | 392.4 · 392.9 · 392.8 |
+| 528 | lemur (`c82bdc9`) | 47008.8 | 47008.8 · 47124.9 · 46828.0 | **596.2** | 594.4 · 596.2 · 597.0 |
+| 528 | llama.cpp (`aa16847`) | 23776.3 | 24130.5 · 23776.3 · 23637.9 | 427.6 | 425.9 · 428.8 · 427.6 |
+| 528 | vLLM (0.25.1, W8A8) | **51040.2** | 35652.1 · 51040.2 · 52406.2 | 387.1 | 387.2 · 387.1 · 387.0 |
+
+**lemur at `c82bdc9` reads the 264-token prompt fastest of the three: 1.19× vLLM and 1.92×
+llama.cpp. vLLM reads the 528-token prompt 1.09× faster than lemur, which reads it 1.98× faster
+than llama.cpp.** lemur decodes 1.41× and 1.39× faster than llama.cpp and 1.60× and 1.54× faster
+than vLLM.
+
 **On the CPU only** (the server's 32 threads, no GPU in the container), each runtime on its own default
 thread count. Other services kept the machine's load average near 3.9 and were not paused, so the
 CPU runs scatter more than the card's.
@@ -74,6 +94,27 @@ CPU runs scatter more than the card's.
 **On the CPU, OpenVINO GenAI is fastest at both: it decodes 1.05× and 1.10× faster than lemur and
 reads the prompt 3.4× and 4.9× faster. lemur decodes 1.06× and 1.07× faster than llama.cpp, which
 reads the prompt 1.6× faster than lemur.**
+
+**Re-raced on the CPU at lemur `13c2ee3`**, 2026-12-09, against the same llama.cpp `aa16847` and
+OpenVINO GenAI 2026.5: the same containers with no GPU, prompts and 256 tokens, the three alternated
+in one hold, and the machine's 1-minute load average under 2 when the hold began. Each runtime ran on
+its fastest thread count for reading the 528-token prompt, chosen in the same hold from one run each
+at 8, 16, 24 and 32 threads: lemur 24, llama.cpp 32, OpenVINO GenAI 8. Only prompt reading is shown:
+the counts were chosen for it, and at 32 threads llama.cpp decodes at less than half its default
+rate, so the decode figures above stand.
+
+| prompt tokens | runtime | threads | prompt tok/s, median of 3 | runs |
+|---|---|---|---|---|
+| 264 | lemur (`13c2ee3`) | 24 | 1089.7 | 1089.7 · 1098.1 · 1052.9 |
+| 264 | llama.cpp (`aa16847`) | 32 | 806.1 | 834.8 · 710.9 · 806.1 |
+| 264 | OpenVINO GenAI (2026.5, INT8 IR) | 8 | **1532.0** | 1437.6 · 1532.0 · 1601.8 |
+| 528 | lemur (`13c2ee3`) | 24 | 763.0 | 763.0 · 784.7 · 696.8 |
+| 528 | llama.cpp (`aa16847`) | 32 | 832.3 | 739.9 · 863.9 · 832.3 |
+| 528 | OpenVINO GenAI (2026.5, INT8 IR) | 8 | **1749.5** | 1598.6 · 1805.5 · 1749.5 |
+
+**On the CPU, OpenVINO GenAI still reads the prompt fastest: 1.41× lemur at 264 tokens and 2.29× at
+528. lemur at `13c2ee3` reads the 264-token prompt 1.35× faster than llama.cpp, but llama.cpp reads
+the 528-token one 1.09× faster than lemur.**
 
 Not raced, and why:
 

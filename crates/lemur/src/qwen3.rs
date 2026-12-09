@@ -145,11 +145,32 @@ enum Cache {
     F16 { k: Vec<Vec<f16>>, v: Vec<Vec<f16>> },
 }
 
-/// Per-sequence state: the KV cache and the next position.
+/// Per-sequence state: the KV cache and the next position. A layer's cache is allocated when a
+/// layer first runs on the CPU: one on the card keeps its cache there, and a model wholly in VRAM
+/// starts reading its prompt without zeroing RAM it never touches.
 pub struct Session {
     cache: Cache,
     pub pos: usize,
     cap: usize,
+    lens: (usize, usize),
+}
+
+impl Session {
+    /// Layer `li`'s cache, allocated if no CPU layer has run there yet.
+    fn reserve(&mut self, li: usize) {
+        match &mut self.cache {
+            Cache::F32 { k, v } => reserve(k, v, li, self.lens),
+            Cache::F16 { k, v } => reserve(k, v, li, self.lens),
+        }
+    }
+
+    /// Bytes of KV cache this session holds in RAM.
+    pub fn cache_bytes(&self) -> usize {
+        match &self.cache {
+            Cache::F32 { k, v } => k.iter().chain(v).map(|c| c.len() * 4).sum(),
+            Cache::F16 { k, v } => k.iter().chain(v).map(|c| c.len() * 2).sum(),
+        }
+    }
 }
 
 /// An element of the KV cache. Attention reads every element as f32, so the two types run the same
@@ -190,8 +211,11 @@ impl KvElem for f16 {
     }
 }
 
-fn kv_cache<E: KvElem>(layers: usize, len: usize) -> Vec<Vec<E>> {
-    (0..layers).map(|_| E::zeroed(len)).collect()
+fn reserve<E: KvElem>(k: &mut [Vec<E>], v: &mut [Vec<E>], li: usize, (kl, vl): (usize, usize)) {
+    if k[li].is_empty() {
+        k[li] = E::zeroed(kl);
+        v[li] = E::zeroed(vl);
+    }
 }
 
 impl Qwen3 {
@@ -254,12 +278,12 @@ impl Qwen3 {
     pub fn session(&self, cap: usize, kv: KvType) -> Session {
         let kvd = self.cfg.n_kv * self.cfg.head_dim;
         let cap = cap.min(self.cfg.ctx_now());
-        let (n, kl, vl) = (self.cfg.n_layer, k_cache_len(cap, kvd), cap * kvd);
+        let n = self.cfg.n_layer;
         let cache = match kv {
-            KvType::F32 => Cache::F32 { k: kv_cache(n, kl), v: kv_cache(n, vl) },
-            KvType::F16 => Cache::F16 { k: kv_cache(n, kl), v: kv_cache(n, vl) },
+            KvType::F32 => Cache::F32 { k: vec![Vec::new(); n], v: vec![Vec::new(); n] },
+            KvType::F16 => Cache::F16 { k: vec![Vec::new(); n], v: vec![Vec::new(); n] },
         };
-        Session { cache, pos: 0, cap }
+        Session { cache, pos: 0, cap, lens: (k_cache_len(cap, kvd), cap * kvd) }
     }
 
     /// The weight matrices a plan of `n` SSD layers leaves on the SSD: the last `n` layers.
@@ -339,6 +363,7 @@ impl Qwen3 {
             let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
             let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: c.eps };
             let (heads, team) = (Heads { hd, nh, nkv }, crate::threads::active_team());
+            s.reserve(li);
             match &mut s.cache {
                 Cache::F32 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
                 Cache::F16 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
@@ -504,6 +529,7 @@ impl Qwen3 {
             norm_all(&mut h, &x, &vec_of(file, l.attn_norm));
             matmul_group_on(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])], b, q8, packs, team);
             let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
+            s.reserve(li);
             for i in 0..b {
                 let p = Prep { qn: &qn, kn: &kn, rope: &ropes[i], eps: c.eps };
                 let (qi, ki, vi) = (&mut q[i * qd..(i + 1) * qd], &mut k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
@@ -1655,6 +1681,21 @@ mod tests {
     /// share of the largest value, on the tiny random model: measured at 3.1e-2 with an f32 cache
     /// and 2.4e-2 with an f16 one (2026-12-09), given about half as much again.
     const Q8_PROMPT_TOL: f32 = 0.05;
+
+    #[test]
+    fn a_session_holds_no_host_cache_until_a_layer_runs_on_the_cpu() {
+        let mut rnd = xorshift(0x0c0f_fee5_ca5e_0001);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
+        let tokens: Vec<u32> = (0..19).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let kvd = net.cfg.n_kv * net.cfg.head_dim;
+        for (kv, bytes) in [(KvType::F32, 4), (KvType::F16, 2)] {
+            let mut s = net.session(64, kv);
+            assert_eq!(s.cache_bytes(), 0, "{kv:?}: a session before any CPU layer runs");
+            net.prefill(&file, &mut s, &tokens, 8).unwrap();
+            let full = net.cfg.n_layer * (k_cache_len(64, kvd) + 64 * kvd) * bytes;
+            assert_eq!(s.cache_bytes(), full, "{kv:?}: every layer read on the CPU holds its whole cache");
+        }
+    }
 
     #[test]
     fn a_prompt_fed_in_chunks_leaves_the_logits_and_cache_of_one_token_at_a_time() {
