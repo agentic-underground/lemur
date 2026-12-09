@@ -112,14 +112,15 @@ pub const FIT_CONTEXT: usize = 4096;
 /// VRAM kept free beside that for allocations a short run never makes.
 pub const FIT_MARGIN_MIB: f64 = 256.0;
 
-/// VRAM one position of context takes in the KV cache: f32 K and V for every layer.
-pub fn kv_mib_per_position(n_layer: usize, n_kv: usize, head_dim: usize) -> f64 {
-    (2 * n_layer * n_kv * head_dim * 4) as f64 / MIB
+/// VRAM one position of context takes in the KV cache: K and V for every layer, `bytes` an element
+/// (2 for the default f16, 4 for --kv-f32).
+pub fn kv_mib_per_position(n_layer: usize, n_kv: usize, head_dim: usize, bytes: usize) -> f64 {
+    (2 * n_layer * n_kv * head_dim * bytes) as f64 / MIB
 }
 
-/// Positions of KV cache the split's measured VRAM already holds: the runtime grows the cache 512
-/// positions at a time, and the probe's short run fills the first chunk. A larger chunk in the
-/// runtime only makes the fit more cautious.
+/// Positions of KV cache the split's measured VRAM is credited with. The probe's run reserves only
+/// its prompt and 16 tokens, so this overstates what it holds by under 512 positions (48 MiB for
+/// the 30B in f16), which FIT_MARGIN_MIB covers.
 const PROBE_POSITIONS: usize = 512;
 
 /// The largest whole-GiB expert budget a card holds: `limit_mib` (the card, or the VRAM budget)
@@ -132,32 +133,28 @@ pub fn top_expert_gib(limit_mib: f64, base_mib: f64, kv_mib_per_position: f64) -
 
 /// What a model asks of a card, in MiB: each layer's weights as a VRAM layer holds them (attention,
 /// and a dense layer's FFN or a MoE layer's router), the head's, every expert's together (0 for a
-/// dense model), and one position of KV cache across all layers.
+/// dense model), one position of KV cache across all layers, the buffers the card reads the
+/// prompt's chunks in, and the decode attention's partials for the whole context.
 pub struct Demand {
     pub layer_mib: Vec<f64>,
     pub head_mib: f64,
     pub experts_mib: f64,
     pub kv_mib_per_position: f64,
+    pub prompt_mib: f64,
+    pub decode_mib: f64,
 }
 
 /// VRAM a card spends before any weight lands: the context, the kernels and the run's scratch.
 pub const CARD_OVERHEAD_MIB: f64 = 512.0;
 
-/// The runtime grows the KV cache this many positions at a time.
-const KV_CHUNK: usize = 512;
-
-/// VRAM a GPU run's KV cache really takes, over its arithmetic: the card holds more than the cache
-/// while it grows (Qwen3-0.6B, 64 → 8000 positions all in VRAM: NVML 2336 MiB against 1680). The
-/// 30B fitted at 1× ran out of memory at 25079 of the 32000 positions it was fitted for.
-const KV_HEADROOM: f64 = 2.0;
-
 /// The placement a run with no flags and no placement file uses on a card with `free_mib` free:
-/// as many layers in VRAM as fit with their KV cache grown to `positions`, then the head, then
-/// whole GiB of experts in what is left, never more than the experts' own size. Nothing fits: the CPU.
+/// as many layers in VRAM as fit with their KV cache for `positions` (reserved once, at its
+/// arithmetic), then the head, then whole GiB of experts in what is left, never more than the
+/// experts' own size. Nothing fits: the CPU.
 pub fn fit_to_card(free_mib: f64, d: &Demand, positions: usize) -> Placement {
     let n_layer = d.layer_mib.len().max(1);
-    let kv_layer = KV_HEADROOM * d.kv_mib_per_position * positions.div_ceil(KV_CHUNK).max(1) as f64 * KV_CHUNK as f64 / n_layer as f64;
-    let mut room = free_mib - CARD_OVERHEAD_MIB - FIT_MARGIN_MIB;
+    let kv_layer = d.kv_mib_per_position * positions as f64 / n_layer as f64;
+    let mut room = free_mib - CARD_OVERHEAD_MIB - FIT_MARGIN_MIB - d.prompt_mib - d.decode_mib;
     let mut vram = 0;
     for l in &d.layer_mib {
         if l + kv_layer > room {
@@ -945,20 +942,34 @@ mod tests {
     #[test]
     fn a_plain_run_fills_the_card_it_finds_layers_first_then_experts() {
         let at = |vram, experts_gib| Placement { vram, ssd: 0, experts_gib, threads: 0 };
-        // The 30B's shape: 48 small layers, a head, 29400 MiB of experts, 0.1875 MiB a position.
-        let moe = Demand { layer_mib: vec![25.0; 48], head_mib: 600.0, experts_mib: 29400.0, kv_mib_per_position: 0.1875 };
-        // A 3090 with another program's 1548 MiB on it: 48 × (25 + 2 KV) + 600 leaves 19 GiB.
+        // The 30B's shape: 48 small layers, a head, 29400 MiB of experts, an f16 position 96 KiB.
+        let f16 = kv_mib_per_position(48, 4, 128, 2);
+        assert_eq!(f16, 0.09375);
+        // Its prompt read 1024 positions at a time: 82.5 MiB of chunk buffers.
+        let moe = Demand { layer_mib: vec![25.0; 48], head_mib: 600.0, experts_mib: 29400.0, kv_mib_per_position: f16, prompt_mib: 82.5, decode_mib: 0.0 };
+        // A 3090 with another program's 1548 MiB on it: 48 × 25 + 600 and the prompt's buffers
+        // leave 19 GiB.
         assert_eq!(fit_to_card(23000.0, &moe, 100), at(48, 19));
-        // A long context's KV cache is paid for out of the experts, at twice its arithmetic (the card
-        // measured 1.39× it): 48 × (25 + 2 × 128) + 600 → 7 GiB.
-        assert_eq!(fit_to_card(23000.0, &moe, 32768), at(48, 7));
+        // A long context's KV cache is paid for out of the experts, once, at its arithmetic (the card
+        // reserves it once: 2944 MiB held for 2895 of arithmetic at 32768): 3072 MiB → 16 GiB.
+        assert_eq!(fit_to_card(23000.0, &moe, 32768), at(48, 16));
+        // --kv-f32 doubles it: 6144 MiB → 13 GiB.
+        let f32 = Demand { kv_mib_per_position: kv_mib_per_position(48, 4, 128, 4), ..moe };
+        assert_eq!(fit_to_card(23000.0, &f32, 32768), at(48, 13));
+        let moe = Demand { kv_mib_per_position: f16, ..f32 };
         // A card bigger than the model takes every expert and no more.
         assert_eq!(fit_to_card(48000.0, &moe, 100), at(48, 29));
         // A dense model too big for the card puts as many layers as fit there, and its head stays.
-        let dense = Demand { layer_mib: vec![100.0; 28], head_mib: 300.0, experts_mib: 0.0, kv_mib_per_position: 0.0 };
+        // A short prompt's buffers are a few MiB: 2000 less 512 + 256 + 4 leaves twelve layers.
+        let dense = Demand { layer_mib: vec![100.0; 28], head_mib: 300.0, experts_mib: 0.0, kv_mib_per_position: 0.0, prompt_mib: 4.0, decode_mib: 0.0 };
         assert_eq!(fit_to_card(2000.0, &dense, 100), at(12, 0));
+        // The decode attention's partials are held beside the cache: 30 MiB of them leave eleven.
+        assert_eq!(fit_to_card(2000.0, &Demand { decode_mib: 30.0, layer_mib: dense.layer_mib.clone(), ..dense }, 100), at(11, 0));
         // Every layer fits but not the head, which goes with the last layer: one layer fewer.
-        assert_eq!(fit_to_card(768.0 + 2800.0 + 100.0, &dense, 100), at(27, 0));
+        assert_eq!(fit_to_card(768.0 + 4.0 + 2800.0 + 100.0, &dense, 100), at(27, 0));
+        // A long prompt's attention partials grow with its context, and take layers with them.
+        let long = Demand { prompt_mib: 600.0, layer_mib: dense.layer_mib.clone(), ..dense };
+        assert_eq!(fit_to_card(2000.0, &long, 100), at(6, 0));
         // No room for one layer: the CPU.
         assert_eq!(fit_to_card(500.0, &dense, 100), at(0, 0));
     }
@@ -1001,7 +1012,7 @@ mod tests {
         // The top budget leaves room for FIT_CONTEXT positions, and one GiB more would not.
         let used = |gib: u32| 1602.0 + f64::from(gib) * 1024.0 + (FIT_CONTEXT - 512) as f64 * kv + FIT_MARGIN_MIB;
         assert!(used(21) <= 24576.0 && used(22) > 24576.0);
-        assert_eq!(kv_mib_per_position(48, 4, 128), kv);
+        assert_eq!(kv_mib_per_position(48, 4, 128, 4), kv);
     }
 
     #[test]

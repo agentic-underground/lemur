@@ -138,6 +138,101 @@ extern "C" __global__ void q8_0_matmul(const unsigned char* w, const float* x, f
     }
 }
 
+// A Q8_0 matrix times B columns of x for a chunk of a prompt: y[b * rows + row]. A block of 256
+// threads owns 64 rows and 64 columns; it steps along the row 32 values at a time — one Q8_0 block,
+// one scale — dequantizing that slice of its 64 rows into shared memory beside the 64 columns' slice
+// of x, and each thread keeps 4 rows by 4 columns of sums. A row's weights are read once per 64
+// columns and a column once per 64 rows. The sums run in another order than q8_0_row's, so a column
+// can differ from q8_0_matvec's in its last bits.
+#define GM_T 64
+#define GM_K 32
+extern "C" __global__ void __launch_bounds__(128) q8_0_gemm(const unsigned char* w, const float* x, float* y, int rows, int cols, int B) {
+    __shared__ __align__(16) float ws[GM_K][GM_T + 4];
+    __shared__ __align__(16) float xs[GM_K][GM_T + 4];
+    int t = threadIdx.x, tx = t & 15, ty = t >> 4;
+    int row0 = blockIdx.x * GM_T, b0 = blockIdx.y * GM_T;
+    const signed char* q = (const signed char*)w;
+    const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols);
+    int nblk = cols / 32;
+    // Each thread fetches four 4-wide pieces of the weights and four of x for every slice.
+    int pr[4], pc[4];
+    bool rok[4], bok[4];
+    #pragma unroll
+    for (int p = 0; p < 4; p++) {
+        int idx = t + p * 128;
+        pr[p] = idx >> 3;
+        pc[p] = (idx & 7) * 4;
+        rok[p] = row0 + pr[p] < rows;
+        bok[p] = b0 + pr[p] < B;
+    }
+    int qv[4];
+    unsigned short dv[4];
+    float4 xv4[4];
+    auto fetch = [&](int k0) {
+        #pragma unroll
+        for (int p = 0; p < 4; p++) {
+            size_t row = (size_t)(row0 + pr[p]);
+            qv[p] = rok[p] ? *(const int*)(q + row * cols + k0 + pc[p]) : 0;
+            dv[p] = rok[p] ? d[row * nblk + (k0 >> 5)] : (unsigned short)0;
+            xv4[p] = bok[p] ? *(const float4*)(x + (size_t)(b0 + pr[p]) * cols + k0 + pc[p]) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+    auto store = [&]() {
+        #pragma unroll
+        for (int p = 0; p < 4; p++) {
+            float sc;
+            asm("cvt.f32.f16 %0, %1;" : "=f"(sc) : "h"(dv[p]));
+            int v = qv[p], r = pr[p], c4 = pc[p];
+            ws[c4 + 0][r] = sc * (float)(signed char)v;
+            ws[c4 + 1][r] = sc * (float)(signed char)(v >> 8);
+            ws[c4 + 2][r] = sc * (float)(signed char)(v >> 16);
+            ws[c4 + 3][r] = sc * (float)(signed char)(v >> 24);
+            xs[c4 + 0][r] = xv4[p].x;
+            xs[c4 + 1][r] = xv4[p].y;
+            xs[c4 + 2][r] = xv4[p].z;
+            xs[c4 + 3][r] = xv4[p].w;
+        }
+    };
+    float acc[8][4];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    fetch(0);
+    store();
+    __syncthreads();
+    for (int k0 = 0; k0 < cols; k0 += GM_K) {
+        bool more = k0 + GM_K < cols;
+        if (more) fetch(k0 + GM_K);
+        #pragma unroll 8
+        for (int k = 0; k < GM_K; k++) {
+            float4 wa = *(const float4*)&ws[k][ty * 8];
+            float4 wb = *(const float4*)&ws[k][ty * 8 + 4];
+            float4 xv = *(const float4*)&xs[k][tx * 4];
+            float wr[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w}, xr[4] = {xv.x, xv.y, xv.z, xv.w};
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                #pragma unroll
+                for (int j = 0; j < 4; j++) acc[i][j] += wr[i] * xr[j];
+        }
+        __syncthreads();
+        if (more) {
+            store();
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int row = row0 + ty * 8 + i;
+        if (row >= rows) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int b = b0 + tx * 4 + j;
+            if (b < B) y[(size_t)b * rows + row] = acc[i][j];
+        }
+    }
+}
+
 // One warp per row of an F32 matrix. blockIdx.y is a column of a chunk: x and y its blockIdx.y-th.
 extern "C" __global__ void f32_matvec(const float* w, const float* x, float* y, int rows, int cols) {
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -838,6 +933,7 @@ struct Kernels {
     matvec: CudaFunction,
     matvec3: CudaFunction,
     matmul: CudaFunction,
+    gemm: CudaFunction,
     f32_matvec: CudaFunction,
     rmsnorm: CudaFunction,
     add_rmsnorm: CudaFunction,
@@ -904,6 +1000,10 @@ pub struct ExpertStats {
     pub cpu_ns: u64,
     /// The margin a newcomer must now beat a resident by, from those costs.
     pub margin: u32,
+    /// VRAM the run asked for experts, and what was held the first time the card had no room for
+    /// another: from then the budget is what is held, and misses run on the CPU.
+    pub asked_bytes: u64,
+    pub ran_out_at: Option<u64>,
 }
 
 impl ExpertStats {
@@ -950,15 +1050,60 @@ const PROMPT_WEIGHT_TOKENS: usize = 256;
 
 impl ExpertCache {
     fn admit(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<bool, String> {
-        let mats = m.expert(ex);
-        let bytes: u64 = mats.iter().map(|x| x.bytes() as u64).sum();
+        let bytes: u64 = m.expert(ex).iter().map(|x| x.bytes() as u64).sum();
         if self.held + bytes > self.budget {
             return Ok(false);
         }
-        let [a, b, c] = mats.map(|x| dev_mat(stream, file, x));
-        self.mats.insert((li, ex), ([a?, b?, c?], bytes));
+        let Some(mats) = self.upload(stream, file, ex, m)? else { return Ok(false) };
+        self.mats.insert((li, ex), (mats, bytes));
         self.held += bytes;
         Ok(true)
+    }
+
+    /// Expert `ex`'s three matrices on the card; None when the card has no room for them, which
+    /// caps the budget at what is held ([`Self::out_of_room`]). Any other failure is an error.
+    fn upload(&mut self, stream: &Arc<CudaStream>, file: &[u8], ex: usize, m: &crate::qwen3::Moe) -> Result<Option<[DevMat; 3]>, String> {
+        match m.expert(ex).map(|x| dev_mat(stream, file, x)) {
+            [Ok(a), Ok(b), Ok(c)] => Ok(Some([a, b, c])),
+            [a, b, c] => {
+                let err = [a.err(), b.err(), c.err()].into_iter().flatten().next().expect("one upload failed");
+                if !err.contains("CUDA_ERROR_OUT_OF_MEMORY") {
+                    return Err(err);
+                }
+                self.out_of_room();
+                Ok(None)
+            }
+        }
+    }
+
+    /// The card has no room for another expert: the budget becomes what is held, so the run goes
+    /// on with its misses on the CPU, and the first time is recorded for the run's report.
+    fn out_of_room(&mut self) {
+        self.stats.ran_out_at.get_or_insert(self.held);
+        self.budget = self.held;
+    }
+
+    /// Free the coldest resident, for a copy that must reach the card; false with none held.
+    fn make_room(&mut self) -> bool {
+        let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { return false };
+        let (_, bytes) = self.mats.remove(&k).expect("a resident");
+        self.held -= bytes;
+        self.budget = self.held;
+        self.stats.evicted += 1;
+        true
+    }
+
+    /// Expert `ex` on the card for one prompt chunk, outside the cache: residents are freed, coldest
+    /// first, until it fits. Err when even an empty cache leaves no room.
+    fn upload_spare(&mut self, stream: &Arc<CudaStream>, file: &[u8], ex: usize, m: &crate::qwen3::Moe) -> Result<[DevMat; 3], String> {
+        loop {
+            if let Some(mats) = self.upload(stream, file, ex, m)? {
+                return Ok(mats);
+            }
+            if !self.make_room() {
+                return Err(format!("GPU: no room on the card for expert {ex} of a prompt chunk, with no experts held"));
+            }
+        }
     }
 
     /// `admit`, counted as a copy made during the run.
@@ -1129,8 +1274,64 @@ pub fn decode_part_floats(cfg: &Config, cap: usize) -> usize {
 /// grows with the slice times the cache.
 const ATT_SLICE: usize = 128;
 
+/// The f32 buffers `prefill` allocates to read a chunk of `b` positions into a cache of `cap`, each
+/// a count of floats; `prefill` allocates exactly these, so a fit that asks [`chunk_bytes`] reserves
+/// what the card will hold.
+pub struct ChunkFloats {
+    /// The chunk's embeddings, and the hidden state.
+    pub h: usize,
+    /// Queries, and the attention output.
+    pub q: usize,
+    /// Keys, and values.
+    pub kv: usize,
+    /// The FFN's gate, and up.
+    pub ff: usize,
+    /// The attention partials: one float when the attention is flash-tiled.
+    pub part: usize,
+    /// The router's scores.
+    pub scores: usize,
+    /// Expert sums, gathered rows and expert output.
+    pub moe: usize,
+    /// Rows attended at once, whether the attention runs in slices, and whether it is flash-tiled.
+    pub slice: usize,
+    pub tiled: bool,
+    pub flash: bool,
+}
+
+impl ChunkFloats {
+    pub fn of(c: &Config, experts: usize, b: usize, cap: usize) -> ChunkFloats {
+        let (qd, kvd, hd) = (c.n_head * c.head_dim, c.n_kv * c.head_dim, c.head_dim);
+        let tiled = hd <= 128 && hd % 4 == 0;
+        // A prompt is held to decode's text, not its bits: with 128-wide heads its attention runs in
+        // tiles of 64 positions with a running max, written straight to att.
+        let flash = hd == 128;
+        // The tiled attention runs ATT_SLICE rows at a time, each slice's runs in one part buffer.
+        let slice = if tiled { ATT_SLICE.min(b) } else { b };
+        let moe_rows = if experts > 0 { b } else { 0 };
+        ChunkFloats {
+            h: b * c.d_model,
+            q: b * qd,
+            kv: b * kvd,
+            ff: b * c.d_ff,
+            part: if flash { 1 } else { slice * c.n_head * att_runs(cap) * (hd + 2) },
+            scores: moe_rows * experts + 1,
+            moe: moe_rows * c.d_model + 1,
+            slice,
+            tiled,
+            flash,
+        }
+    }
+
+    /// Bytes of every buffer together.
+    pub fn bytes(&self) -> usize {
+        4 * (2 * self.h + 2 * self.q + 2 * self.kv + 2 * self.ff + self.part + self.scores + 3 * self.moe)
+    }
+}
+
 /// Query vectors per block of `attn_rows`; must match `ROWS_QN` in the kernel source.
 const ROWS_QN: usize = 16;
+/// The fewest columns `matmul` runs as a tiled GEMM: below it a 64-column tile is mostly empty.
+pub(crate) const GEMM_MIN: usize = 32;
 /// Columns per warp of `q8_0_matmul`; must match `MM_COLS` in the kernel source.
 const MM_COLS: u32 = 8;
 /// Blocks in the first pass of the device argmax; the second pass is one block of this many threads.
@@ -1174,6 +1375,7 @@ impl Gpu {
             matvec: k("q8_0_matvec")?,
             matvec3: k("q8_0_matvec3")?,
             matmul: k("q8_0_matmul")?,
+            gemm: k("q8_0_gemm")?,
             f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
             add_rmsnorm: k("add_rmsnorm")?,
@@ -1254,6 +1456,7 @@ impl Gpu {
     pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>, positions: usize, net: &Qwen3, file: &[u8]) -> Result<(), String> {
         let mut cache = self.cache.lock().unwrap();
         cache.budget = bytes;
+        cache.stats.asked_bytes = bytes;
         let Some(prior) = prior else { return Ok(()) };
         if prior.len() != cache.uses.len() {
             return Err(format!("the expert use counts hold {} experts; this placement has {}", prior.len(), cache.uses.len()));
@@ -1461,15 +1664,27 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("add_rmsnorm")).map(|_| ())
     }
 
-    /// `y = m · x` for `b` columns of x, row after row in x and in y. Q8_0 only.
+    /// `y = m · x` for `b` columns of x, row after row in x and in y. Q8_0 only. From GEMM_MIN
+    /// columns on, in tiles of 64 by 64.
     fn matmul(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize) -> Result<(), String> {
+        let bi = b as i32;
+        if b >= GEMM_MIN {
+            let cfg = LaunchConfig {
+                grid_dim: ((m.rows as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut l = self.stream.launch_builder(&self.f.gemm);
+            l.arg(&m.w).arg(x).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
+            // SAFETY: w holds rows*cols/32 Q8_0 blocks, cols a multiple of 32; x has b*cols floats; y has b*rows.
+            return unsafe { l.launch(cfg) }.map_err(e("gemm")).map(|_| ());
+        }
         let wpb = 4u32;
         let cfg = LaunchConfig {
             grid_dim: ((m.rows as u32).div_ceil(wpb), (b as u32).div_ceil(MM_COLS), 1),
             block_dim: (32 * wpb, 1, 1),
             shared_mem_bytes: 0,
         };
-        let bi = b as i32;
         let mut l = self.stream.launch_builder(&self.f.matmul);
         l.arg(&m.w).arg(x).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
         // SAFETY: w holds rows*cols/32 Q8_0 blocks; x has b*cols floats; y has b*rows.
@@ -1536,7 +1751,6 @@ impl Gpu {
     pub fn prefill(&self, xs: &[f32], pos0: usize, b: usize, net: &Qwen3, file: &[u8]) -> Result<u32, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
-        let (qd, kvd) = (c.n_head * c.head_dim, c.n_kv * c.head_dim);
         if !self.can_prefill() || b == 0 || xs.len() != b * c.d_model {
             return Err("GPU: prefill needs every layer and the head in VRAM, and one embedding per position".into());
         }
@@ -1547,20 +1761,15 @@ impl Gpu {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
         let runs = att_runs(st.cap) as i32;
-        let tiled = hd <= 128 && hd % 4 == 0;
-        // A prompt is held to decode's text, not its bits: with 128-wide heads its attention runs in
-        // tiles of 64 positions with a running max, written straight to att.
-        let flash = hd == 128;
-        // The tiled attention runs ATT_SLICE rows at a time, each slice's runs in one part buffer.
-        let slice = if tiled { ATT_SLICE.min(b) } else { b };
+        let n = ChunkFloats::of(c, self.experts, b, st.cap);
+        let (slice, tiled, flash) = (n.slice, n.tiled, n.flash);
         let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
         let mut x = self.stream.clone_htod(xs).map_err(e("upload chunk"))?;
-        let (mut h, mut q, mut k, mut v, mut att) = (z(b * c.d_model)?, z(b * qd)?, z(b * kvd)?, z(b * kvd)?, z(b * qd)?);
-        let (mut g, mut u) = (z(b * c.d_ff)?, z(b * c.d_ff)?);
-        let mut part = z(if flash { 1 } else { slice * c.n_head * runs as usize * (c.head_dim + 2) })?;
+        let (mut h, mut q, mut k, mut v, mut att) = (z(n.h)?, z(n.q)?, z(n.kv)?, z(n.kv)?, z(n.q)?);
+        let (mut g, mut u) = (z(n.ff)?, z(n.ff)?);
+        let mut part = z(n.part)?;
         let ne = self.experts;
-        let moe_rows = if ne > 0 { b } else { 0 };
-        let (mut sc, mut moe, mut hg, mut ey) = (z(moe_rows * ne + 1)?, z(moe_rows * c.d_model + 1)?, z(moe_rows * c.d_model + 1)?, z(moe_rows * c.d_model + 1)?);
+        let (mut sc, mut moe, mut hg, mut ey) = (z(n.scores)?, z(n.moe)?, z(n.moe)?, z(n.moe)?);
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let rows = b as u32;
@@ -1667,14 +1876,10 @@ impl Gpu {
                         let n = rs.len();
                         let ri = self.stream.clone_htod(&rs).map_err(e("upload rows"))?;
                         let wi = self.stream.clone_htod(&ws).map_err(e("upload weights"))?;
-                        let copied: [DevMat; 3];
-                        let [gm, um, dm] = match cache.mats.get(&(li, ex)) {
-                            Some((mats, _)) => mats,
-                            None => {
-                                let [a, b2, c2] = m.expert(ex).map(|x| dev_mat(&self.stream, file, x));
-                                copied = [a?, b2?, c2?];
-                                &copied
-                            }
+                        let copied = if cache.mats.contains_key(&(li, ex)) { None } else { Some(cache.upload_spare(&self.stream, file, ex, m)?) };
+                        let [gm, um, dm] = match &copied {
+                            Some(mats) => mats,
+                            None => &cache.mats[&(li, ex)].0,
                         };
                         let grid = (c.d_model as u32).div_ceil(256);
                         let cfg = LaunchConfig { grid_dim: (grid, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };

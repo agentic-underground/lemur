@@ -1,0 +1,154 @@
+//! STORY — a person pastes a short prompt into a CPU run on the GPU server and lemur reads it faster
+//! than llama.cpp reads the same prompt on the same CPU, from the same Q8_0 weights, with the answer
+//! byte for byte the one a token-by-token read gives.
+//!
+//! The rival's rates are the published board's, measured on one machine: they are a calibration of
+//! that CPU, not of CPUs in general. On any other CPU the race has no calibrated opponent, so it says
+//! SKIPPED and why; the text check still runs everywhere.
+
+use std::process::Command;
+use story::{lemur_bin, model, Run};
+
+const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
+
+/// The machine the board was measured on, and llama.cpp's CPU prompt rate there (board ffd9621,
+/// medians, CUDA hidden, 32 threads): 673 tok/s at 264 tokens and 569 at 528.
+/// The board machine's CPU, by the model number its /proc/cpuinfo name ends with.
+const BOARD_CPU: &str = "13900F";
+const BOARD_THREADS: usize = 32;
+const LLAMA_AT_264: f64 = 673.0;
+const LLAMA_AT_528: f64 = 569.0;
+
+/// About 22 tokens a sentence, the same every run: 12 sentences are ~259 tokens, 24 are ~535.
+fn prompt_of(sentences: usize) -> String {
+    (1..=sentences).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect()
+}
+
+fn traced(prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (Vec<u8>, serde_json::Value) {
+    let out_file = std::env::temp_dir().join(format!("lemur-cpu-race-{}-{tag}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            // A CUDA-linked build may hand a CPU run's work to a visible card; this is a CPU race.
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args(["run", "--model", "qwen3-0.6b", "--raw", "--ignore-eos", "--vram", "0", "--trace"])
+            .args(["--prompt", prompt])
+            .args(["--max-tokens", &tokens.to_string()])
+            .args(extra)
+            .arg("--trace-out")
+            .arg(&out_file),
+    )
+    .wait();
+    assert!(out.status.success(), "lemur {extra:?} exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&out_file);
+    assert_eq!(v.pointer("/tokens/generated").and_then(|x| x.as_u64()), Some(tokens as u64), "{tag}: {v}");
+    (out.stdout, v)
+}
+
+fn n(v: &serde_json::Value, k: &str) -> f64 {
+    v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"))
+}
+
+/// This machine's CPU model name, from /proc/cpuinfo.
+fn cpu_name() -> Option<String> {
+    let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("model name"))?;
+    Some(line.split_once(':')?.1.trim().to_string())
+}
+
+fn loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg").map(|s| s.split_whitespace().next().unwrap_or("?").to_string()).unwrap_or_else(|_| "?".into())
+}
+
+/// The loadavg under which a CPU prompt rate is worth taking, and how long to wait for it.
+const QUIET_LOAD: f64 = 2.0;
+const QUIET_WAIT_S: u64 = 600;
+
+/// Wait up to QUIET_WAIT_S for the 1-minute loadavg to fall under QUIET_LOAD; Err(loadavg) if it never does.
+fn wait_quiet() -> Result<(), f64> {
+    let now = || loadavg().parse::<f64>().unwrap_or(f64::INFINITY);
+    let start = std::time::Instant::now();
+    while now() >= QUIET_LOAD {
+        if start.elapsed().as_secs() >= QUIET_WAIT_S {
+            return Err(now());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+    Ok(())
+}
+
+/// The answer to a prompt of about `near` tokens, read in the default chunks, is the one a
+/// token-by-token read gives, byte for byte. Returns the chunked run's trace.
+fn same_answer(sentences: usize, near: usize) -> serde_json::Value {
+    let prompt = prompt_of(sentences);
+    let answer = 32;
+    let (one, _) = traced(&prompt, &["--prompt-chunk", "1"], answer, &format!("by-token-{near}"));
+    let (chunked, first) = traced(&prompt, &[], answer, &format!("chunked-{near}"));
+    let tokens = n(&first, "/tokens/prompt");
+    assert!((tokens - near as f64).abs() <= 0.05 * near as f64, "the prompt is {tokens} tokens, not about {near}");
+    let at = one.iter().zip(&chunked).position(|(a, b)| a != b);
+    assert!(one == chunked, "the chunked answer differs from the token-by-token one at byte {at:?} of {} and {}", one.len(), chunked.len());
+    println!("on the cpu, a {tokens}-token prompt: the chunked answer is the token-by-token one, {} bytes", one.len());
+    first
+}
+
+/// The answer check, then the chunked prompt rate's median of three against llama.cpp's on the
+/// board's machine.
+fn race(sentences: usize, near: usize, llama: f64) {
+    // A rate taken under someone else's load says nothing about lemur: time on a quiet box or not at all.
+    if let Err(load) = wait_quiet() {
+        return println!("SKIPPED — the race: the 1-minute loadavg stayed at or above {QUIET_LOAD} for {QUIET_WAIT_S} s (now {load:.1}); no rate is taken on a busy box");
+    }
+    println!("quiet: loadavg {} < {QUIET_LOAD}; timing", loadavg());
+    let prompt = prompt_of(sentences);
+    let first = same_answer(sentences, near);
+    let tokens = n(&first, "/tokens/prompt");
+    let mut rates = vec![n(&first, "/tokens/prompt_tokens_per_s")];
+    for r in 1..3 {
+        rates.push(n(&traced(&prompt, &[], 1, &format!("rate-{near}-{r}")).1, "/tokens/prompt_tokens_per_s"));
+    }
+    rates.sort_by(|a, b| a.total_cmp(b));
+    let rate = rates[1];
+    let (name, threads) = (cpu_name().unwrap_or_default(), std::thread::available_parallelism().map_or(0, |n| n.get()));
+    println!("on the cpu, a {tokens}-token prompt: read at {rate:.1} tok/s (median of {rates:?}) · llama.cpp {llama} on the board · loadavg {}", loadavg());
+    if !name.ends_with(BOARD_CPU) || threads != BOARD_THREADS {
+        return println!("SKIPPED — the race: llama.cpp's CPU prompt rate is calibrated on a {BOARD_CPU} with {BOARD_THREADS} threads, this is a {name} with {threads}");
+    }
+    assert!(rate > llama, "lemur read a {tokens}-token prompt on the cpu at {rate:.1} tok/s; llama.cpp reads it at {llama} on this machine");
+}
+
+/// The half of the story that holds today, and gates: a short CPU prompt read in chunks gives the
+/// token-by-token answer, at both of the board's sizes.
+#[test]
+fn a_person_with_a_short_prompt_on_the_cpu_gets_the_token_by_token_answer() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    same_answer(12, 264);
+    same_answer(24, 528);
+}
+
+// PENDING, not failing: the race is red until lemur beats llama.cpp, and a red race on main would
+// make every release check read red. The commit that beats 673 / 569 removes these `ignore`s.
+// Run them on the board's machine with `cargo test -p story --test cpu_prompt_race -- --ignored`.
+#[test]
+#[ignore = "PENDING until lemur beats llama.cpp on the CPU: 372.4 tok/s against 673 at 259 tokens (the board's machine, batched attention, loadavg 9-10, 2026-12-09)"]
+fn a_person_with_a_264_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    race(12, 264, LLAMA_AT_264);
+}
+
+#[test]
+#[ignore = "PENDING until lemur beats llama.cpp on the CPU: 324.7 tok/s against 569 at 535 tokens (the board's machine, batched attention, loadavg 10-12, 2026-12-09)"]
+fn a_person_with_a_528_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    race(24, 528, LLAMA_AT_528);
+}

@@ -433,3 +433,62 @@ fn a_person_runs_the_30b_with_its_experts_on_the_card_and_a_long_answer_decodes_
     // launch per expert, the way this decoded before, reads ~60.
     assert!(rate >= 70.0, "decoded at {rate:.1} tok/s with 20 GiB of experts on the card");
 }
+
+/// INTEGRATION — a person pins more experts than the card has room for, and the answer still
+/// comes: when the card runs out of room for an expert copy, that expert and the rest run on the
+/// CPU, and one line says where the room ran out of what was asked. A run never dies half-way for
+/// want of expert room. A card that holds every expert the run copies does not test this: it skips.
+#[test]
+fn a_person_pins_more_experts_than_the_card_holds_and_the_answer_still_comes() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let asked_mib = 20 * 1024;
+    let (run, text, err) = prompt_run_err(&prompt_of(300), &["--vram-experts", "20"], 32, "overfull");
+    let v = run.unwrap_or_else(|status| panic!("a run pinned to 20 GiB of experts died with {status}:\n{err}"));
+    let generated = v.pointer("/tokens/generated").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    assert_eq!(generated, 32.0, "the answer stopped at {generated} of 32 tokens:\n{err}");
+    assert!(!text.is_empty(), "no answer text");
+    let ran_out: Vec<&str> = err.lines().filter(|l| l.starts_with("lemur: the card ran out of room at ")).collect();
+    let held = cache_line(&err).held_mib;
+    if ran_out.is_empty() {
+        return println!("SKIPPED — the card held every expert the run copied ({held} MiB of {asked_mib} asked)");
+    }
+    println!("{}", ran_out[0]);
+    assert_eq!(ran_out.len(), 1, "the line is said once per run, not per failed copy:\n{err}");
+    assert!(ran_out[0].contains(&format!("of the {asked_mib} MiB of experts asked for; the rest run on the CPU")), "{}", ran_out[0]);
+    assert!(held < asked_mib, "the cache says it holds {held} MiB, all of the {asked_mib} asked, yet ran out");
+}
+
+/// `prompt_run` at `--vram 48` and the given expert flags, returning a failed run rather than
+/// panicking on it: Ok(trace) or Err(exit status), and the text and stderr either way.
+fn prompt_run_err(prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (Result<serde_json::Value, String>, String, String) {
+    let dir = std::env::temp_dir();
+    let file = dir.join(format!("lemur-moe-prompt-{}-{tag}.txt", std::process::id()));
+    std::fs::write(&file, prompt).expect("write the prompt file");
+    let file_s = file.to_str().expect("a UTF-8 temp path").to_owned();
+    let out_file = dir.join(format!("lemur-moe-{}-{tag}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--trace"])
+            .args(["--vram", "48", "--experts-file", "none", "--prompt-file", &file_s])
+            .args(["--max-tokens", &tokens.to_string()])
+            .args(extra)
+            .arg("--trace-out")
+            .arg(&out_file),
+    )
+    .wait();
+    let _ = std::fs::remove_file(&file);
+    let (text, err) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    if !out.status.success() {
+        return (Err(format!("{:?}", out.status)), text, err);
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&out_file);
+    (Ok(v), text, err)
+}

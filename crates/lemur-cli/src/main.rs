@@ -170,7 +170,11 @@ fn main() -> ExitCode {
             }
             // Opened once for everything the run decides before it starts: the context check, the
             // fit and the witness each read it, and each open costs ~0.1 s on a 30B.
-            let opened = resolve(&args.model).ok().and_then(|p| lemur::Model::open(&p).ok());
+            // At the run's prompt chunk, so the fit sizes the prompt buffers the run will read in.
+            let opened = resolve(&args.model).ok().and_then(|p| lemur::Model::open(&p).ok()).map(|mut m| {
+                m.set_prompt_chunk(args.prompt_chunk as usize);
+                m
+            });
             // Before anything runs, and before the witness: a refusal is one line on either path.
             if let Err(e) = fits_context(&args, opened.as_ref()) {
                 eprintln!("lemur: {e}");
@@ -213,15 +217,18 @@ fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
     let (device, free_mib) = tune::card_free_mib()?;
     let mib = |b: usize| b as f64 / f64::from(1u32 << 20);
     let (layers, head) = m.net.vram_bytes();
+    let prompt = prompt_ids(m, a).len();
+    let positions = prompt + a.max_tokens;
     let experts: u64 = m.expert_ranges().map_or(0, |(_, l)| l.iter().flatten().flatten().map(|(a, b)| b - a).sum());
     let c = &m.net.cfg;
     let demand = tune::Demand {
         layer_mib: layers.into_iter().map(mib).collect(),
         head_mib: mib(head),
         experts_mib: experts as f64 / f64::from(1u32 << 20),
-        kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim),
+        kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim, if a.kv_f32 { 4 } else { 2 }),
+        prompt_mib: mib(m.prompt_buffer_bytes(prompt, positions)),
+        decode_mib: mib(4 * lemur::gpu::decode_part_floats(c, positions)),
     };
-    let positions = prompt_ids(m, a).len() + a.max_tokens;
     let p = tune::fit_to_card(free_mib, &demand, positions);
     eprintln!(
         "lemur: fitted {} of {} layers + {} GiB experts to {free_mib:.0} MiB free on card {device}, for {positions} positions of context — no placement file; `lemur tune` measures the fastest",
@@ -258,7 +265,8 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
                 bytes as f64 / f64::from(1u32 << 30)
             });
             let c = &m.net.cfg;
-            let kv_mib = tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim);
+            // tune's runs keep the default f16 attention cache.
+            let kv_mib = tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim, 2);
             (c.n_layer, m.tok.encode(&lemur::chat_prompt(&a.prompt)).len(), experts, kv_mib)
         }
         Err(e) => {
@@ -507,6 +515,9 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
             s.held,
             s.held_bytes >> 20
         );
+        if let Some(at) = s.ran_out_at {
+            eprintln!("lemur: the card ran out of room at {} MiB of the {} MiB of experts asked for; the rest run on the CPU", at >> 20, s.asked_bytes >> 20);
+        }
         let mean_ms = |ns: u64, n: u64| if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1e6 };
         eprintln!(
             "lemur: expert costs — a copy {:.3} ms ({} timed), a CPU run {:.3} ms ({} timed); a swap needs {} more choices",

@@ -436,12 +436,10 @@ impl Qwen3 {
                     Cache::F16 { k: kc, v: vc } => prep_and_put(qi, ki, vi, &p, &mut kc[li], &mut vc[li], pos0 + i, heads, team),
                 }
             }
-            for i in 0..b {
-                let (qi, ai) = (&q[i * qd..(i + 1) * qd], &mut att[i * qd..(i + 1) * qd]);
-                match &s.cache {
-                    Cache::F32 { k: kc, v: vc } => attention(qi, &kc[li], &vc[li], pos0 + i, heads, ai, team),
-                    Cache::F16 { k: kc, v: vc } => attention(qi, &kc[li], &vc[li], pos0 + i, heads, ai, team),
-                }
+            // Every position of the chunk is in the cache now: attend for all of them in one dispatch.
+            match &s.cache {
+                Cache::F32 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
+                Cache::F16 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
             }
             matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], b, team);
             for (a, hv) in x.iter_mut().zip(&h) {
@@ -850,6 +848,92 @@ pub(crate) fn attention<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos: usize, s:
     }
 }
 
+/// `attention` for `b` queries at positions `pos0..pos0 + b`, query `i` in `q[i * nh * hd..]`, over a
+/// cache already holding every one of those positions; query `i`'s result into `att[i * nh * hd..]`.
+/// Bit-identical to `attention` called once per query: each score, softmax and weighted sum is the
+/// same arithmetic in the same order. The difference is the dispatch: three regions for the whole
+/// chunk instead of three per query, so a prompt chunk's attention keeps every thread busy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+    let Heads { hd, nh, nkv } = s;
+    let (grp, kvd, qd) = (nh / nkv, nkv * hd, nh * hd);
+    let scale = 1.0 / (hd as f32).sqrt();
+    // Query i sees positions 0..=pos0 + i: n(i) of them, its scores at off[i], nh rows of n(i).
+    let n = |i: usize| pos0 + i + 1;
+    let mut off = Vec::with_capacity(b + 1);
+    off.push(0);
+    for i in 0..b {
+        off.push(off[i] + nh * n(i));
+    }
+    let mut sc = vec![0.0f32; off[b]];
+    // Score tasks: (query, key/value head, span), as `attention` makes for each query.
+    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+    for i in 0..b {
+        for kvh in 0..nkv {
+            for span in 0..n(i).div_ceil(SCORE_SPAN) {
+                tasks.push((i, kvh, span));
+            }
+        }
+    }
+    {
+        let sc = Shared(sc.as_mut_ptr());
+        run_on(team, tasks.len(), &|t| {
+            let (i, kvh, span) = tasks[t];
+            let (n, qi) = (n(i), &q[i * qd..(i + 1) * qd]);
+            let mut buf = Vec::new();
+            for t0 in (span * SCORE_SPAN..((span + 1) * SCORE_SPAN).min(n)).step_by(STEPS) {
+                let bk = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
+                let block = E::widen(&kc[bk..bk + hd * STEPS], &mut buf);
+                for h in kvh * grp..(kvh + 1) * grp {
+                    let qh = &qi[h * hd..(h + 1) * hd];
+                    let mut acc = [-0.0f32; STEPS];
+                    for (a, ks) in qh.iter().zip(block.chunks_exact(STEPS)) {
+                        for j in 0..STEPS {
+                            acc[j] += a * ks[j];
+                        }
+                    }
+                    for (j, a) in acc.into_iter().enumerate().take(n - t0) {
+                        // SAFETY: task (i, kvh, span) alone writes query i's heads kvh*grp.. at its span.
+                        unsafe { *sc.at(off[i] + h * n + t0 + j) = a * scale };
+                    }
+                }
+            }
+        });
+    }
+    // Softmax: one task per (query, head) row.
+    {
+        let rows = Shared(sc.as_mut_ptr());
+        run_on(team, b * nh, &|t| {
+            let (i, h) = (t / nh, t % nh);
+            // SAFETY: row (i, h) is this task's alone, inside `sc`.
+            softmax(unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) });
+        });
+    }
+    // Weighted sums: one task per (query, key/value head), as `attention`'s `vsum`.
+    let cap = vc.len() / kvd;
+    let out = Shared(att.as_mut_ptr());
+    run_on(team, b * nkv, &|t| {
+        let (i, kvh) = (t / nkv, t % nkv);
+        let (n, si) = (n(i), &sc[off[i]..off[i + 1]]);
+        // SAFETY: query i's heads kvh*grp.. are this task's alone, inside `att`.
+        let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + kvh * grp * hd), grp * hd) };
+        let vk = &vc[kvh * cap * hd..(kvh * cap + n) * hd];
+        let mut buf = Vec::new();
+        o.fill(0.0);
+        for t0 in (0..n).step_by(VSUM_RUN) {
+            let t1 = (t0 + VSUM_RUN).min(n);
+            let run = E::widen(&vk[t0 * hd..t1 * hd], &mut buf);
+            for (h, oh) in (kvh * grp..).zip(o.chunks_exact_mut(hd)) {
+                for (w, v) in si[h * n + t0..h * n + t1].iter().zip(run.chunks_exact(hd)) {
+                    for (ov, vv) in oh.iter_mut().zip(v) {
+                        *ov += w * vv;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Positions per score task.
 const SCORE_SPAN: usize = 64;
 /// Positions of values the weighted sum widens at a time: 16 KiB of f32 at the 0.6B's head size.
@@ -1103,6 +1187,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_chunk_of_queries_attended_in_one_dispatch_is_bit_identical_to_one_query_at_a_time() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        // Chunks starting on and off a STEPS block, inside one SCORE_SPAN and across several, of one
+        // query and of the default 64; the 0.6B's head shape and the 30B's.
+        for (s, cap) in [(Heads { hd: 128, nh: 16, nkv: 8 }, 600), (Heads { hd: 128, nh: 32, nkv: 4 }, 200)] {
+            let kvd = s.nkv * s.hd;
+            let mut kc = vec![0.0f32; k_cache_len(cap, kvd)];
+            let mut vc = vec![0.0f32; cap * kvd];
+            for t in 0..cap {
+                let (k, v): (Vec<f32>, Vec<f32>) = ((0..kvd).map(|_| rnd()).collect(), (0..kvd).map(|_| rnd()).collect());
+                k_put(&mut kc, t, &k);
+                v_put(&mut vc, t, &v, s.hd);
+            }
+            for (pos0, b) in [(0, 1), (0, 64), (5, 3), (60, 9), (71, 64), (130, 64), (520, 64)].into_iter().filter(|&(p, b)| p + b <= cap) {
+                let qd = s.nh * s.hd;
+                let q: Vec<f32> = (0..b * qd).map(|_| rnd()).collect();
+                let mut want = vec![f32::NAN; b * qd];
+                for i in 0..b {
+                    attention(&q[i * qd..(i + 1) * qd], &kc, &vc, pos0 + i, s, &mut want[i * qd..(i + 1) * qd], None);
+                }
+                let want: Vec<u32> = want.iter().map(|x| x.to_bits()).collect();
+                for (how, t) in [("the pool", None), ("a team", Some(&team))] {
+                    let mut att = vec![f32::NAN; b * qd];
+                    attention_chunk(&q, &kc, &vc, pos0, b, s, &mut att, t);
+                    let got: Vec<u32> = att.iter().map(|x| x.to_bits()).collect();
+                    let first = got.iter().zip(&want).position(|(g, w)| g != w);
+                    assert!(got == want, "{} heads on {}: {b} queries from {pos0} on {how}, first difference at {first:?}", s.nh, s.nkv);
+                }
+            }
+        }
+    }
+
     /// A random Qwen3 small enough to run in a unit test: Q8_0 matrices and f32 norms in one buffer,
     /// a layer for each of `moe`, MoE where it is true.
     fn tiny_qwen3(rnd: &mut impl FnMut() -> u64, moe: &[bool]) -> (Qwen3, Vec<u8>) {
@@ -1143,6 +1267,20 @@ mod tests {
         (Qwen3 { cfg, embed, layers, out_norm, lm_head }, file)
     }
 
+    /// The largest |a - b| over the largest |b|: how far a chunked read lands from a token at a time.
+    fn rel_err(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let top = b.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let diff = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        if top == 0.0 { diff } else { diff / top }
+    }
+
+    /// How far a tiled-GEMM chunk may land from a token at a time, as a share of the largest value:
+    /// with an f32 cache measured at 1.4e-6, with an f16 one 4.2e-4, under one f16 step (2^-10)
+    /// of the largest value, as a cache value rounded the other way lands.
+    const CHUNK_TOL: f32 = 1e-5;
+    const CHUNK_TOL_F16: f32 = 1.0 / 1024.0;
+
     fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
         move || {
             seed ^= seed << 13;
@@ -1171,16 +1309,27 @@ mod tests {
             want = net.next_token(&file, Some(&gpu), &mut one, t).unwrap();
         }
         let (logits, kc, vc) = gpu.on_card(tokens.len()).unwrap();
+        // Below GEMM_MIN a chunk runs decode's per-row sums and must match it to the bit; from it on,
+        // the tiled GEMM sums in another order: the same token, and every value within CHUNK_TOL.
         for chunk in [1, 5, 16, 64] {
             gpu.begin(1152).unwrap();
             let mut s = net.session(1152, KvType::F32);
             let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap();
             let (l2, k2, v2) = gpu.on_card(tokens.len()).unwrap();
             assert_eq!((got, s.pos), (want, one.pos), "chunks of {chunk}: the next token and position");
-            assert!(bits(&l2) == bits(&logits), "chunks of {chunk}: the last logits differ from one token at a time");
+            let mut worst = rel_err(&l2, &logits);
             for li in 0..kc.len() {
-                assert!(bits(&k2[li]) == bits(&kc[li]), "chunks of {chunk}: layer {li}'s keys differ from one token at a time");
-                assert!(bits(&v2[li]) == bits(&vc[li]), "chunks of {chunk}: layer {li}'s values differ from one token at a time");
+                worst = worst.max(rel_err(&k2[li], &kc[li])).max(rel_err(&v2[li], &vc[li]));
+            }
+            println!("chunks of {chunk}: largest difference from one token at a time {worst:.3e} of the largest value");
+            if chunk < crate::gpu::GEMM_MIN {
+                assert!(bits(&l2) == bits(&logits), "chunks of {chunk}: the last logits differ from one token at a time");
+                for li in 0..kc.len() {
+                    assert!(bits(&k2[li]) == bits(&kc[li]), "chunks of {chunk}: layer {li}'s keys differ from one token at a time");
+                    assert!(bits(&v2[li]) == bits(&vc[li]), "chunks of {chunk}: layer {li}'s values differ from one token at a time");
+                }
+            } else {
+                assert!(worst <= CHUNK_TOL, "chunks of {chunk}: logits or cache {worst:.3e} away from one token at a time");
             }
         }
     }
@@ -1213,14 +1362,24 @@ mod tests {
         assert!(bits(&k16[0]) == round(&k32[0]), "layer 0's f16 keys are not the f32 keys rounded");
         assert!(bits(&v16[0]) == round(&v32[0]), "layer 0's f16 values are not the f32 values rounded");
         assert!(bits(&k16[0]) != bits(&k32[0]), "the f16 cache holds the f32 keys unrounded");
-        // A chunk reads the f16 cache as a token at a time does, to the bit.
+        // A chunk below GEMM_MIN reads the f16 cache as a token at a time does, to the bit; from it
+        // on, the same token and every value within CHUNK_TOL_F16.
         for chunk in [5, 64] {
             let (got, (l2, k2, v2)) = run(true, chunk);
             assert_eq!(got, want, "f16, chunks of {chunk}: the next token");
-            assert!(bits(&l2) == bits(&logits), "f16, chunks of {chunk}: the last logits differ from one token at a time");
+            let mut worst = rel_err(&l2, &logits);
             for li in 0..k16.len() {
-                assert!(bits(&k2[li]) == bits(&k16[li]), "f16, chunks of {chunk}: layer {li}'s keys differ");
-                assert!(bits(&v2[li]) == bits(&v16[li]), "f16, chunks of {chunk}: layer {li}'s values differ");
+                worst = worst.max(rel_err(&k2[li], &k16[li])).max(rel_err(&v2[li], &v16[li]));
+            }
+            println!("f16, chunks of {chunk}: largest difference from one token at a time {worst:.3e} of the largest value");
+            if chunk < crate::gpu::GEMM_MIN {
+                assert!(bits(&l2) == bits(&logits), "f16, chunks of {chunk}: the last logits differ from one token at a time");
+                for li in 0..k16.len() {
+                    assert!(bits(&k2[li]) == bits(&k16[li]), "f16, chunks of {chunk}: layer {li}'s keys differ");
+                    assert!(bits(&v2[li]) == bits(&v16[li]), "f16, chunks of {chunk}: layer {li}'s values differ");
+                }
+            } else {
+                assert!(worst <= CHUNK_TOL_F16, "f16, chunks of {chunk}: logits or cache {worst:.3e} away from one token at a time");
             }
         }
     }

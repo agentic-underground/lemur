@@ -52,6 +52,26 @@ fn read_err(doc: &str, tokens: usize, ctx: &str, extra: &[&str], tag: &str) -> (
     (v, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
+/// Free MiB the 32k story's pinned placement needs: 8 GiB of experts, the f16 cache for 32768
+/// positions (3072 MiB), 1353 MiB of layers, head and scratch (a 3060's NVML peak when it ran out:
+/// 10 602 − 6 177 of experts − 3 072 of cache), and the 512 MiB the fit leaves the driver.
+const PINNED_32K_MIB: f64 = 8192.0 + 3072.0 + 1353.0 + 512.0;
+
+/// The free MiB of the card a run's layers go on: CUDA's device 0 in PCI order, so the first card
+/// `CUDA_VISIBLE_DEVICES` names, by nvidia-smi's index. None without a reading. Repeats lemur-cli's
+/// `tune::card_free_mib`, which a test cannot link: a drift here only changes when this story skips.
+fn card_free_mib() -> Option<f64> {
+    let device: u64 = match std::env::var("CUDA_VISIBLE_DEVICES") {
+        Err(_) => 0,
+        Ok(v) => v.split(',').next()?.trim().parse().ok()?,
+    };
+    let o = Command::new("nvidia-smi").args(["--query-gpu=index,memory.free", "--format=csv,noheader,nounits"]).output().ok()?;
+    String::from_utf8_lossy(&o.stdout).lines().find_map(|l| {
+        let (i, free) = l.split_once(',')?;
+        (i.trim().parse::<u64>().ok()? == device).then(|| free.trim().parse().ok()).flatten()
+    })
+}
+
 /// The VRAM the expert cache holds at the end, from `lemur: experts — …, holding N (M MiB)`.
 fn experts_held_bytes(stderr: &str) -> f64 {
     let line = stderr.lines().find(|l| l.starts_with("lemur: experts — ")).unwrap_or_else(|| panic!("no expert-cache line:\n{stderr}"));
@@ -73,6 +93,15 @@ fn a_person_fits_the_30b_for_32k_tokens_and_its_cache_costs_its_arithmetic() {
     let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    // The placement is pinned, so a card with less free memory than it needs is away, not wrong.
+    let need = PINNED_32K_MIB;
+    match card_free_mib() {
+        Some(free) if free < need => {
+            return println!("SKIPPED — the card has {free:.0} MiB free; 48 layers + 8 GiB of experts at 32768 positions need {need:.0} MiB");
+        }
+        None => return println!("SKIPPED — nvidia-smi names no free memory for the card CUDA_VISIBLE_DEVICES selects"),
+        Some(_) => {}
     }
     let n = |v: &serde_json::Value, k: &str| v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"));
     let (short, _, short_err) = read_err(&document(20, 1074164), 4, "32768", &[], "fit-short");

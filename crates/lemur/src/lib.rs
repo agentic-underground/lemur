@@ -221,6 +221,18 @@ impl Model {
         self.prompt_chunk = n.max(1);
     }
 
+    /// Positions the card reads a prompt at once when the whole model is in VRAM.
+    pub fn gpu_prompt_chunk(&self) -> usize {
+        self.prompt_chunk.max(if self.net.moe_layers().is_empty() { DENSE_PROMPT_CHUNK } else { MOE_PROMPT_CHUNK })
+    }
+
+    /// Bytes of the buffers the card reads a prompt of `prompt` tokens in, its KV cache reserved for
+    /// `positions`: what `gpu::Gpu::prefill` allocates for its largest chunk.
+    pub fn prompt_buffer_bytes(&self, prompt: usize, positions: usize) -> usize {
+        let experts = self.net.moe_layers().first().map_or(0, |m| m.experts);
+        gpu::ChunkFloats::of(&self.net.cfg, experts, self.gpu_prompt_chunk().min(prompt), positions).bytes()
+    }
+
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
     /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted. With
     /// `ignore_eos`, an end-of-turn token is fed back like any other, so exactly `max_new` come out.
@@ -237,8 +249,7 @@ impl Model {
             next = qwen3::argmax_on(&logits, threads::active_team());
         } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
-            let chunk = self.prompt_chunk.max(if self.net.moe_layers().is_empty() { DENSE_PROMPT_CHUNK } else { MOE_PROMPT_CHUNK });
-            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, chunk)?;
+            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk())?;
         } else {
             for &t in prompt_ids {
                 next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;
