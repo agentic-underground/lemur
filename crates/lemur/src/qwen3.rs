@@ -1121,7 +1121,7 @@ mod tests {
         }
         let out_norm = norm(&mut file, d);
         let lm_head = q8(&mut file, vocab, d);
-        let cfg = Config { n_layer: layers.len(), d_model: d, d_ff, n_head: nh, n_kv: nkv, head_dim: hd, rope_theta: 1e6, eps: 1e-6, vocab, ctx_max: 256 };
+        let cfg = Config { n_layer: layers.len(), d_model: d, d_ff, n_head: nh, n_kv: nkv, head_dim: hd, rope_theta: 1e6, eps: 1e-6, vocab, ctx_max: 2048 };
         (Qwen3 { cfg, embed, layers, out_norm, lm_head }, file)
     }
 
@@ -1143,19 +1143,19 @@ mod tests {
             Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
         };
         assert!(gpu.can_prefill(), "a dense Q8_0 model wholly in VRAM");
-        let tokens: Vec<u32> = (0..37).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let tokens: Vec<u32> = (0..1100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         // One token at a time, through the captured forward every decode step runs.
-        gpu.begin(64).unwrap();
-        let mut one = net.session(64, KvType::F32);
+        gpu.begin(1152).unwrap();
+        let mut one = net.session(1152, KvType::F32);
         let mut want = 0;
         for &t in &tokens {
             want = net.next_token(&file, Some(&gpu), &mut one, t).unwrap();
         }
         let (logits, kc, vc) = gpu.on_card(tokens.len()).unwrap();
         for chunk in [1, 5, 16, 64] {
-            gpu.begin(64).unwrap();
-            let mut s = net.session(64, KvType::F32);
+            gpu.begin(1152).unwrap();
+            let mut s = net.session(1152, KvType::F32);
             let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap();
             let (l2, k2, v2) = gpu.on_card(tokens.len()).unwrap();
             assert_eq!((got, s.pos), (want, one.pos), "chunks of {chunk}: the next token and position");

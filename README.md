@@ -10,6 +10,10 @@ Your model is bigger than your graphics card. Every local runtime has to decide 
 in VRAM, which in system RAM, and which stay on the disk. Usually that decision is a single number
 you guess (`-ngl 20`?) or an estimate of what will *fit*, and you never find out what it cost.
 
+<p align="center">
+  <img src="docs/speed-board.svg" alt="Who is faster, from every published race in docs/bench.md. Decode: lemur 1.06× Ollama and 1.26× llama.cpp on Qwen3-0.6B on the CPU, 1.28× llama.cpp with every layer on the GPU, 1.91× llama.cpp on Qwen3-30B-A3B bigger than a 12 GB card, 1.21× on one RTX 3090 after a short prompt; llama.cpp 1.13× lemur after a 3840-token prompt and 1.32× after 16128. Reading the prompt: llama.cpp 4.65× lemur at 240 tokens and 6.32× at 1008. vLLM, SGLang, ExLlamaV3, mistral.rs and OpenVINO GenAI not yet raced." width="100%">
+</p>
+
 **lemur makes that decision on purpose, across all three tiers (layer by layer, and for a
 mixture of experts, expert by expert), and shows you what each choice actually did.** It is an LLM runtime written in Rust. With it comes `lemur-trace`,
 an analyser that measures each placement from outside the runtime. It reads the GPU driver, the

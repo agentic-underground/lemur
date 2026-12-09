@@ -53,6 +53,11 @@ struct TuneArgs {
     /// Where to write the placement file. Default: <model>.placement.json beside the model.
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Measure only this placement, named as tune's table prints it (e.g. "--vram 14 --ssd 0");
+    /// give it once per placement. The CPU reference is always measured, to check every answer
+    /// against, and wins only if named. Default: every placement.
+    #[arg(long, value_name = "PLACEMENT", allow_hyphen_values = true)]
+    only: Vec<String>,
 }
 
 #[derive(clap::Args, Clone)]
@@ -236,7 +241,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         Some(gib) => {
             // Experts up to the largest budget that fits beside the split, measured, other processes'
             // VRAM and a long context's KV cache, within the VRAM budget.
-            let probe = tune::Args { exe: &exe, model: &path, prompt: &a.prompt, max_tokens: 16, reps: 1, budget_mib, candidates: vec![], moe: true };
+            let probe = tune::Args { exe: &exe, model: &path, prompt: &a.prompt, max_tokens: 16, reps: 1, budget_mib, candidates: vec![], moe: true, reference_only: false, not_measured: 0 };
             let top = match tune::split_fit(&probe, n_layer) {
                 Ok(f) => {
                     let top = tune::top_expert_gib(budget_mib.min(f.card_mib - f.others_mib), f.base_mib, kv_mib);
@@ -265,7 +270,22 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         }
     };
     let candidates = tune::with_pool_neighbours(candidates, experts.is_some(), lemur::threads::default_threads(), std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let every = candidates.len();
+    let (candidates, reference_only) = if a.only.is_empty() {
+        (candidates, false)
+    } else {
+        match tune::only(candidates, &a.only) {
+            Ok((picked, reference_named)) => (picked, !reference_named),
+            Err(e) => {
+                eprintln!("lemur tune: {e}");
+                return ExitCode::from(EXIT_BAD_PLACEMENT);
+            }
+        }
+    };
+    let not_measured = every - candidates.len();
     let args = tune::Args {
+        reference_only,
+        not_measured,
         exe: &exe,
         model: &path,
         prompt: &a.prompt,
@@ -446,6 +466,26 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
             s.evicted,
             s.held,
             s.held_bytes >> 20
+        );
+        let mean_ms = |ns: u64, n: u64| if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1e6 };
+        eprintln!(
+            "lemur: expert costs — a copy {:.3} ms ({} timed), a CPU run {:.3} ms ({} timed); a swap needs {} more choices",
+            mean_ms(s.copy_ns, s.timed_copies),
+            s.timed_copies,
+            mean_ms(s.cpu_ns, s.cpu_runs),
+            s.cpu_runs,
+            s.margin
+        );
+    }
+    if let Some(s) = model.decode_expert_stats() {
+        eprintln!(
+            "lemur: experts in decode — chosen {}, in VRAM {}, copied in {} ({} MiB), on the CPU {}; evicted {}",
+            s.chosen,
+            s.in_vram,
+            s.copied_in,
+            s.copied_bytes >> 20,
+            s.on_cpu,
+            s.evicted
         );
     }
     if let Err(e) = model.save_expert_uses() {

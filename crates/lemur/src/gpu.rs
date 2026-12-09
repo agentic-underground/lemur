@@ -264,27 +264,40 @@ extern "C" __global__ void qk_rope_store(float* q, float* k, const float* v, con
     vc[(size_t)pos * kvd + kh * hd + threadIdx.x] = v[kh * hd + threadIdx.x];
 }
 
-// Split-K attention. attn_partial: one block per (KV head, run of ATT_SPLIT positions) serves every
-// query head sharing that KV head, so each K and V row is read once per token. A warp takes whole
-// positions and its lanes neighbouring dimensions, so every read of the cache coalesces. It writes,
-// per (query head, split): the run's max score m, its sum of exp l, and its unnormalised V sum.
-// attn_combine rescales the runs to one softmax.
-#define ATT_SPLIT 16
+// Split-K attention. attn_partial: one block per (KV head, run of positions) serves every query head
+// sharing that KV head, so each K and V row is read once per token. A warp takes whole positions and
+// its lanes neighbouring dimensions, so every read of the cache coalesces. It writes, per (query
+// head, run): the run's max score m, its sum of exp l, and its unnormalised V sum. attn_combine
+// rescales the runs to one softmax. attn_rows is the same arithmetic for a chunk.
+//
+// A position's runs are ATT_RUN_SHORT long while its cache holds at most ATT_SHORT positions, and
+// ATT_RUN_LONG past that: short runs keep a short cache spread over many blocks, long runs read a
+// long cache in fewer, larger pieces. The length depends on the position alone, so a chunk and a
+// token at a time split every position's cache the same way.
+//
+// The arithmetic, which both kernels follow to the bit: a score is 32 lane sums, lane l the fmaf over
+// dimensions l, l + 32, ... in order, folded by the __shfl_down tree (offsets 16, 8, 4, 2, 1) and
+// scaled; the run's softmax is one thread's max, then exp and sum over its positions in order; each
+// output element is one thread's fmaf over the run's positions in order.
+#define ATT_RUN_SHORT 16
+#define ATT_RUN_LONG 64
+#define ATT_SHORT 1024
+__device__ __forceinline__ int att_run(int n) { return n <= ATT_SHORT ? ATT_RUN_SHORT : ATT_RUN_LONG; }
 
-// S runs are launched, enough for the whole cache; a run starting past *posp has nothing to do.
-// blockIdx.z is a row of a chunk: position *posp + z, its query the z-th row of q, its runs the z-th
-// nh * S of part.
+// S runs are launched, enough for the whole cache; a run starting past the position has nothing to
+// do. blockIdx.z is a row of a chunk: position *posp + z, its query the z-th row of q, its runs the
+// z-th nh * S of part.
 extern "C" __global__ void attn_partial(float* part, const float* q, const float* kc, const float* vc,
                                         int nh, int nkv, int hd, const int* posp, float scale, int S) {
     __shared__ float qs[8 * 256];
-    __shared__ float sc[8][ATT_SPLIT];
+    __shared__ float sc[8][ATT_RUN_LONG];
     __shared__ float ml[8][2];
     int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = *posp + blockIdx.z + 1;
     q += (size_t)blockIdx.z * nh * hd;
     part += (size_t)blockIdx.z * nh * S * (hd + 2);
-    int t0 = s * ATT_SPLIT;
+    int R = att_run(n), t0 = s * R;
     if (t0 >= n) return;
-    int L = min(n, t0 + ATT_SPLIT) - t0;
+    int L = min(n, t0 + R) - t0;
     int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     for (int i = threadIdx.x; i < G * hd; i += blockDim.x) qs[i] = q[kvh * G * hd + i];
     __syncthreads();
@@ -294,8 +307,8 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
         for (int i = 0; i < 8; i++) kr[i] = (lane + 32 * i < hd) ? k[lane + 32 * i] : 0.0f;
         for (int j = 0; j < G; j++) {
             float a = 0.0f;
-            for (int i = 0; lane + 32 * i < hd; i++) a += qs[j * hd + lane + 32 * i] * kr[i];
-            for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+            for (int i = 0; lane + 32 * i < hd; i++) a = fmaf(qs[j * hd + lane + 32 * i], kr[i], a);
+            for (int o = 16; o > 0; o >>= 1) a = a + __shfl_down_sync(0xffffffffu, a, o);
             if (lane == 0) sc[j][t] = a * scale;
         }
     }
@@ -304,7 +317,7 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
         int j = threadIdx.x;
         float m = -3.0e38f, l = 0.0f;
         for (int t = 0; t < L; t++) m = fmaxf(m, sc[j][t]);
-        for (int t = 0; t < L; t++) { float e = expf(sc[j][t] - m); sc[j][t] = e; l += e; }
+        for (int t = 0; t < L; t++) { float e = expf(sc[j][t] - m); sc[j][t] = e; l = l + e; }
         ml[j][0] = m;
         ml[j][1] = l;
     }
@@ -312,22 +325,156 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
     for (int o = threadIdx.x; o < G * hd; o += blockDim.x) {
         int j = o / hd, d = o % hd;
         float a = 0.0f;
-        for (int t = 0; t < L; t++) a += sc[j][t] * vc[(size_t)(t0 + t) * kvd + kvh * hd + d];
+        for (int t = 0; t < L; t++) a = fmaf(sc[j][t], vc[(size_t)(t0 + t) * kvd + kvh * hd + d], a);
         float* p = part + ((size_t)(kvh * G + j) * S + s) * (hd + 2);
         p[2 + d] = a;
         if (d == 0) { p[0] = ml[j][0]; p[1] = ml[j][1]; }
     }
 }
 
+// A chunk's attention for hd <= 128 and a multiple of 4, over its rows z0 .. z0 + B, whose runs are all R long: one block
+// per (KV head, run, group of ROWS_QN query vectors), the run's K and then its V held in shared
+// memory once for every query of the group. Query vector g is head kvh*G + g%G of row z0 + g/G.
+// A thread scores two queries against two positions at once, so each value it reads from shared
+// memory feeds two products; it folds each score's 32 lane sums depth first in the order the
+// shuffle tree adds them (leaf k is lane BREV5(k), and the tree adds neighbours), so every partial
+// is attn_partial's bits.
+#define ROWS_QN 16
+#define BREV5(k) ((((k) & 1) << 4) | (((k) & 2) << 2) | ((k) & 4) | (((k) & 8) >> 2) | (((k) & 16) >> 4))
+struct S4 { float aa, ab, ba, bb; };
+__device__ __forceinline__ S4 add4(S4 x, S4 y) { return S4{x.aa + y.aa, x.ab + y.ab, x.ba + y.ba, x.bb + y.bb}; }
+template <int K0, int N> struct Tree {
+    static __device__ __forceinline__ S4 sum(const float* qa, const float* qb, const float* ka, const float* kb, int hd) {
+        return add4(Tree<K0, N / 2>::sum(qa, qb, ka, kb, hd), Tree<K0 + N / 2, N / 2>::sum(qa, qb, ka, kb, hd));
+    }
+};
+template <int K0> struct Tree<K0, 1> {
+    // Lane BREV5(K0)'s sums: the fmaf over its dimensions in order, as a lane of attn_partial does.
+    static __device__ __forceinline__ S4 sum(const float* qa, const float* qb, const float* ka, const float* kb, int hd) {
+        S4 s{0.0f, 0.0f, 0.0f, 0.0f};
+        for (int d = BREV5(K0); d < hd; d += 32) {
+            float x = qa[d], y = qb[d], u = ka[d * 65], v = kb[d * 65];
+            s.aa = fmaf(x, u, s.aa);
+            s.ab = fmaf(x, v, s.ab);
+            s.ba = fmaf(y, u, s.ba);
+            s.bb = fmaf(y, v, s.bb);
+        }
+        return s;
+    }
+};
+// A block's share of a run's R rows of one KV head from a cache, four floats at a time, every read
+// issued before any is used: thread x takes floats 4 (x + 256 u). Rows past Lmax read as zero.
+// hd % 4 == 0, and R * hd <= 8192.
+__device__ __forceinline__ void rows_read(float4* r, const float* c, int t0, int Lmax, int R, int hd, int kvd, int kvh) {
+#pragma unroll
+    for (int u = 0; u < 8; u++) {
+        int i = 4 * (threadIdx.x + 256 * u), t = i / hd, d = i % hd;
+        r[u] = t < Lmax && t < R ? *(const float4*)&c[(size_t)(t0 + t) * kvd + kvh * hd + d] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+extern "C" __global__ void attn_rows(float* part, const float* q, const float* kc, const float* vc,
+                                     int nh, int nkv, int hd, const int* posp, float scale, int S,
+                                     int z0, int B, int R) {
+    // K is held dimension-major, kv[d * 65 + t], so a warp's lanes read neighbouring positions; V
+    // position-major, kv[t * 128 + d], so they read neighbouring dimensions.
+    __shared__ float kv[128 * 65];
+    __shared__ float qs[ROWS_QN][128];
+    __shared__ float sc[ROWS_QN][ATT_RUN_LONG + 1];
+    __shared__ int ls[ROWS_QN];
+    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, p0 = *posp + z0;
+    int t0 = s * R, top = p0 + B;
+    if (t0 >= top) return;
+    int Lmax = min(top, t0 + R) - t0, g0 = blockIdx.z * ROWS_QN;
+    {
+        float4 r[8];
+        rows_read(r, kc, t0, Lmax, R, hd, kvd, kvh);
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            int i = 4 * (threadIdx.x + 256 * u), t = i / hd, d = i % hd;
+            if (t < R) {
+                kv[d * 65 + t] = r[u].x;
+                kv[(d + 1) * 65 + t] = r[u].y;
+                kv[(d + 2) * 65 + t] = r[u].z;
+                kv[(d + 3) * 65 + t] = r[u].w;
+            }
+        }
+    }
+    for (int i = threadIdx.x; i < ROWS_QN * hd; i += blockDim.x) {
+        int l = i / hd, d = i % hd, g = g0 + l;
+        qs[l][d] = g < B * G ? q[((size_t)(z0 + g / G) * nh + kvh * G + g % G) * hd + d] : 0.0f;
+    }
+    if (threadIdx.x < ROWS_QN) {
+        int g = g0 + threadIdx.x;
+        ls[threadIdx.x] = g < B * G ? min(p0 + g / G + 1, t0 + R) - t0 : 0;
+    }
+    __syncthreads();
+    // Query pair (2w, 2w+1) for warp w, positions lane and lane + 32.
+    int w = threadIdx.x >> 5, lane = threadIdx.x & 31, a = 2 * w, b = a + 1;
+    int ta = lane, tb = lane + 32 < R ? lane + 32 : lane;
+    if (ta < R) {
+        S4 r = Tree<0, 32>::sum(qs[a], qs[b], kv + ta, kv + tb, hd);
+        sc[a][ta] = r.aa * scale;
+        sc[b][ta] = r.ba * scale;
+        if (tb != ta) { sc[a][tb] = r.ab * scale; sc[b][tb] = r.bb * scale; }
+    }
+    __syncthreads();
+    if (threadIdx.x < ROWS_QN && ls[threadIdx.x] > 0) {
+        int li = threadIdx.x, g = g0 + li, L = ls[li];
+        float* p = part + (size_t)(z0 + g / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + g % G) * S + s) * (hd + 2);
+        float m = -3.0e38f, l = 0.0f;
+        for (int t = 0; t < L; t++) m = fmaxf(m, sc[li][t]);
+        for (int t = 0; t < L; t++) { float e = expf(sc[li][t] - m); sc[li][t] = e; l = l + e; }
+        p[0] = m;
+        p[1] = l;
+    }
+    __syncthreads();
+    {
+        float4 r[8];
+        rows_read(r, vc, t0, Lmax, R, hd, kvd, kvh);
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            int i = 4 * (threadIdx.x + 256 * u), t = i / hd, d = i % hd;
+            if (t < R) *(float4*)&kv[t * 128 + d] = r[u];
+        }
+    }
+    __syncthreads();
+    int La = ls[a], Lb = ls[b];
+    if (La == 0 && Lb == 0) return;
+    float oa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ob[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int t = 0; t < max(La, Lb); t++) {
+        float ea = sc[a][t], eb = sc[b][t];
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            int d = lane + 32 * m;
+            if (d < hd) {
+                float v = kv[t * 128 + d];
+                if (t < La) oa[m] = fmaf(ea, v, oa[m]);
+                if (t < Lb) ob[m] = fmaf(eb, v, ob[m]);
+            }
+        }
+    }
+    float* pa = part + (size_t)(z0 + (g0 + a) / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + (g0 + a) % G) * S + s) * (hd + 2);
+    float* pb = part + (size_t)(z0 + (g0 + b) / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + (g0 + b) % G) * S + s) * (hd + 2);
+#pragma unroll
+    for (int m = 0; m < 4; m++) {
+        int d = lane + 32 * m;
+        if (d < hd) {
+            if (La > 0) pa[2 + d] = oa[m];
+            if (Lb > 0) pb[2 + d] = ob[m];
+        }
+    }
+}
+
 // One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
-// part holds S runs per head; the first (*posp + 1) / ATT_SPLIT, rounded up, were written.
+// part holds S runs per head; those covering the position, at its run length, were written.
 // blockIdx.y is a row of a chunk, as in attn_partial.
 extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S, const int* posp) {
     int h = blockIdx.x, d = threadIdx.x, nh = gridDim.x;
     part += (size_t)blockIdx.y * nh * S * (hd + 2);
     out += (size_t)blockIdx.y * nh * hd;
     const float* p = part + (size_t)h * S * (hd + 2);
-    int used = (*posp + blockIdx.y + ATT_SPLIT) / ATT_SPLIT;
+    int n = *posp + blockIdx.y + 1, R = att_run(n);
+    int used = (n + R - 1) / R;
     float M = -3.0e38f;
     for (int s = 0; s < used; s++) M = fmaxf(M, p[s * (hd + 2)]);
     float num = 0.0f, den = 0.0f;
@@ -430,6 +577,7 @@ struct Kernels {
     argmax_final: CudaFunction,
     qk_rope_store: CudaFunction,
     attn_partial: CudaFunction,
+    attn_rows: CudaFunction,
     attn_combine: CudaFunction,
     swiglu: CudaFunction,
     add: CudaFunction,
@@ -449,6 +597,8 @@ struct ExpertCache {
     base: Vec<u32>,
     per_layer: usize,
     stats: ExpertStats,
+    /// `stats` when the prompt ended; None until then.
+    at_decode: Option<ExpertStats>,
 }
 
 /// What the expert cache did with this run's choices. Every choice is exactly one of `in_vram`,
@@ -465,6 +615,28 @@ pub struct ExpertStats {
     pub evicted: u64,
     pub held: u64,
     pub held_bytes: u64,
+    /// `timed_copies` copies to VRAM took `copy_ns`; `cpu_runs` experts run on the CPU took `cpu_ns`.
+    pub timed_copies: u64,
+    pub copy_ns: u64,
+    pub cpu_runs: u64,
+    pub cpu_ns: u64,
+    /// The margin a newcomer must now beat a resident by, from those costs.
+    pub margin: u32,
+}
+
+impl ExpertStats {
+    /// The choices made, and what was copied and evicted, since `earlier`; what is held is as now.
+    pub fn since(&self, earlier: &ExpertStats) -> ExpertStats {
+        ExpertStats {
+            chosen: self.chosen - earlier.chosen,
+            in_vram: self.in_vram - earlier.in_vram,
+            copied_in: self.copied_in - earlier.copied_in,
+            copied_bytes: self.copied_bytes - earlier.copied_bytes,
+            on_cpu: self.on_cpu - earlier.on_cpu,
+            evicted: self.evicted - earlier.evicted,
+            ..*self
+        }
+    }
 }
 
 /// A newcomer replaces the coldest resident only once it has been chosen this many more times, so
@@ -489,8 +661,10 @@ impl ExpertCache {
 
     /// `admit`, counted as a copy made during the run.
     fn copy_in(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<bool, String> {
+        let t = std::time::Instant::now();
         let admitted = self.admit(stream, file, li, ex, m)?;
         if admitted {
+            self.copied(t.elapsed().as_nanos() as u64);
             self.stats.copied_in += 1;
             self.stats.copied_bytes += self.mats[&(li, ex)].1;
         }
@@ -539,7 +713,32 @@ impl ExpertCache {
 
     /// Whether the expert at count index `newcomer` has earned the place of the resident at `resident`.
     fn displaces(&self, newcomer: usize, resident: usize) -> bool {
-        self.heat(newcomer) >= self.heat(resident) + SWAP_MARGIN
+        self.heat(newcomer) >= self.heat(resident) + self.margin()
+    }
+
+    /// How many more choices a newcomer needs than the resident it would displace: the CPU runs its
+    /// copy must save to pay for itself, from what a copy and a CPU run have cost on this machine so
+    /// far — and never fewer than SWAP_MARGIN.
+    fn margin(&self) -> u32 {
+        let s = &self.stats;
+        if s.timed_copies == 0 || s.cpu_runs == 0 || s.cpu_ns == 0 {
+            return SWAP_MARGIN;
+        }
+        // copy / cpu, each a mean: (copy_ns / copies) / (cpu_ns / runs), rounded up.
+        let (num, den) = (u128::from(s.copy_ns) * u128::from(s.cpu_runs), u128::from(s.cpu_ns) * u128::from(s.timed_copies));
+        (num.div_ceil(den).min(u128::from(u32::MAX)) as u32).max(SWAP_MARGIN)
+    }
+
+    /// Record a copy to VRAM that took `ns`.
+    fn copied(&mut self, ns: u64) {
+        self.stats.timed_copies += 1;
+        self.stats.copy_ns += ns;
+    }
+
+    /// Record `experts` experts run on the CPU in `ns`.
+    fn ran_on_cpu(&mut self, experts: u64, ns: u64) {
+        self.stats.cpu_runs += experts;
+        self.stats.cpu_ns += ns;
     }
 
     /// How many times the expert at count index `i` has been chosen since the prompt ended, or in
@@ -577,7 +776,7 @@ struct State {
     /// One VRAM expert's output, and the VRAM experts' weighted sum.
     ey: CudaSlice<f32>,
     moe: CudaSlice<f32>,
-    /// Split-K partials: per query head and run of ATT_SPLIT positions, (max, sum, hd floats).
+    /// Split-K partials: per query head and run of `att_runs` of the cache, (max, sum, hd floats).
     part: CudaSlice<f32>,
     kc: Vec<CudaSlice<f32>>,
     vc: Vec<CudaSlice<f32>>,
@@ -604,8 +803,20 @@ unsafe impl Send for Graph {}
 /// being reserved for the longest one up front.
 const KV_CHUNK: usize = 512;
 
-/// Positions per attention run; must match `ATT_SPLIT` in the kernel source.
-const ATT_SPLIT: usize = 16;
+/// Positions per attention run while a position's cache holds at most `ATT_SHORT`, and past it; each
+/// must match its namesake in the kernel source.
+const ATT_RUN_SHORT: usize = 16;
+const ATT_RUN_LONG: usize = 64;
+const ATT_SHORT: usize = 1024;
+
+/// Runs per head enough for every position of a cache of `n`: the short runs up to `ATT_SHORT`, the
+/// long ones past it.
+fn att_runs(n: usize) -> usize {
+    n.min(ATT_SHORT).div_ceil(ATT_RUN_SHORT).max(n.div_ceil(ATT_RUN_LONG))
+}
+
+/// Query vectors per block of `attn_rows`; must match `ROWS_QN` in the kernel source.
+const ROWS_QN: usize = 16;
 /// Columns per warp of `q8_0_matmul`; must match `MM_COLS` in the kernel source.
 const MM_COLS: u32 = 8;
 /// Blocks in the first pass of the device argmax; the second pass is one block of this many threads.
@@ -656,6 +867,7 @@ impl Gpu {
             argmax_final: k("argmax_final")?,
             qk_rope_store: k("qk_rope_store")?,
             attn_partial: k("attn_partial")?,
+            attn_rows: k("attn_rows")?,
             attn_combine: k("attn_combine")?,
             swiglu: k("swiglu")?,
             add: k("add")?,
@@ -745,13 +957,21 @@ impl Gpu {
     /// expert counts weigh no more than PROMPT_WEIGHT_TOKENS tokens' worth, so its routing cannot
     /// freeze the cache against decode.
     pub fn prompt_done(&self, prompt_tokens: usize) {
-        self.cache.lock().unwrap().rebase(prompt_tokens);
+        let mut c = self.cache.lock().unwrap();
+        c.rebase(prompt_tokens);
+        c.at_decode = Some(c.stats);
     }
 
     /// What the expert cache did with this run's choices so far.
     pub fn expert_stats(&self) -> ExpertStats {
         let c = self.cache.lock().unwrap();
-        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, ..c.stats }
+        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, margin: c.margin(), ..c.stats }
+    }
+
+    /// What the expert cache did with decode's choices alone, once a prompt has been read.
+    pub fn decode_expert_stats(&self) -> Option<ExpertStats> {
+        let at = self.cache.lock().unwrap().at_decode?;
+        Some(self.expert_stats().since(&at))
     }
 
     pub fn n_layers(&self) -> usize {
@@ -814,7 +1034,7 @@ impl Gpu {
             scores: z(self.experts)?,
             ey: z(c.d_model)?,
             moe: z(c.d_model)?,
-            part: z(c.n_head * cap.div_ceil(ATT_SPLIT) * (c.head_dim + 2))?,
+            part: z(c.n_head * att_runs(cap) * (c.head_dim + 2))?,
             kc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| z(KV_CHUNK.min(cap) * kvd)).collect::<Result<_, _>>()?,
             pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
@@ -986,7 +1206,7 @@ impl Gpu {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
         self.grow(st, pos0 + b)?;
-        let runs = st.held.div_ceil(ATT_SPLIT) as i32;
+        let runs = att_runs(st.held) as i32;
         let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
         let mut x = self.stream.clone_htod(xs).map_err(e("upload chunk"))?;
         let (mut h, mut q, mut k, mut v, mut att) = (z(b * c.d_model)?, z(b * qd)?, z(b * kvd)?, z(b * kvd)?, z(b * qd)?);
@@ -995,6 +1215,8 @@ impl Gpu {
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let rows = b as u32;
+        // Rows z with pos0 + z + 1 ≤ ATT_SHORT attend in short runs.
+        let short = ATT_SHORT.saturating_sub(pos0).min(b);
         let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, .. } = st;
         self.rmsnorm_rows(&mut h, &x, &self.layers[0].attn_norm, d, rows)?;
         for (li, l) in self.layers.iter().enumerate() {
@@ -1011,12 +1233,33 @@ impl Gpu {
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
             }
             {
-                let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, rows), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                let mut l2 = self.stream.launch_builder(&self.f.attn_partial);
-                l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
-                // SAFETY: every position of the chunk was stored above, and attends below its own;
-                // part holds b*nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
-                unsafe { l2.launch(cfg) }.map_err(e("attn_partial"))?;
+                // The run's K and V in shared memory once for a group of queries where they fit;
+                // a larger head attends row by row. Both are attn_partial's arithmetic.
+                if hd <= 128 && hd % 4 == 0 {
+                    // The rows whose cache is short, then the rest: one run length per launch.
+                    for (z0, nb, r) in [(0, short, ATT_RUN_SHORT), (short, b - short, ATT_RUN_LONG)] {
+                        if nb == 0 {
+                            continue;
+                        }
+                        let groups = (nb * c.n_head / c.n_kv).div_ceil(ROWS_QN) as u32;
+                        let ys = (pos0 + z0 + nb).div_ceil(r) as u32;
+                        let (z0i, nbi, ri) = (z0 as i32, nb as i32, r as i32);
+                        let cfg = LaunchConfig { grid_dim: (nkv as u32, ys, groups), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                        let mut l2 = self.stream.launch_builder(&self.f.attn_rows);
+                        l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                        l2.arg(&z0i).arg(&nbi).arg(&ri);
+                        // SAFETY: every position of the chunk was stored above, and attends below its own;
+                        // part holds b*nh*runs runs of hd+2, and ys ≤ runs; hd ≤ 128 and a multiple of 4 here.
+                        unsafe { l2.launch(cfg) }.map_err(e("attn_rows"))?;
+                    }
+                } else {
+                    let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, rows), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    let mut l2 = self.stream.launch_builder(&self.f.attn_partial);
+                    l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                    // SAFETY: every position of the chunk was stored above, and attends below its own;
+                    // part holds b*nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                    unsafe { l2.launch(cfg) }.map_err(e("attn_partial"))?;
+                }
                 let cfg = LaunchConfig { grid_dim: (nh as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(&self.f.attn_combine);
                 l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(&*p);
@@ -1092,7 +1335,7 @@ impl Gpu {
     fn layers_on(&self, st: &mut State, net: &Qwen3, file: &[u8]) -> Result<(), String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
-        let runs = st.held.div_ceil(ATT_SPLIT) as i32;
+        let runs = att_runs(st.held) as i32;
         let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, next, am_v, am_i, .. } = st;
         let (mut hv, mut sv, mut ev) = (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model]);
         let mut cache = self.cache.lock().unwrap();
@@ -1119,7 +1362,7 @@ impl Gpu {
                 let mut b = self.stream.launch_builder(&self.f.attn_partial);
                 b.arg(&mut *part).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
                 // SAFETY: the caches hold held*kvd floats and the position is below held; part holds
-                // nh*cap/ATT_SPLIT ≥ nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                // nh*att_runs(cap) ≥ nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
                 unsafe { b.launch(cfg) }.map_err(e("attn_partial"))?;
                 let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.attn_combine);
@@ -1163,7 +1406,11 @@ impl Gpu {
                             None => on_cpu.push((ex, w)),
                         }
                     }
+                    let t = std::time::Instant::now();
                     crate::qwen3::experts_ffn(file, m, c.d_ff, &hv, &on_cpu, &mut ev);
+                    if !on_cpu.is_empty() {
+                        cache.ran_on_cpu(on_cpu.len() as u64, t.elapsed().as_nanos() as u64);
+                    }
                     self.stream.memcpy_htod(&ev, h).map_err(e("upload experts"))?;
                     self.elementwise(&self.f.add, h, moe, d)?;
                 }
@@ -1207,6 +1454,39 @@ mod tests {
         c.uses[1] += 1;
         assert!(c.displaces(1, 0), "the long prompt's counts still hold the cache: {:?}", c.uses);
         assert_eq!(c.uses, vec![1600, 100 + SWAP_MARGIN, 0, 0], "the lifetime counts changed");
+    }
+
+    #[test]
+    fn decode_stats_count_only_what_happened_after_the_prompt() {
+        let at = super::ExpertStats { chosen: 100, in_vram: 60, copied_in: 10, copied_bytes: 1000, on_cpu: 30, preloaded: 5, evicted: 4, held: 9, held_bytes: 900, ..Default::default() };
+        let now = super::ExpertStats { chosen: 150, in_vram: 95, copied_in: 13, copied_bytes: 1300, on_cpu: 42, preloaded: 5, evicted: 6, held: 10, held_bytes: 1000, ..Default::default() };
+        let d = now.since(&at);
+        assert_eq!((d.chosen, d.in_vram, d.copied_in, d.copied_bytes, d.on_cpu, d.evicted), (50, 35, 3, 300, 12, 2), "{d:?}");
+        assert_eq!((d.preloaded, d.held, d.held_bytes), (5, 10, 1000), "what is held is as now: {d:?}");
+    }
+
+    #[test]
+    fn a_swap_must_win_back_its_copy_in_runs_the_cpu_no_longer_makes() {
+        // On this machine a copy took 2 ms and an expert ran on the CPU in 0.2 ms: a newcomer must be
+        // chosen ten more times than the resident before the copy pays for itself.
+        let mut c = ExpertCache { uses: vec![0, 0, 0, 0], per_layer: 4, ..Default::default() };
+        c.copied(2_000_000);
+        c.copied(2_000_000);
+        c.ran_on_cpu(5, 1_000_000);
+        assert_eq!(c.margin(), 10, "the margin is not the measured copy over the measured CPU run");
+        c.uses[1] = 9;
+        assert!(!c.displaces(1, 0), "a newcomer short of what its copy costs displaced: {:?}", c.uses);
+        c.uses[1] = 10;
+        assert!(c.displaces(1, 0), "a newcomer that pays for its copy did not displace: {:?}", c.uses);
+    }
+
+    #[test]
+    fn where_a_copy_is_cheaper_than_a_cpu_run_the_margin_still_stops_two_equals_trading_places() {
+        let mut c = ExpertCache::default();
+        assert_eq!(c.margin(), SWAP_MARGIN, "before anything is measured");
+        c.copied(100_000);
+        c.ran_on_cpu(1, 1_000_000);
+        assert_eq!(c.margin(), SWAP_MARGIN, "a cheap copy took the margin below the floor");
     }
 
     #[test]

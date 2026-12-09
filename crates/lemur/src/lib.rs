@@ -130,6 +130,11 @@ impl Model {
         self.gpu.as_ref().filter(|_| self.expert_budget > 0).map(gpu::Gpu::expert_stats)
     }
 
+    /// `expert_stats` for decode's choices alone, once a prompt has been read.
+    pub fn decode_expert_stats(&self) -> Option<gpu::ExpertStats> {
+        self.gpu.as_ref().filter(|_| self.expert_budget > 0).and_then(gpu::Gpu::decode_expert_stats)
+    }
+
     /// Write every expert's use count, this run's added to the earlier runs', to `experts_file`.
     /// Does nothing without an expert budget.
     pub fn save_expert_uses(&self) -> Result<(), String> {

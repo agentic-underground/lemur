@@ -249,6 +249,86 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     assert_eq!(v2["candidates"][w2]["verdict"], "winner", "{v2}");
 }
 
+/// A person who already knows the contenders names them: tune measures those two and the CPU
+/// reference every answer is checked against, crowns one of the two, and says the rest went
+/// unmeasured. A name tune does not know is refused in one line that lists the names it does.
+#[test]
+fn a_person_names_two_placements_and_tune_measures_only_those_and_crowns_one() {
+    let _alone = alone();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-only-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let placement = dir.0.join("placement.json");
+    let named = ["--vram 14 --ssd 0", "--vram 28 --ssd 0"];
+
+    let wrong = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["tune", "--model", "qwen3-0.6b", "--only", "--vram 99 --ssd 0"])
+            .arg("--out")
+            .arg(&placement),
+    )
+    .wait();
+    let said = String::from_utf8_lossy(&wrong.stderr);
+    assert!(!wrong.status.success(), "tune accepted a placement it does not have:\n{said}");
+    let line = said.lines().find(|l| l.contains("--vram 99 --ssd 0")).unwrap_or_else(|| panic!("the refusal does not name the unknown placement:\n{said}"));
+    for known in ["--vram 0 --ssd 0", "--vram 7 --ssd 0", "--vram 14 --ssd 0", "--vram 21 --ssd 0", "--vram 28 --ssd 0", "--vram 0 --ssd 7"] {
+        assert!(line.contains(known), "the refusal's line does not list {known:?}: {line}");
+    }
+    assert!(!placement.exists(), "a refused tune wrote a placement file");
+
+    let mut cmd = Command::new(lemur_bin());
+    cmd.args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "16", "--reps", "1"]);
+    for p in named {
+        cmd.args(["--only", p]);
+    }
+    let out = Run::spawn(cmd.arg("--out").arg(&placement)).wait();
+    // Only now: tune takes this same lock itself, and would wait forever on one held across it.
+    let _lock = model_lock(MODEL_FILE);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "lemur tune --only exited {:?}\n{stdout}\n{stderr}", out.status);
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&placement).expect("tune wrote no placement file")).unwrap();
+    let cands = v["candidates"].as_array().expect("candidates");
+    let labels: Vec<&str> = cands.iter().map(|c| c["flags"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["--vram 0 --ssd 0", named[0], named[1]], "tune measured other placements than the CPU reference and the two named: {v}");
+    assert!(cands.iter().all(|c| c["threads"].is_null()), "a thread twin was measured though none was named: {v}");
+    assert_eq!(cands[0]["verdict"], "reference", "the CPU reference, unnamed, is a contender: {}", cands[0]);
+    let w = v["winner"].as_u64().expect("no winner among the two named") as usize;
+    assert!(w == 1 || w == 2, "the winner is not one of the named: {v}");
+    assert_right_sized(&v);
+    // The table is not read as a full ranking: it says how many placements went unmeasured.
+    assert!(
+        stdout.lines().any(|l| l.contains("not measured")),
+        "the table does not say the other placements were not measured:\n{stdout}"
+    );
+
+    // Run it with no placement flags: the run holds the winner's VRAM, nearer it than the loser's.
+    let trace = dir.0.join("run.json");
+    let ran = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "16", "--trace"])
+            .args(["--prompt", "Explain how a CPU cache works."])
+            .arg("--placement")
+            .arg(&placement)
+            .arg("--trace-out")
+            .arg(&trace),
+    )
+    .wait();
+    assert!(ran.status.success(), "lemur run --placement exited {:?}\n{}", ran.status, String::from_utf8_lossy(&ran.stderr));
+    let r: serde_json::Value = serde_json::from_slice(&std::fs::read(&trace).expect("trace")).unwrap();
+    let held = n(&r, "/vram/peak_process_bytes") / (1024.0 * 1024.0);
+    let loser = 3 - w;
+    let (mine, theirs) = (n(&cands[w], "/peak_vram_mib"), n(&cands[loser], "/peak_vram_mib"));
+    println!("tune --only winner {} · run with no flags held {held:.0} MiB", cands[w]["flags"]);
+    assert!((held - mine).abs() < (held - theirs).abs(), "a run from the file held {held:.0} MiB: the winner held {mine:.0}, the other {theirs:.0}");
+}
+
 /// Another run holds the model (a story, `just ab`, a tune in another lane): tune waits for it, says
 /// so, and measures only once it is alone with the file, so neither run's numbers are the other's.
 #[test]
@@ -269,6 +349,8 @@ fn a_person_tunes_while_another_run_holds_the_model_and_tune_waits_its_turn() {
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "4", "--reps", "1"])
+            // Waiting is the story, not the ranking: two placements any machine can run.
+            .args(["--only", "--vram 0 --ssd 0", "--only", "--vram 0 --ssd 7"])
             .arg("--out")
             .arg(dir.0.join("placement.json")),
     )
@@ -309,6 +391,9 @@ fn a_person_tunes_on_a_busy_machine_and_tune_says_so_instead_of_crowning_a_winne
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["tune", "--model", "qwen3-0.6b", "--max-tokens", "16", "--reps", "1"])
+            // Each named placement is a contender, so each must be seen as disturbed; the CPU
+            // reference is named so that it is one of them.
+            .args(["--only", "--vram 0 --ssd 0", "--only", "--vram 0 --ssd 7"])
             .arg("--out")
             .arg(&placement),
     )

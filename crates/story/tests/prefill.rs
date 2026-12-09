@@ -7,18 +7,27 @@ use story::{lemur_bin, model, Run};
 
 const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
-/// A prompt of several hundred tokens, the same every run.
+/// A prompt of about 22 tokens a sentence, the same every run.
+fn prompt_of(sentences: usize) -> String {
+    (1..=sentences).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect()
+}
+
+/// A prompt of several hundred tokens.
 fn long_prompt() -> String {
-    (1..=40).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect()
+    prompt_of(40)
 }
 
 fn traced(vram: &str, extra: &[&str], tokens: usize, tag: &str) -> (Vec<u8>, serde_json::Value) {
+    traced_prompt(vram, &long_prompt(), extra, tokens, tag)
+}
+
+fn traced_prompt(vram: &str, prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (Vec<u8>, serde_json::Value) {
     let out_file = std::env::temp_dir().join(format!("lemur-prefill-{}-{tag}.json", std::process::id()));
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["run", "--model", "qwen3-0.6b", "--raw", "--ignore-eos", "--vram", vram, "--trace"])
-            .args(["--prompt", &long_prompt()])
+            .args(["--prompt", prompt])
             .args(["--max-tokens", &tokens.to_string()])
             .args(extra)
             .arg("--trace-out")
@@ -57,6 +66,26 @@ fn a_person_with_a_long_prompt_gets_the_same_answer_sooner_on_the_gpu() {
         return println!("SKIPPED — no NVIDIA GPU answered nvidia-smi");
     }
     sooner("28", "the gpu");
+}
+
+/// STORY — a person pastes a document eight times longer into a GPU run and the prompt is still read
+/// at least half as fast: each chunk reads the cached keys and values once, not once per row.
+#[test]
+fn a_prompt_eight_times_longer_is_read_at_least_half_as_fast_on_the_gpu() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if Command::new("nvidia-smi").arg("-L").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return println!("SKIPPED — no NVIDIA GPU answered nvidia-smi");
+    }
+    let (_, short) = traced_prompt("28", &prompt_of(25), &[], 1, "short");
+    let (_, long) = traced_prompt("28", &prompt_of(200), &[], 1, "long");
+    let (ns, nl) = (n(&short, "/tokens/prompt"), n(&long, "/tokens/prompt"));
+    assert!(nl >= 7.0 * ns, "the long prompt is {nl} tokens, the short {ns}");
+    let (rs, rl) = (n(&short, "/tokens/prompt_tokens_per_s"), n(&long, "/tokens/prompt_tokens_per_s"));
+    println!("on the gpu: a {ns}-token prompt read at {rs:.1} tok/s, a {nl}-token one at {rl:.1} ({:.2} of the rate)", rl / rs);
+    assert!(rl >= 0.5 * rs, "the {nl}-token prompt read at {rl:.1} tok/s, under half the {ns}-token one's {rs:.1}");
 }
 
 /// The long prompt read token by token and in the default chunks, at `--vram vram`: the same answer,

@@ -219,6 +219,21 @@ pub fn with_pool_neighbours(cands: Vec<Placement>, moe: bool, pool: usize, max: 
     out
 }
 
+/// The placements a person named with `--only`, each by its [`Placement::label`] as tune prints it,
+/// in the order tune measures them, with the CPU reference first whether named or not: every
+/// answer is checked against it. Returns them and whether the reference was itself named. A name
+/// no candidate has is refused in one line listing the names there are.
+pub fn only(cands: Vec<Placement>, names: &[String]) -> Result<(Vec<Placement>, bool), String> {
+    let labels: Vec<String> = cands.iter().map(|p| p.label()).collect();
+    if let Some(bad) = names.iter().find(|n| !labels.contains(n)) {
+        let known: Vec<String> = labels.iter().map(|l| format!("{l:?}")).collect();
+        return Err(format!("--only {bad:?} is no placement tune measures for this model; name one of {}", known.join(", ")));
+    }
+    let reference_named = labels.first().is_some_and(|l| names.contains(l));
+    let picked = cands.into_iter().zip(&labels).enumerate().filter(|(i, (_, l))| *i == 0 || names.contains(l)).map(|(_, (p, _))| p).collect();
+    Ok((picked, reference_named))
+}
+
 pub fn median(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
@@ -258,6 +273,9 @@ pub struct Measured {
     /// The run's threads that did work, as the witness counted them from the kernel
     /// (`/cpu/busy_threads`); None when the trace does not say.
     pub cpu_threads: Option<u64>,
+    /// May it win? False only for the CPU reference of a tune that named other placements with
+    /// `--only`: measured, because every answer is checked against it, but not a contender.
+    pub named: bool,
 }
 
 /// Other processes using more than this many cores beside a run make its rate the machine's load as
@@ -277,6 +295,8 @@ pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<
         .map(|m| {
             if !m.ran {
                 "failed"
+            } else if !m.named {
+                "reference"
             } else if !m.answer_matches_reference {
                 "wrong_answer"
             } else if m.peak_vram_mib > budget_mib {
@@ -322,6 +342,10 @@ pub struct Args<'a> {
     pub candidates: Vec<Placement>,
     /// Is the model a mixture of experts? Its placement file then records an expert budget.
     pub moe: bool,
+    /// Is the first candidate only the CPU reference, measured but not a contender ([`only`])?
+    pub reference_only: bool,
+    /// Placements tune would have measured that `--only` left out; the table says so.
+    pub not_measured: usize,
 }
 
 /// The machine's busy CPU time so far, in seconds: the `/proc/stat` cpu columns user, nice, system,
@@ -532,7 +556,9 @@ pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
     let mut ms: Vec<Measured> = a
         .candidates
         .iter()
-        .map(|&p| Measured {
+        .enumerate()
+        .map(|(i, &p)| Measured {
+            named: !(a.reference_only && i == 0),
             placement: p,
             ran: true,
             rates: vec![],
@@ -663,7 +689,7 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
         })
         .collect();
     let name = a.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-    let doc = json!({
+    let mut doc = json!({
         "model": name,
         "lemur_sha": env!("LEMUR_SHA"),
         "machine": machine(),
@@ -673,6 +699,9 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
         "winner": winner,
         "fastest": fastest(ms, &verdicts),
     });
+    if a.not_measured > 0 {
+        doc["not_measured"] = json!(a.not_measured);
+    }
     (doc, winner)
 }
 
@@ -717,6 +746,9 @@ pub fn table(doc: &Value) -> String {
             if c["answer_matches_reference"] == true { "same" } else { "DIFFERS" },
             c["verdict"].as_str().unwrap_or("")
         );
+    }
+    if let Some(left) = doc["not_measured"].as_u64() {
+        s += &format!(" {left} other placements were not measured (--only): this ranks the named ones, not every placement\n");
     }
     s
 }
@@ -826,6 +858,7 @@ pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String
                 foreign_cpu_cores: num(c, "/host/foreign_cpu_cores"),
                 card: CardState::default(),
                 cpu_threads: None,
+                named: c["verdict"] != "reference",
             }
         })
         .collect();
@@ -1009,7 +1042,31 @@ mod tests {
             foreign_cpu_cores: 0.0,
             card: CardState::default(),
             cpu_threads: None,
+            named: true,
         }
+    }
+
+    #[test]
+    fn only_keeps_the_named_placements_behind_the_cpu_reference() {
+        let all = with_pool_neighbours(candidates(28), false, 10, 16);
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (picked, reference_named) = only(all.clone(), &names(&["--vram 28 --ssd 0", "--vram 14 --ssd 0"])).unwrap();
+        assert_eq!(picked.iter().map(|p| p.label()).collect::<Vec<_>>(), ["--vram 0 --ssd 0", "--vram 14 --ssd 0", "--vram 28 --ssd 0"]);
+        assert!(!reference_named);
+        let (picked, reference_named) = only(all.clone(), &names(&["--vram 0 --ssd 0 · 8 threads", "--vram 0 --ssd 0"])).unwrap();
+        assert_eq!(picked.len(), 2, "a twin only when named: {picked:?}");
+        assert!(reference_named);
+        let e = only(all, &names(&["--vram 99 --ssd 0"])).unwrap_err();
+        assert!(!e.contains('\n') && e.contains("\"--vram 99 --ssd 0\"") && e.contains("\"--vram 0 --ssd 7\"") && e.contains("\"--vram 0 --ssd 0 · 12 threads\""), "{e}");
+    }
+
+    #[test]
+    fn an_unnamed_reference_is_measured_but_cannot_win() {
+        let mut cpu = m(0, 50.0, 0.0, true);
+        cpu.named = false;
+        let (v, w) = verdicts(&[cpu, m(14, 10.0, 400.0, true), m(28, 12.0, 900.0, true)], f64::INFINITY);
+        assert_eq!(v, ["reference", "ok", "winner"]);
+        assert_eq!(w, Some(2));
     }
 
     #[test]
