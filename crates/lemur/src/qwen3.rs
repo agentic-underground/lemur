@@ -129,6 +129,14 @@ pub struct Qwen3 {
     pub(crate) lm_head: Mat,
 }
 
+impl Qwen3 {
+    /// Whether the head is the token embedding itself (a tied head), in Q8_0: then a card holding
+    /// the head holds every token's embedding too.
+    pub(crate) fn head_is_q8_embed(&self) -> bool {
+        self.lm_head.offset == self.embed.offset && self.embed.dtype == DType::Q8_0
+    }
+}
+
 /// What the KV cache stores, on the CPU and on the card: f16, the default — half the bytes a token
 /// of context reads, its output held to the same text on a fixed prompt and to finding every
 /// needle, not to f32's bits — or f32, the reference.
@@ -575,11 +583,16 @@ impl Qwen3 {
         // below GEMM_MIN that runs decode's per-row sums.
         let parts = tokens.len().div_ceil(chunk.max(1));
         for part in tokens.chunks(tokens.len().div_ceil(parts)) {
-            let mut xs = vec![0.0f32; part.len() * d];
-            for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
-                quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
-            }
-            next = gpu.prefill(&xs, s.pos, part.len(), self, file)?;
+            // A tied head on the card holds the embeddings: send the ids, not the rows.
+            next = if self.head_is_q8_embed() {
+                gpu.prefill(crate::gpu::PromptRows::Tokens(part), s.pos, part.len(), self, file)?
+            } else {
+                let mut xs = vec![0.0f32; part.len() * d];
+                for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
+                    quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
+                }
+                gpu.prefill(crate::gpu::PromptRows::Embeds(&xs), s.pos, part.len(), self, file)?
+            };
             s.pos += part.len();
         }
         Ok(next)

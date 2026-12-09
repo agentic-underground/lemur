@@ -30,6 +30,17 @@ __device__ float h2f(unsigned int h) {
     return s ? -v : v;
 }
 
+// Row ids[blockIdx.y] of a Q8_0 matrix in split_q8_0's layout (rows of d quants, then every scale),
+// dequantized into row blockIdx.y of x, as quant::dequant does it: (float)q * (float)scale.
+extern "C" __global__ void embed_q8(float* x, const unsigned char* w, const int* ids, int rows, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= d) return;
+    size_t t = (size_t)ids[r];
+    const unsigned short* sc = (const unsigned short*)(w + (size_t)rows * d);
+    float s = h2f(sc[t * (d / 32) + i / 32]);
+    x[(size_t)r * d + i] = (float)(signed char)w[t * d + i] * s;
+}
+
 // Sum (or max) over the block; every thread gets the result. red holds 32 floats.
 __device__ float block_sum(float v, float* red) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
@@ -1301,6 +1312,14 @@ struct DevLayer {
     ffn: DevFfn,
 }
 
+/// What `Gpu::prefill` reads a chunk from: each position's embedding, made by the caller, or each
+/// position's token, whose embedding the card gathers from a head that is the embedding.
+#[derive(Clone, Copy)]
+pub enum PromptRows<'a> {
+    Embeds(&'a [f32]),
+    Tokens(&'a [u32]),
+}
+
 struct DevHead {
     norm: CudaSlice<f32>,
     w: DevMat,
@@ -1332,6 +1351,7 @@ struct Kernels {
     /// add_rmsnorm and swiglu that also round their output to int8, for the int8 GEMM after them.
     add_rmsnorm_q8: CudaFunction,
     swiglu_q8: CudaFunction,
+    embed_q8: CudaFunction,
     add: CudaFunction,
     axpy: CudaFunction,
     axpy_rows: CudaFunction,
@@ -1842,6 +1862,7 @@ impl Gpu {
             swiglu: k("swiglu")?,
             add_rmsnorm_q8: k("add_rmsnorm_q8")?,
             swiglu_q8: k("swiglu_q8")?,
+            embed_q8: k("embed_q8")?,
             add: k("add")?,
             axpy: k("axpy")?,
             axpy_rows: k("axpy_rows")?,
@@ -2318,16 +2339,21 @@ impl Gpu {
             })
     }
 
-    /// Read `b` positions from `pos0` at once, `xs` their embeddings row after row, through every
-    /// layer and the head; returns the greedy token after the last. Every position's keys and values
-    /// land in the cache. A dense layer's every value is the one `forward` computes for that position
-    /// alone: each kernel runs per row exactly as it runs for one. A MoE layer counts and places each
-    /// row's choices in the order a token-by-token read makes them, then runs each chosen expert once
-    /// for every row that chose it, on the card. Needs `can_prefill`.
-    pub fn prefill(&self, xs: &[f32], pos0: usize, b: usize, net: &Qwen3, file: &[u8]) -> Result<u32, String> {
+    /// Read `b` positions from `pos0` at once, `rows` their embeddings, through every layer and the
+    /// head; returns the greedy token after the last. Every position's keys and values land in the
+    /// cache. A dense layer's every value is the one `forward` computes for that position alone: each
+    /// kernel runs per row exactly as it runs for one. A MoE layer counts and places each row's
+    /// choices in the order a token-by-token read makes them, then runs each chosen expert once for
+    /// every row that chose it, on the card. Needs `can_prefill`; `PromptRows::Tokens` needs the head
+    /// to be the Q8_0 embedding (`Qwen3::head_is_q8_embed`).
+    pub fn prefill(&self, rows: PromptRows, pos0: usize, b: usize, net: &Qwen3, file: &[u8]) -> Result<u32, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
-        if !self.can_prefill() || b == 0 || xs.len() != b * c.d_model {
+        let one_each = match rows {
+            PromptRows::Embeds(xs) => xs.len() == b * c.d_model,
+            PromptRows::Tokens(ts) => ts.len() == b && net.head_is_q8_embed(),
+        };
+        if !self.can_prefill() || b == 0 || !one_each {
             return Err("GPU: prefill needs every layer and the head in VRAM, and one embedding per position".into());
         }
         let head = self.head.as_ref().expect("can_prefill");
@@ -2340,7 +2366,24 @@ impl Gpu {
         let n = ChunkFloats::of(c, self.experts, b, st.cap);
         let (slice, tiled, flash) = (n.slice, n.tiled, n.flash);
         let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
-        let mut x = self.stream.clone_htod(xs).map_err(e("upload chunk"))?;
+        let mut x = match rows {
+            PromptRows::Embeds(xs) => self.stream.clone_htod(xs).map_err(e("upload chunk"))?,
+            PromptRows::Tokens(ts) => {
+                if let Some(t) = ts.iter().find(|&&t| t as usize >= head.w.rows as usize) {
+                    return Err(format!("GPU: token {t} is past the vocabulary of {}", head.w.rows));
+                }
+                let ids: Vec<i32> = ts.iter().map(|&t| t as i32).collect();
+                let ids = self.stream.clone_htod(&ids).map_err(e("upload ids"))?;
+                let mut x = z(b * c.d_model)?;
+                let cfg = LaunchConfig { grid_dim: ((d as u32).div_ceil(256), b as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut l = self.stream.launch_builder(&self.f.embed_q8);
+                l.arg(&mut x).arg(&head.w.w).arg(&ids).arg(&head.w.rows).arg(&d);
+                // SAFETY: the head is the Q8_0 embedding (checked above) in split_q8_0's layout, rows by
+                // d; ids holds b token ids, each below rows (the tokenizer's); x holds b*d floats.
+                unsafe { l.launch(cfg) }.map_err(e("embed_q8"))?;
+                x
+            }
+        };
         let (mut h, mut q, mut k, mut v, mut att) = (z(n.h)?, z(n.q)?, z(n.kv)?, z(n.kv)?, z(n.q)?);
         let (mut g, mut u) = (z(n.ff)?, z(n.ff)?);
         let mut part = z(n.part)?;
@@ -3185,6 +3228,59 @@ mod tests {
         assert!(bits(&stream.clone_dtoh(&gb).unwrap(), &g0), "g left holding the gate");
         assert_eq!(i8s(stream.clone_dtoh(&sq).unwrap()), want_sq, "silu(gate) * up rounded to int8");
         assert!(bits(&stream.clone_dtoh(&sd).unwrap(), &want_sd), "silu(gate) * up's scales");
+    }
+
+    #[test]
+    fn a_prompt_embedded_on_the_card_has_the_bits_of_the_cpus_dequant() {
+        use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        // 0.6B's width; a vocabulary big enough that ids reach past 2^16 bytes of quants per row block.
+        let (vocab, d, b) = (3001usize, 1024usize, 70usize);
+        let nblk = d / 32;
+        let mut seed = 0x0e3b_edd1_9000_0001u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Scales over every f16 class a GGUF holds: normal, subnormal, zero and negative.
+        let mut raw = Vec::new();
+        for r in 0..vocab {
+            for k in 0..nblk {
+                let s = match (r + k) % 7 {
+                    0 => half::f16::from_bits(1 + (rnd() % 1023) as u16),
+                    1 => half::f16::from_f32(0.0),
+                    2 => half::f16::from_f32(-0.002 - (rnd() % 1000) as f32 * 1e-5),
+                    _ => half::f16::from_f32(0.001 + (rnd() % 1000) as f32 * 1e-5),
+                };
+                raw.extend(s.to_le_bytes());
+                raw.extend((0..32).map(|_| (rnd() % 256) as u8));
+            }
+        }
+        let ids: Vec<i32> = (0..b).map(|i| if i == 0 { (vocab - 1) as i32 } else { (rnd() % vocab as u64) as i32 }).collect();
+        let row = d / 32 * 34;
+        let mut want = vec![0f32; b * d];
+        for (&t, out) in ids.iter().zip(want.chunks_exact_mut(d)) {
+            crate::quant::dequant(crate::gguf::DType::Q8_0, &raw[t as usize * row..(t as usize + 1) * row], out);
+        }
+
+        let stream = ctx.new_stream().unwrap();
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let embed = module.load_function("embed_q8").unwrap();
+        let w = stream.clone_htod(&split_q8_0(&raw, d)).unwrap();
+        let idd = stream.clone_htod(&ids).unwrap();
+        let mut x = stream.alloc_zeros::<f32>(b * d).unwrap();
+        let (vi, di) = (vocab as i32, d as i32);
+        let mut l = stream.launch_builder(&embed);
+        l.arg(&mut x).arg(&w).arg(&idd).arg(&vi).arg(&di);
+        let cfg = LaunchConfig { grid_dim: ((d as u32).div_ceil(256), b as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: w is a vocab-by-d Q8_0 matrix in split_q8_0's layout, ids b of its rows, x b*d floats.
+        unsafe { l.launch(cfg) }.unwrap();
+        let got = stream.clone_dtoh(&x).unwrap();
+        let at = got.iter().zip(&want).position(|(g, w)| g.to_bits() != w.to_bits());
+        assert!(at.is_none(), "x[{0}] = {1} on the card, {2} from dequant", at.unwrap_or(0), got[at.unwrap_or(0)], want[at.unwrap_or(0)]);
     }
 
     /// attn_flash_t as main 5c49cfd has it, renamed: the bits every faster attn_flash must keep.
