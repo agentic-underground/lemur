@@ -15,7 +15,7 @@
 use crate::gguf::DType;
 use crate::qwen3::{Config, Mat, Qwen3};
 use cudarc::driver::{sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 const KERNELS: &str = r#"
@@ -136,11 +136,13 @@ extern "C" __global__ void q8_0_matmul(const unsigned char* w, const float* x, f
     }
 }
 
-// One warp per row of an F32 matrix.
+// One warp per row of an F32 matrix. blockIdx.y is a column of a chunk: x and y its blockIdx.y-th.
 extern "C" __global__ void f32_matvec(const float* w, const float* x, float* y, int rows, int cols) {
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
+    x += (size_t)blockIdx.y * cols;
+    y += (size_t)blockIdx.y * rows;
     const float* r = w + (size_t)row * cols;
     float acc = 0.0f;
     for (int i = lane; i < cols; i += 32) acc += r[i] * x[i];
@@ -332,6 +334,117 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
     }
 }
 
+// A chunk's attention for hd == 128, its B rows at positions *posp.., written to att directly: one
+// block per (KV head, 64 query vectors), walking the cache in tiles of 64 positions with a running
+// max and sum. Query vector g is head kvh*G + g%G of row g/G. Thread (ty, tx) holds queries 4ty..4ty+3
+// against positions tx + 16j, and their output dimensions tx + 16j. Its sums run in another order
+// than attn_partial's, so its bits are not decode's.
+extern "C" __global__ void __launch_bounds__(256) attn_flash(float* att, const float* q, const float* kc, const float* vc,
+                                                             int nh, int nkv, const int* posp, float scale, int B) {
+    // Qs[32][68] and Ks[32][65] for a slice of 32 dimensions, or Vs[32][128] for half a tile; then Ps[64][65].
+    __shared__ __align__(16) float sh[4256 + 64 * 65];
+    float *Qs = sh, *Ks = sh + 32 * 68, *Vs = sh, *Ps = sh + 4256;
+    const int hd = 128;
+    int kvh = blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp;
+    int g0 = blockIdx.y * 64, ng = B * G;
+    int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
+    int top = p0 + (min(g0 + 64, ng) - 1) / G + 1;
+    int qpos[4];
+    float m[4], l[4], o[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int g = g0 + 4 * ty + i;
+        qpos[i] = g < ng ? p0 + g / G : -1;
+        m[i] = -3.0e38f;
+        l[i] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j++) o[i][j] = 0.0f;
+    }
+    for (int t0 = 0; t0 < top; t0 += 64) {
+        float s[4][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) s[i][j] = 0.0f;
+        for (int d0 = 0; d0 < hd; d0 += 32) {
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                int i = tid + 256 * u, r = i >> 5, dd = i & 31, g = g0 + r, t = t0 + r;
+                Qs[dd * 68 + r] = g < ng ? q[((size_t)(g / G) * nh + kvh * G + g % G) * hd + d0 + dd] : 0.0f;
+                Ks[dd * 65 + r] = t < top ? kc[(size_t)t * kvd + kvh * hd + d0 + dd] : 0.0f;
+            }
+            __syncthreads();
+#pragma unroll 8
+            for (int dd = 0; dd < 32; dd++) {
+                float4 qv = *(const float4*)&Qs[dd * 68 + 4 * ty];
+                float qa[4] = {qv.x, qv.y, qv.z, qv.w}, kv[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) kv[j] = Ks[dd * 65 + tx + 16 * j];
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 4; j++) s[i][j] = fmaf(qa[i], kv[j], s[i][j]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            float mx = m[i];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int t = t0 + tx + 16 * j;
+                s[i][j] = t <= qpos[i] ? s[i][j] * scale : -3.0e38f;
+                mx = fmaxf(mx, s[i][j]);
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            float alpha = expf(m[i] - mx), sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float p = expf(s[i][j] - mx);
+                Ps[(4 * ty + i) * 65 + tx + 16 * j] = p;
+                sum += p;
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            l[i] = l[i] * alpha + sum;
+            m[i] = mx;
+#pragma unroll
+            for (int j = 0; j < 8; j++) o[i][j] *= alpha;
+        }
+        for (int h = 0; h < 2; h++) {
+            __syncthreads();
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int i = tid + 256 * u, r = i >> 5, d4 = (i & 31) * 4, t = t0 + 32 * h + r;
+                *(float4*)&Vs[r * 128 + d4] = t < top ? *(const float4*)&vc[(size_t)t * kvd + kvh * hd + d4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            __syncthreads();
+#pragma unroll 4
+            for (int r = 0; r < 32; r++) {
+                float p[4], v[8];
+#pragma unroll
+                for (int i = 0; i < 4; i++) p[i] = Ps[(4 * ty + i) * 65 + 32 * h + r];
+#pragma unroll
+                for (int j = 0; j < 8; j++) v[j] = Vs[r * 128 + tx + 16 * j];
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+#pragma unroll
+                    for (int j = 0; j < 8; j++) o[i][j] = fmaf(p[i], v[j], o[i][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int g = g0 + 4 * ty + i;
+        if (g < ng) {
+            float* out = att + ((size_t)(g / G) * nh + kvh * G + g % G) * hd;
+#pragma unroll
+            for (int j = 0; j < 8; j++) out[tx + 16 * j] = o[i][j] / l[i];
+        }
+    }
+}
+
 // A chunk's attention for hd <= 128 and a multiple of 4, over its rows z0 .. z0 + B, whose runs are all R long: one block
 // per (KV head, run, group of ROWS_QN query vectors), the run's K and then its V held in shared
 // memory once for every query of the group. Query vector g is head kvh*G + g%G of row z0 + g/G.
@@ -339,6 +452,7 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
 // memory feeds two products; it folds each score's 32 lane sums depth first in the order the
 // shuffle tree adds them (leaf k is lane BREV5(k), and the tree adds neighbours), so every partial
 // is attn_partial's bits.
+// Part rows are counted from pz, so a chunk can attend in slices, each with a part of its own.
 #define ROWS_QN 16
 #define BREV5(k) ((((k) & 1) << 4) | (((k) & 2) << 2) | ((k) & 4) | (((k) & 8) >> 2) | (((k) & 16) >> 4))
 struct S4 { float aa, ab, ba, bb; };
@@ -374,7 +488,7 @@ __device__ __forceinline__ void rows_read(float4* r, const float* c, int t0, int
 }
 extern "C" __global__ void attn_rows(float* part, const float* q, const float* kc, const float* vc,
                                      int nh, int nkv, int hd, const int* posp, float scale, int S,
-                                     int z0, int B, int R) {
+                                     int z0, int B, int R, int pz) {
     // K is held dimension-major, kv[d * 65 + t], so a warp's lanes read neighbouring positions; V
     // position-major, kv[t * 128 + d], so they read neighbouring dimensions.
     __shared__ float kv[128 * 65];
@@ -420,7 +534,7 @@ extern "C" __global__ void attn_rows(float* part, const float* q, const float* k
     __syncthreads();
     if (threadIdx.x < ROWS_QN && ls[threadIdx.x] > 0) {
         int li = threadIdx.x, g = g0 + li, L = ls[li];
-        float* p = part + (size_t)(z0 + g / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + g % G) * S + s) * (hd + 2);
+        float* p = part + (size_t)(z0 - pz + g / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + g % G) * S + s) * (hd + 2);
         float m = -3.0e38f, l = 0.0f;
         for (int t = 0; t < L; t++) m = fmaxf(m, sc[li][t]);
         for (int t = 0; t < L; t++) { float e = expf(sc[li][t] - m); sc[li][t] = e; l = l + e; }
@@ -453,8 +567,8 @@ extern "C" __global__ void attn_rows(float* part, const float* q, const float* k
             }
         }
     }
-    float* pa = part + (size_t)(z0 + (g0 + a) / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + (g0 + a) % G) * S + s) * (hd + 2);
-    float* pb = part + (size_t)(z0 + (g0 + b) / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + (g0 + b) % G) * S + s) * (hd + 2);
+    float* pa = part + (size_t)(z0 - pz + (g0 + a) / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + (g0 + a) % G) * S + s) * (hd + 2);
+    float* pb = part + (size_t)(z0 - pz + (g0 + b) / G) * nh * S * (hd + 2) + ((size_t)(kvh * G + (g0 + b) % G) * S + s) * (hd + 2);
 #pragma unroll
     for (int m = 0; m < 4; m++) {
         int d = lane + 32 * m;
@@ -467,13 +581,13 @@ extern "C" __global__ void attn_rows(float* part, const float* q, const float* k
 
 // One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
 // part holds S runs per head; those covering the position, at its run length, were written.
-// blockIdx.y is a row of a chunk, as in attn_partial.
-extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S, const int* posp) {
+// blockIdx.y is row zb + blockIdx.y of a chunk, its runs the blockIdx.y-th nh * S of part.
+extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S, const int* posp, int zb) {
     int h = blockIdx.x, d = threadIdx.x, nh = gridDim.x;
     part += (size_t)blockIdx.y * nh * S * (hd + 2);
-    out += (size_t)blockIdx.y * nh * hd;
+    out += (size_t)(zb + blockIdx.y) * nh * hd;
     const float* p = part + (size_t)h * S * (hd + 2);
-    int n = *posp + blockIdx.y + 1, R = att_run(n);
+    int n = *posp + zb + blockIdx.y + 1, R = att_run(n);
     int used = (n + R - 1) / R;
     float M = -3.0e38f;
     for (int s = 0; s < used; s++) M = fmaxf(M, p[s * (hd + 2)]);
@@ -500,6 +614,18 @@ extern "C" __global__ void add(float* x, const float* h, int n) {
 extern "C" __global__ void axpy(float* y, const float* x, float a, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += a * x[i];
+}
+
+// Row rows[blockIdx.y] of x into row blockIdx.y of out; rows of n.
+extern "C" __global__ void gather_rows(float* out, const float* x, const int* rows, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i < n) out[(size_t)r * n + i] = x[(size_t)rows[r] * n + i];
+}
+
+// Row blockIdx.y of x, times a[blockIdx.y], added to row rows[blockIdx.y] of y; rows of n.
+extern "C" __global__ void axpy_rows(float* y, const float* x, const int* rows, const float* a, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i < n) y[(size_t)rows[r] * n + i] += a[r] * x[(size_t)r * n + i];
 }
 "#;
 
@@ -578,10 +704,13 @@ struct Kernels {
     qk_rope_store: CudaFunction,
     attn_partial: CudaFunction,
     attn_rows: CudaFunction,
+    attn_flash: CudaFunction,
     attn_combine: CudaFunction,
     swiglu: CudaFunction,
     add: CudaFunction,
     axpy: CudaFunction,
+    axpy_rows: CudaFunction,
+    gather_rows: CudaFunction,
 }
 
 /// Experts held in VRAM, keyed by (layer, expert), within `budget` bytes; and how many times each
@@ -815,6 +944,10 @@ fn att_runs(n: usize) -> usize {
     n.min(ATT_SHORT).div_ceil(ATT_RUN_SHORT).max(n.div_ceil(ATT_RUN_LONG))
 }
 
+/// Rows of a chunk attended at once by `attn_rows`: a slice's runs share one part buffer, which
+/// grows with the slice times the cache.
+const ATT_SLICE: usize = 128;
+
 /// Query vectors per block of `attn_rows`; must match `ROWS_QN` in the kernel source.
 const ROWS_QN: usize = 16;
 /// Columns per warp of `q8_0_matmul`; must match `MM_COLS` in the kernel source.
@@ -868,10 +1001,13 @@ impl Gpu {
             qk_rope_store: k("qk_rope_store")?,
             attn_partial: k("attn_partial")?,
             attn_rows: k("attn_rows")?,
+            attn_flash: k("attn_flash")?,
             attn_combine: k("attn_combine")?,
             swiglu: k("swiglu")?,
             add: k("add")?,
             axpy: k("axpy")?,
+            axpy_rows: k("axpy_rows")?,
+            gather_rows: k("gather_rows")?,
         };
         let mut placed = 0u64;
         let mut mat = |m: Mat| -> Result<DevMat, String> {
@@ -1175,29 +1311,34 @@ impl Gpu {
         Ok((logits, kc, vc))
     }
 
-    /// Whether `prefill` can read a prompt on this placement: a dense model with every layer and the
-    /// head in VRAM, every matrix Q8_0.
+    /// Whether `prefill` can read a prompt on this placement: every layer and the head in VRAM, every
+    /// matrix there Q8_0 (a MoE router may be F32). A MoE layer's experts come from the expert cache,
+    /// or are copied to the card for the chunk.
     pub fn can_prefill(&self) -> bool {
         let q8 = |m: &DevMat| !m.f32;
-        self.experts == 0
-            && self.layers.len() == self.cfg.n_layer
+        self.layers.len() == self.cfg.n_layer
             && self.head.as_ref().is_some_and(|h| q8(&h.w))
             && self.layers.iter().all(|l| {
                 [&l.q, &l.k, &l.v, &l.o].into_iter().all(q8)
-                    && matches!(&l.ffn, DevFfn::Dense { gate, up, down } if q8(gate) && q8(up) && q8(down))
+                    && match &l.ffn {
+                        DevFfn::Dense { gate, up, down } => q8(gate) && q8(up) && q8(down),
+                        DevFfn::Moe { .. } => true,
+                    }
             })
     }
 
     /// Read `b` positions from `pos0` at once, `xs` their embeddings row after row, through every
     /// layer and the head; returns the greedy token after the last. Every position's keys and values
-    /// land in the cache, and every value is the one `forward` computes for that position alone: each
-    /// kernel runs per row exactly as it runs for one. Needs `can_prefill`.
-    pub fn prefill(&self, xs: &[f32], pos0: usize, b: usize) -> Result<u32, String> {
+    /// land in the cache. A dense layer's every value is the one `forward` computes for that position
+    /// alone: each kernel runs per row exactly as it runs for one. A MoE layer counts and places each
+    /// row's choices in the order a token-by-token read makes them, then runs each chosen expert once
+    /// for every row that chose it, on the card. Needs `can_prefill`.
+    pub fn prefill(&self, xs: &[f32], pos0: usize, b: usize, net: &Qwen3, file: &[u8]) -> Result<u32, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let (qd, kvd) = (c.n_head * c.head_dim, c.n_kv * c.head_dim);
         if !self.can_prefill() || b == 0 || xs.len() != b * c.d_model {
-            return Err("GPU: prefill needs a dense model wholly in VRAM, and one embedding per position".into());
+            return Err("GPU: prefill needs every layer and the head in VRAM, and one embedding per position".into());
         }
         let head = self.head.as_ref().expect("can_prefill");
         let mut guard = self.state.lock().unwrap();
@@ -1207,16 +1348,23 @@ impl Gpu {
         }
         self.grow(st, pos0 + b)?;
         let runs = att_runs(st.held) as i32;
+        let tiled = hd <= 128 && hd % 4 == 0;
+        // A MoE prompt is held to decode's text, not its bits (its experts run on the card): its
+        // attention runs in tiles of 64 positions with a running max, written straight to att.
+        let flash = self.experts > 0 && hd == 128;
+        // The tiled attention runs ATT_SLICE rows at a time, each slice's runs in one part buffer.
+        let slice = if tiled { ATT_SLICE.min(b) } else { b };
         let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
         let mut x = self.stream.clone_htod(xs).map_err(e("upload chunk"))?;
         let (mut h, mut q, mut k, mut v, mut att) = (z(b * c.d_model)?, z(b * qd)?, z(b * kvd)?, z(b * kvd)?, z(b * qd)?);
         let (mut g, mut u) = (z(b * c.d_ff)?, z(b * c.d_ff)?);
-        let mut part = z(b * c.n_head * runs as usize * (c.head_dim + 2))?;
+        let mut part = z(if flash { 1 } else { slice * c.n_head * runs as usize * (c.head_dim + 2) })?;
+        let ne = self.experts;
+        let moe_rows = if ne > 0 { b } else { 0 };
+        let (mut sc, mut moe, mut hg, mut ey) = (z(moe_rows * ne + 1)?, z(moe_rows * c.d_model + 1)?, z(moe_rows * c.d_model + 1)?, z(moe_rows * c.d_model + 1)?);
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let rows = b as u32;
-        // Rows z with pos0 + z + 1 ≤ ATT_SHORT attend in short runs.
-        let short = ATT_SHORT.saturating_sub(pos0).min(b);
         let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, .. } = st;
         self.rmsnorm_rows(&mut h, &x, &self.layers[0].attn_norm, d, rows)?;
         for (li, l) in self.layers.iter().enumerate() {
@@ -1232,24 +1380,36 @@ impl Gpu {
                 // floats and pos0 + b ≤ held; hd ≤ 256 was checked at placement.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
             }
-            {
+            if flash {
+                let bi = b as i32;
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, (b * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut l2 = self.stream.launch_builder(&self.f.attn_flash);
+                l2.arg(&mut att).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&*p).arg(&scale).arg(&bi);
+                // SAFETY: every position of the chunk was stored above, and attends below its own; q and
+                // att hold b*nh*hd floats; hd == 128 here.
+                unsafe { l2.launch(cfg) }.map_err(e("attn_flash"))?;
+            }
+            for s0 in (0..b).step_by(slice).filter(|_| !flash) {
+                let sb = slice.min(b - s0);
                 // The run's K and V in shared memory once for a group of queries where they fit;
                 // a larger head attends row by row. Both are attn_partial's arithmetic.
-                if hd <= 128 && hd % 4 == 0 {
+                if tiled {
                     // The rows whose cache is short, then the rest: one run length per launch.
-                    for (z0, nb, r) in [(0, short, ATT_RUN_SHORT), (short, b - short, ATT_RUN_LONG)] {
+                    let short = ATT_SHORT.saturating_sub(pos0 + s0).min(sb);
+                    for (z0, nb, r) in [(s0, short, ATT_RUN_SHORT), (s0 + short, sb - short, ATT_RUN_LONG)] {
                         if nb == 0 {
                             continue;
                         }
                         let groups = (nb * c.n_head / c.n_kv).div_ceil(ROWS_QN) as u32;
                         let ys = (pos0 + z0 + nb).div_ceil(r) as u32;
-                        let (z0i, nbi, ri) = (z0 as i32, nb as i32, r as i32);
+                        let (z0i, nbi, ri, pzi) = (z0 as i32, nb as i32, r as i32, s0 as i32);
                         let cfg = LaunchConfig { grid_dim: (nkv as u32, ys, groups), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                         let mut l2 = self.stream.launch_builder(&self.f.attn_rows);
                         l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
-                        l2.arg(&z0i).arg(&nbi).arg(&ri);
+                        l2.arg(&z0i).arg(&nbi).arg(&ri).arg(&pzi);
                         // SAFETY: every position of the chunk was stored above, and attends below its own;
-                        // part holds b*nh*runs runs of hd+2, and ys ≤ runs; hd ≤ 128 and a multiple of 4 here.
+                        // part holds slice*nh*runs runs of hd+2, rows counted from s0, and ys ≤ runs;
+                        // hd ≤ 128 and a multiple of 4 here.
                         unsafe { l2.launch(cfg) }.map_err(e("attn_rows"))?;
                     }
                 } else {
@@ -1257,22 +1417,79 @@ impl Gpu {
                     let mut l2 = self.stream.launch_builder(&self.f.attn_partial);
                     l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
                     // SAFETY: every position of the chunk was stored above, and attends below its own;
-                    // part holds b*nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                    // part holds b*nh*runs runs of hd+2 (one slice of b rows); nh/nkv ≤ 8 and hd ≤ 256
+                    // were checked at placement.
                     unsafe { l2.launch(cfg) }.map_err(e("attn_partial"))?;
                 }
-                let cfg = LaunchConfig { grid_dim: (nh as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+                let zb = s0 as i32;
+                let cfg = LaunchConfig { grid_dim: (nh as u32, sb as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(&self.f.attn_combine);
-                l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(&*p);
-                // SAFETY: part holds b*nh*runs runs, each position's written above; att holds b*nh*hd floats.
+                l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(&*p).arg(&zb);
+                // SAFETY: part holds the slice's sb*nh*runs runs, each position's written above; att
+                // holds b*nh*hd floats and s0 + sb ≤ b.
                 unsafe { l2.launch(cfg) }.map_err(e("attn_combine"))?;
             }
             self.matmul(&l.o, &att, &mut h, b)?;
             self.add_rmsnorm_rows(&mut x, &mut h, &l.ffn_norm, d, rows)?;
-            let DevFfn::Dense { gate, up, down } = &l.ffn else { unreachable!("can_prefill") };
-            self.matmul(gate, &h, &mut g, b)?;
-            self.matmul(up, &h, &mut u, b)?;
-            self.elementwise(&self.f.swiglu, &mut g, &u, b as i32 * dff)?;
-            self.matmul(down, &g, &mut h, b)?;
+            match &l.ffn {
+                DevFfn::Dense { gate, up, down } => {
+                    self.matmul(gate, &h, &mut g, b)?;
+                    self.matmul(up, &h, &mut u, b)?;
+                    self.elementwise(&self.f.swiglu, &mut g, &u, b as i32 * dff)?;
+                    self.matmul(down, &g, &mut h, b)?;
+                }
+                DevFfn::Moe { router } => {
+                    let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else {
+                        return Err(format!("GPU: layer {li} was placed as MoE and the model's is dense"));
+                    };
+                    self.mat_rows(router, &h, &mut sc, b)?;
+                    let mut sv = vec![0.0f32; b * ne];
+                    self.stream.memcpy_dtoh(&sc.slice(0..b * ne), &mut sv).map_err(e("download scores"))?;
+                    self.stream.synchronize().map_err(e("sync"))?;
+                    // Each row's choices, counted and placed in token order; then each expert's rows.
+                    let mut cache = self.cache.lock().unwrap();
+                    let mut by: BTreeMap<usize, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
+                    for (r, row) in sv.chunks_exact_mut(ne).enumerate() {
+                        for (ex, w) in crate::qwen3::route(row, m.used) {
+                            cache.chosen(&self.stream, file, li, ex, m)?;
+                            let (rs, ws) = by.entry(ex).or_default();
+                            rs.push(r as i32);
+                            ws.push(w);
+                        }
+                    }
+                    self.stream.memset_zeros(&mut moe).map_err(e("zero experts"))?;
+                    for (ex, (rs, ws)) in by {
+                        let n = rs.len();
+                        let ri = self.stream.clone_htod(&rs).map_err(e("upload rows"))?;
+                        let wi = self.stream.clone_htod(&ws).map_err(e("upload weights"))?;
+                        let copied: [DevMat; 3];
+                        let [gm, um, dm] = match cache.mats.get(&(li, ex)) {
+                            Some((mats, _)) => mats,
+                            None => {
+                                let [a, b2, c2] = m.expert(ex).map(|x| dev_mat(&self.stream, file, x));
+                                copied = [a?, b2?, c2?];
+                                &copied
+                            }
+                        };
+                        let grid = (c.d_model as u32).div_ceil(256);
+                        let cfg = LaunchConfig { grid_dim: (grid, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                        let mut l2 = self.stream.launch_builder(&self.f.gather_rows);
+                        l2.arg(&mut hg).arg(&h).arg(&ri).arg(&d);
+                        // SAFETY: ri holds n row indices below b; h holds b rows of d, hg at least n.
+                        unsafe { l2.launch(cfg) }.map_err(e("gather_rows"))?;
+                        self.matmul(gm, &hg, &mut g, n)?;
+                        self.matmul(um, &hg, &mut u, n)?;
+                        self.elementwise(&self.f.swiglu, &mut g, &u, n as i32 * dff)?;
+                        self.matmul(dm, &g, &mut ey, n)?;
+                        let mut l2 = self.stream.launch_builder(&self.f.axpy_rows);
+                        l2.arg(&mut moe).arg(&ey).arg(&ri).arg(&wi).arg(&d);
+                        // SAFETY: ey holds n rows of d, moe b rows of d; ri and wi hold n entries, rows below b.
+                        unsafe { l2.launch(cfg) }.map_err(e("axpy_rows"))?;
+                    }
+                    drop(cache);
+                    self.stream.memcpy_dtod(&moe.slice(0..b * c.d_model), &mut h).map_err(e("experts out"))?;
+                }
+            }
             let norm = self.layers.get(li + 1).map_or(&head.norm, |n| &n.attn_norm);
             self.add_rmsnorm_rows(&mut x, &mut h, norm, d, rows)?;
         }
@@ -1282,6 +1499,20 @@ impl Gpu {
         self.matvec(&head.w, h1, logits)?;
         self.argmax(logits, am_v, am_i, next)?;
         self.download_next(st)
+    }
+
+    /// `y = m · x` for `b` columns of x, row after row: `matvec`'s arithmetic per column for an F32
+    /// matrix, `matmul`'s for Q8_0.
+    fn mat_rows(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize) -> Result<(), String> {
+        if !m.f32 {
+            return self.matmul(m, x, y, b);
+        }
+        let wpb = 4u32;
+        let cfg = LaunchConfig { grid_dim: ((m.rows as u32).div_ceil(wpb), b as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.f32_matvec);
+        l.arg(&m.w).arg(x).arg(y).arg(&m.rows).arg(&m.cols);
+        // SAFETY: w holds rows*cols floats; x has b*cols floats; y has b*rows.
+        unsafe { l.launch(cfg) }.map_err(e("f32_matvec")).map(|_| ())
     }
 
     fn elementwise(&self, f: &CudaFunction, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>, n: i32) -> Result<(), String> {
@@ -1366,7 +1597,7 @@ impl Gpu {
                 unsafe { b.launch(cfg) }.map_err(e("attn_partial"))?;
                 let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.attn_combine);
-                b.arg(&mut *att).arg(&*part).arg(&hd).arg(&runs).arg(&*p);
+                b.arg(&mut *att).arg(&*part).arg(&hd).arg(&runs).arg(&*p).arg(&0i32);
                 // SAFETY: part holds nh*runs runs, those up to the position written above; att holds nh*hd floats.
                 unsafe { b.launch(cfg) }.map_err(e("attn_combine"))?;
             }

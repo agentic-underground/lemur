@@ -130,6 +130,55 @@ pub fn top_expert_gib(limit_mib: f64, base_mib: f64, kv_mib_per_position: f64) -
     (room / 1024.0).floor().max(0.0) as u32
 }
 
+/// What a model asks of a card, in MiB: each layer's weights as a VRAM layer holds them (attention,
+/// and a dense layer's FFN or a MoE layer's router), the head's, every expert's together (0 for a
+/// dense model), and one position of KV cache across all layers.
+pub struct Demand {
+    pub layer_mib: Vec<f64>,
+    pub head_mib: f64,
+    pub experts_mib: f64,
+    pub kv_mib_per_position: f64,
+}
+
+/// VRAM a card spends before any weight lands: the context, the kernels and the run's scratch.
+pub const CARD_OVERHEAD_MIB: f64 = 512.0;
+
+/// The runtime grows the KV cache this many positions at a time.
+const KV_CHUNK: usize = 512;
+
+/// VRAM a GPU run's KV cache really takes, over its arithmetic: the card holds more than the cache
+/// while it grows (Qwen3-0.6B, 64 → 8000 positions all in VRAM: NVML 2336 MiB against 1680). The
+/// 30B fitted at 1× ran out of memory at 25079 of the 32000 positions it was fitted for.
+const KV_HEADROOM: f64 = 2.0;
+
+/// The placement a run with no flags and no placement file uses on a card with `free_mib` free:
+/// as many layers in VRAM as fit with their KV cache grown to `positions`, then the head, then
+/// whole GiB of experts in what is left, never more than the experts' own size. Nothing fits: the CPU.
+pub fn fit_to_card(free_mib: f64, d: &Demand, positions: usize) -> Placement {
+    let n_layer = d.layer_mib.len().max(1);
+    let kv_layer = KV_HEADROOM * d.kv_mib_per_position * positions.div_ceil(KV_CHUNK).max(1) as f64 * KV_CHUNK as f64 / n_layer as f64;
+    let mut room = free_mib - CARD_OVERHEAD_MIB - FIT_MARGIN_MIB;
+    let mut vram = 0;
+    for l in &d.layer_mib {
+        if l + kv_layer > room {
+            break;
+        }
+        room -= l + kv_layer;
+        vram += 1;
+    }
+    let mut experts_gib = 0;
+    if vram == d.layer_mib.len() {
+        // The last layer brings the head with it.
+        if d.head_mib > room {
+            vram -= 1;
+        } else if d.experts_mib > 0.0 {
+            room -= d.head_mib;
+            experts_gib = ((room / 1024.0).floor().max(0.0) as u32).min((d.experts_mib / 1024.0).ceil() as u32);
+        }
+    }
+    Placement { vram, ssd: 0, experts_gib, threads: 0 }
+}
+
 /// The most VRAM other processes held on card `device` around a run of ours that peaked at
 /// `ours_mib`: the card read with none of ours on it (`idle_mib`, before and after), and the card's
 /// samples during the run less ours, so a display's or another program's share is not offered to
@@ -137,6 +186,19 @@ pub fn top_expert_gib(limit_mib: f64, base_mib: f64, kv_mib_per_position: f64) -
 pub fn others_peak_mib(idle_mib: &[f64], samples: &[CardSample], device: u64, ours_mib: f64) -> f64 {
     let during = samples.iter().filter(|s| s.index == device).map(|s| s.used_mib - ours_mib);
     idle_mib.iter().copied().chain(during).fold(0.0, f64::max)
+}
+
+/// The card a run's VRAM layers go on — CUDA's device 0, in PCI order, so the first card
+/// `CUDA_VISIBLE_DEVICES` names — by nvidia-smi's index, and its free MiB now; None without a driver.
+pub fn card_free_mib() -> Option<(u64, f64)> {
+    let first = std::env::var("CUDA_VISIBLE_DEVICES").ok().map(|v| v.split(',').next().unwrap_or("").trim().parse::<u64>());
+    let device = match first {
+        None => 0,
+        Some(Ok(d)) => d,
+        // An empty list hides every card; a UUID is a card this reading cannot name.
+        Some(Err(_)) => return None,
+    };
+    card_memory().into_iter().find(|c| c.0 == device).map(|(i, used, total)| (i, total - used))
 }
 
 /// Each card's index, memory in use and total memory, in MiB; none without a driver.
@@ -879,6 +941,27 @@ pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_run_fills_the_card_it_finds_layers_first_then_experts() {
+        let at = |vram, experts_gib| Placement { vram, ssd: 0, experts_gib, threads: 0 };
+        // The 30B's shape: 48 small layers, a head, 29400 MiB of experts, 0.1875 MiB a position.
+        let moe = Demand { layer_mib: vec![25.0; 48], head_mib: 600.0, experts_mib: 29400.0, kv_mib_per_position: 0.1875 };
+        // A 3090 with another program's 1548 MiB on it: 48 × (25 + 2 KV) + 600 leaves 19 GiB.
+        assert_eq!(fit_to_card(23000.0, &moe, 100), at(48, 19));
+        // A long context's KV cache is paid for out of the experts, at twice its arithmetic (the card
+        // measured 1.39× it): 48 × (25 + 2 × 128) + 600 → 7 GiB.
+        assert_eq!(fit_to_card(23000.0, &moe, 32768), at(48, 7));
+        // A card bigger than the model takes every expert and no more.
+        assert_eq!(fit_to_card(48000.0, &moe, 100), at(48, 29));
+        // A dense model too big for the card puts as many layers as fit there, and its head stays.
+        let dense = Demand { layer_mib: vec![100.0; 28], head_mib: 300.0, experts_mib: 0.0, kv_mib_per_position: 0.0 };
+        assert_eq!(fit_to_card(2000.0, &dense, 100), at(12, 0));
+        // Every layer fits but not the head, which goes with the last layer: one layer fewer.
+        assert_eq!(fit_to_card(768.0 + 2800.0 + 100.0, &dense, 100), at(27, 0));
+        // No room for one layer: the CPU.
+        assert_eq!(fit_to_card(500.0, &dense, 100), at(0, 0));
+    }
 
     #[test]
     fn candidates_start_at_the_cpu_reference_and_cover_every_quarter() {

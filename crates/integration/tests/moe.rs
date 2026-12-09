@@ -350,3 +350,61 @@ fn a_person_runs_a_moe_qwen_and_reads_which_experts_it_needed() {
         v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap_or(0.0)
     );
 }
+
+/// A prompt of about 22 tokens a sentence, the same every run.
+fn prompt_of(sentences: usize) -> String {
+    (1..=sentences).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect()
+}
+
+/// `prompt`, from a file, at the split with 8 GiB of experts and no counts read or kept: the trace
+/// and the text.
+fn prompt_run(prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (serde_json::Value, String) {
+    let dir = std::env::temp_dir();
+    let file = dir.join(format!("lemur-moe-prompt-{}-{tag}.txt", std::process::id()));
+    std::fs::write(&file, prompt).expect("write the prompt file");
+    let file_s = file.to_str().expect("a UTF-8 temp path").to_owned();
+    let out_file = dir.join(format!("lemur-moe-{}-{tag}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--trace"])
+            .args(["--vram", "48", "--vram-experts", "8", "--experts-file", "none", "--prompt-file", &file_s])
+            .args(["--max-tokens", &tokens.to_string()])
+            .args(extra)
+            .arg("--trace-out")
+            .arg(&out_file),
+    )
+    .wait();
+    let _ = std::fs::remove_file(&file);
+    assert!(out.status.success(), "lemur {extra:?} exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&out_file);
+    (v, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// INTEGRATION — a person gives the 30B on one card a 16k-token document and the answer starts
+/// within a minute: the prompt is read in chunks, each chosen expert once per chunk for every row
+/// that chose it, and a shorter prompt's answer is the one a token-by-token read gives.
+#[test]
+fn a_person_gives_the_30b_a_long_document_and_it_is_read_in_chunks() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let n = |v: &serde_json::Value, k: &str| v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"));
+    let (one, one_text) = prompt_run(&prompt_of(40), &["--prompt-chunk", "1"], 32, "by-token");
+    let (chunked, chunked_text) = prompt_run(&prompt_of(40), &[], 32, "chunked");
+    assert_eq!(chunked_text, one_text, "the chunked prompt's answer differs from the token-by-token one");
+    let (long, _) = prompt_run(&prompt_of(730), &[], 4, "long");
+    let tokens = n(&long, "/tokens/prompt");
+    assert!(tokens >= 15000.0, "the long prompt is {tokens} tokens; the story is about 16k");
+    let (slow, fast, rate) = (n(&one, "/tokens/prompt_tokens_per_s"), n(&chunked, "/tokens/prompt_tokens_per_s"), n(&long, "/tokens/prompt_tokens_per_s"));
+    let first = n(&long, "/timing/first_token_s");
+    println!("MoE prompt — {} tokens token by token {slow:.1} tok/s, in chunks {fast:.1} · {tokens} tokens in chunks {rate:.1} tok/s, first token at {first:.1} s", n(&one, "/tokens/prompt"));
+    // llama.cpp reads a 16k prompt at ~650 tok/s on this card; a minute to the first token is 270.
+    assert!(rate >= 270.0, "a {tokens}-token prompt read at {rate:.1} tok/s, its first token at {first:.1} s");
+}

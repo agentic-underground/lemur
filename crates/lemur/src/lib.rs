@@ -39,6 +39,10 @@ pub struct Model {
 /// How many prompt tokens a run reads at once unless told otherwise.
 pub const DEFAULT_PROMPT_CHUNK: u32 = 64;
 
+/// The fewest prompt tokens a MoE model in VRAM reads at once: each chunk copies the experts the
+/// cache does not hold to the card once, so a chunk must be long enough to pay for the copies.
+pub const MOE_PROMPT_CHUNK: usize = 1024;
+
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
     pub fn open(path: &Path) -> Result<Model, String> {
@@ -225,9 +229,10 @@ impl Model {
             // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
             let logits = self.net.prefill(&self.map, &mut s, prompt_ids, self.prompt_chunk)?;
             next = qwen3::argmax_on(&logits, threads::active_team());
-        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty()) {
+        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
-            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.prompt_chunk)?;
+            let chunk = if self.net.moe_layers().is_empty() { self.prompt_chunk } else { self.prompt_chunk.max(MOE_PROMPT_CHUNK) };
+            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, chunk)?;
         } else {
             for &t in prompt_ids {
                 next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;

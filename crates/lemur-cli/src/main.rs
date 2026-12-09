@@ -114,8 +114,10 @@ struct RunArgs {
     #[arg(long)]
     kv_f16: bool,
     /// How many prompt tokens a run reads at once, each layer's weights read once per chunk: on the
-    /// CPU, or with a dense model wholly in VRAM; 1 reads them one at a time. The answer is the same
-    /// at every size.
+    /// CPU, or with every layer and the head in VRAM; 1 reads them one at a time. A MoE model in VRAM
+    /// reads at least 1024 at once. The answer is the same at every size, but for a MoE model's: a
+    /// chunk runs every chosen expert on the card, where a token at a time runs those the card does
+    /// not hold on the CPU, so its numbers can differ in their last bits.
     #[arg(long, default_value_t = lemur::DEFAULT_PROMPT_CHUNK, value_parser = clap::value_parser!(u32).range(1..))]
     prompt_chunk: u32,
     /// Witness the run with lemur-trace and print its report on stderr.
@@ -133,6 +135,11 @@ struct RunArgs {
 }
 
 fn main() -> ExitCode {
+    // CUDA numbers cards fastest first, nvidia-smi by PCI bus: one order, so a card's free memory
+    // is read off the card the run opens.
+    if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
+        std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    }
     match Cli::parse().cmd {
         Cmd::Run(mut args) => {
             if let Some(f) = &args.prompt_file {
@@ -174,7 +181,7 @@ fn main() -> ExitCode {
 }
 
 /// The placement a run uses, and the placement file it came from: its flags; else the placement file
-/// named, or the one beside the model; else CPU only.
+/// named, or the one beside the model; else what fits the card's free memory now; else CPU only.
 fn placement(a: &RunArgs) -> Result<(tune::Placement, Option<PathBuf>), String> {
     let cpu = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
     if a.vram.is_some() || a.ssd.is_some() {
@@ -186,8 +193,32 @@ fn placement(a: &RunArgs) -> Result<(tune::Placement, Option<PathBuf>), String> 
     };
     match file {
         Some(p) => Ok((tune::read_winner(&p)?, Some(p))),
-        None => Ok((cpu, None)),
+        None => Ok((fitted(a).unwrap_or(cpu), None)),
     }
+}
+
+/// What fits the run's card now ([`tune::fit_to_card`]): its layers, head and experts beside the KV
+/// cache its prompt and `--max-tokens` grow; None without a card or a model to measure.
+fn fitted(a: &RunArgs) -> Option<tune::Placement> {
+    let (device, free_mib) = tune::card_free_mib()?;
+    let m = lemur::Model::open(&resolve(&a.model).ok()?).ok()?;
+    let mib = |b: usize| b as f64 / f64::from(1u32 << 20);
+    let (layers, head) = m.net.vram_bytes();
+    let experts: u64 = m.expert_ranges().map_or(0, |(_, l)| l.iter().flatten().flatten().map(|(a, b)| b - a).sum());
+    let c = &m.net.cfg;
+    let demand = tune::Demand {
+        layer_mib: layers.into_iter().map(mib).collect(),
+        head_mib: mib(head),
+        experts_mib: experts as f64 / f64::from(1u32 << 20),
+        kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim),
+    };
+    let positions = prompt_ids(&m, a).len() + a.max_tokens;
+    let p = tune::fit_to_card(free_mib, &demand, positions);
+    eprintln!(
+        "lemur: fitted {} of {} layers + {} GiB experts to {free_mib:.0} MiB free on card {device}, for {positions} positions of context — no placement file; `lemur tune` measures the fastest",
+        p.vram, c.n_layer, p.experts_gib
+    );
+    Some(p)
 }
 
 /// The expert budget a run uses, in GiB: the flag's, else its placement's.

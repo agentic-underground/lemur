@@ -248,6 +248,23 @@ impl Qwen3 {
     }
 
     /// Every MoE layer's expert stacks, layer by layer: what a placement of experts chooses among.
+    /// The weight bytes each layer puts in VRAM — attention, its norms, and a dense layer's FFN or a
+    /// MoE layer's router; a MoE layer's experts are cached apart — and the head's.
+    pub fn vram_bytes(&self) -> (Vec<usize>, usize) {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                let ffn = match &l.ffn {
+                    Ffn::Dense { gate, up, down } => gate.bytes() + up.bytes() + down.bytes(),
+                    Ffn::Moe(m) => m.router.bytes(),
+                };
+                [l.attn_norm, l.q, l.k, l.v, l.o, l.q_norm, l.k_norm, l.ffn_norm].iter().map(Mat::bytes).sum::<usize>() + ffn
+            })
+            .collect();
+        (layers, self.out_norm.bytes() + self.lm_head.bytes())
+    }
+
     pub fn moe_layers(&self) -> Vec<&Moe> {
         self.layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m) } else { None }).collect()
     }
@@ -379,7 +396,7 @@ impl Qwen3 {
             for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
                 quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
             }
-            next = gpu.prefill(&xs, s.pos, part.len())?;
+            next = gpu.prefill(&xs, s.pos, part.len(), self, file)?;
             s.pos += part.len();
         }
         Ok(next)
