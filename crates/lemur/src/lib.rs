@@ -271,6 +271,12 @@ impl Model {
         self.kv = kv;
     }
 
+    /// The opt-in fast prompt, which CHANGES THE TEXT (`gpu::Gpu::fast_prompt`): call after placing
+    /// the model. True when it took: a dense model wholly in VRAM, on a card with int8 tensor cores.
+    pub fn fast_prompt(&mut self) -> Result<bool, String> {
+        self.gpu.as_mut().map_or(Ok(false), |g| g.fast_prompt())
+    }
+
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in
     /// VRAM. The answer is the same at every `n`.
     pub fn set_prompt_chunk(&mut self, n: usize) {

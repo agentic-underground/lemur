@@ -116,6 +116,13 @@ struct RunArgs {
     /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
     kv_f32: bool,
+    /// Read the prompt faster on the card, AND CHANGE THE TEXT: a dense model wholly in VRAM, on a card
+    /// with int8 tensor cores, multiplies the prompt's matrices in int8 with one scale per weight row
+    /// and one per token, instead of the exact default's scale per 32 values. The answer can differ
+    /// from the default's and from the CPU's; decode is unchanged. Off by default. Elsewhere it says
+    /// so and does nothing. About 0.45 GB more VRAM on Qwen3-0.6B.
+    #[arg(long)]
+    fast_prompt: bool,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -187,7 +194,7 @@ fn main() -> ExitCode {
             let (place, from) = chosen.unwrap_or_else(|| (opened.as_ref().and_then(|m| fitted(&args, m)).unwrap_or(CPU_ONLY), None));
             if args.trace {
                 // A flag that changes what runs makes it another placement than the file's row.
-                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32);
+                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32 && !args.fast_prompt);
                 traced(&args, place, learns.as_deref(), opened.as_ref())
             } else {
                 drop(opened);
@@ -483,6 +490,16 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     if a.kv_f32 {
         model.set_kv(lemur::qwen3::KvType::F32);
     }
+    if a.fast_prompt {
+        match model.fast_prompt() {
+            Ok(true) => eprintln!("lemur: --fast-prompt is on: the prompt multiplies in int8 per row and per token, and the text can differ from the default's"),
+            Ok(false) => eprintln!("lemur: --fast-prompt does nothing here: it needs a dense model wholly in VRAM on a card with int8 tensor cores"),
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return ExitCode::from(EXIT_NO_VRAM);
+            }
+        }
+    }
     model.set_prompt_chunk(a.prompt_chunk as usize);
     match a.experts_file.as_deref() {
         Some("none") => model.set_experts_file(None),
@@ -604,6 +621,9 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     }
     if a.kv_f32 {
         cmd.arg("--kv-f32");
+    }
+    if a.fast_prompt {
+        cmd.arg("--fast-prompt");
     }
     cmd.args(["--prompt-chunk", &a.prompt_chunk.to_string()]);
     if let Some(c) = a.ctx {

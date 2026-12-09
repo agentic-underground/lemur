@@ -963,7 +963,10 @@ extern "C" __global__ void quant_q8(const float* x, signed char* q, float* d, in
 #define MS 36
 #define KB 4
 // The tile of rows row0.. and columns b0.. of one launch: every launch shape runs this, so a tile's
-// bits do not depend on which launch it was in.
+// bits do not depend on which launch it was in. FAST is the opt-in fast prompt's arithmetic, which
+// changes the numbers: w is q8_rows' int8 rows then one f32 scale a row, xq and xd q8_tokens' int8
+// tokens and one scale a token, and each output is its whole int32 sum times the two scales.
+template <bool FAST>
 __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B, int row0, int b0) {
     __shared__ __align__(16) int as_[2][64 * MS];
     __shared__ __align__(16) int bs_[2][64 * MS];
@@ -988,7 +991,7 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
             rb[j] = (k && b0 + r < B) ? *(const int4*)(xq + (size_t)(b0 + r) * cols + kb * 32 + (c & 1) * 16) : make_int4(0, 0, 0, 0);
         }
         #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < 2 && !FAST; j++) {
             int i = t + 128 * j, r = i >> 2, kb = st * KB + (i & 3);
             float x = 0.0f, v = 0.0f;
             if (kb < nblk && row0 + r < rows) asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(d[(size_t)(row0 + r) * nblk + kb]));
@@ -1005,18 +1008,19 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
             *(int4*)&bs_[buf][r * MS + c * 4] = rb[j];
         }
         #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < 2 && !FAST; j++) {
             dw[buf][t + 128 * j] = sa[j];
             dx[buf][t + 128 * j] = sb[j];
         }
     };
     float acc[2][4][4];
+    int ci[2][4][4];
     #pragma unroll
     for (int i = 0; i < 2; i++)
         #pragma unroll
         for (int j = 0; j < 4; j++)
             #pragma unroll
-            for (int r = 0; r < 4; r++) acc[i][j][r] = 0.0f;
+            for (int r = 0; r < 4; r++) acc[i][j][r] = 0.0f, ci[i][j][r] = 0;
     load(0);
     store(0);
     __syncthreads();
@@ -1037,6 +1041,12 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
                 for (int ni = 0; ni < 4; ni++) {
                     int cb = wn * 32 + ni * 8;
                     int bb0 = Bs[(cb + g) * MS + kk * 8 + tq], bb1 = Bs[(cb + g) * MS + kk * 8 + 4 + tq];
+                    if (FAST) {
+                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+r"(ci[mi][ni][0]), "+r"(ci[mi][ni][1]), "+r"(ci[mi][ni][2]), "+r"(ci[mi][ni][3])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bb0), "r"(bb1));
+                        continue;
+                    }
                     int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
                     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                         : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
@@ -1052,12 +1062,21 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
         if (st + 1 < nst) store(buf ^ 1);
         __syncthreads();
     }
+    const float* ws = (const float*)(w + (size_t)rows * cols);
     #pragma unroll
     for (int mi = 0; mi < 2; mi++) {
         int r0 = row0 + wm * 32 + mi * 16 + g, r1 = r0 + 8;
         #pragma unroll
         for (int ni = 0; ni < 4; ni++) {
             int cc = b0 + wn * 32 + ni * 8 + 2 * tq;
+            if (FAST) {
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    int r = k < 2 ? r0 : r1, c = cc + (k & 1);
+                    if (r < rows && c < B) y[(size_t)c * rows + r] = (float)ci[mi][ni][k] * ws[r] * xd[c];
+                }
+                continue;
+            }
             if (r0 < rows) {
                 if (cc < B) y[(size_t)cc * rows + r0] = acc[mi][ni][0];
                 if (cc + 1 < B) y[(size_t)(cc + 1) * rows + r0] = acc[mi][ni][1];
@@ -1073,16 +1092,70 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
 // Column tiles along x, row tiles along y: blocks are scheduled x first, so the blocks that read
 // one 64-row slice of W run together and all but the first find it in L2.
 extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
-    q8_mma_tile(w, xq, xd, y, rows, cols, B, blockIdx.y * 64, blockIdx.x * 64);
+    q8_mma_tile<false>(w, xq, xd, y, rows, cols, B, blockIdx.y * 64, blockIdx.x * 64);
 }
 
 // Up to three matrices of the same input in one launch (q, k and v; gate and up): their row tiles
 // one after another along x, each written to its own y. A matrix of 0 rows has no tiles.
 extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm3(const unsigned char* w0, float* y0, int r0, const unsigned char* w1, float* y1, int r1, const unsigned char* w2, float* y2, int r2, const signed char* xq, const float* xd, int cols, int B) {
     int t = blockIdx.y, t0 = (r0 + 63) / 64, t1 = (r1 + 63) / 64;
-    if (t < t0) q8_mma_tile(w0, xq, xd, y0, r0, cols, B, t * 64, blockIdx.x * 64);
-    else if (t < t0 + t1) q8_mma_tile(w1, xq, xd, y1, r1, cols, B, (t - t0) * 64, blockIdx.x * 64);
-    else q8_mma_tile(w2, xq, xd, y2, r2, cols, B, (t - t0 - t1) * 64, blockIdx.x * 64);
+    if (t < t0) q8_mma_tile<false>(w0, xq, xd, y0, r0, cols, B, t * 64, blockIdx.x * 64);
+    else if (t < t0 + t1) q8_mma_tile<false>(w1, xq, xd, y1, r1, cols, B, (t - t0) * 64, blockIdx.x * 64);
+    else q8_mma_tile<false>(w2, xq, xd, y2, r2, cols, B, (t - t0 - t1) * 64, blockIdx.x * 64);
+}
+
+// The opt-in fast prompt: q8_mma_gemm and q8_mma_gemm3 over q8_rows' weights and q8_tokens' tokens.
+extern "C" __global__ void __launch_bounds__(128) q8_fast_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
+    q8_mma_tile<true>(w, xq, xd, y, rows, cols, B, blockIdx.y * 64, blockIdx.x * 64);
+}
+
+extern "C" __global__ void __launch_bounds__(128) q8_fast_gemm3(const unsigned char* w0, float* y0, int r0, const unsigned char* w1, float* y1, int r1, const unsigned char* w2, float* y2, int r2, const signed char* xq, const float* xd, int cols, int B) {
+    int t = blockIdx.y, t0 = (r0 + 63) / 64, t1 = (r1 + 63) / 64;
+    if (t < t0) q8_mma_tile<true>(w0, xq, xd, y0, r0, cols, B, t * 64, blockIdx.x * 64);
+    else if (t < t0 + t1) q8_mma_tile<true>(w1, xq, xd, y1, r1, cols, B, (t - t0) * 64, blockIdx.x * 64);
+    else q8_mma_tile<true>(w2, xq, xd, y2, r2, cols, B, (t - t0 - t1) * 64, blockIdx.x * 64);
+}
+
+// One block a row: n int8 values, value i scaled by scale(i / 32), rounded again to int8 with one
+// scale for the whole row, amax / 127, nearest even, into out and *s. blockDim a multiple of 32.
+template <typename S>
+__device__ __forceinline__ void round_row(const signed char* q, S scale, signed char* out, float* s, int n) {
+    __shared__ float red[32];
+    float a = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) a = fmaxf(a, fabsf((float)q[i] * scale(i / 32)));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = a;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        a = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        if (threadIdx.x == 0) red[0] = a;
+    }
+    __syncthreads();
+    float sc = red[0] / 127.0f, inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = (signed char)__float2int_rn((float)q[i] * scale(i / 32) * inv);
+    if (threadIdx.x == 0) *s = sc;
+}
+
+// The fast prompt's weights, once at placement: each row of a split Q8_0 matrix (rows x cols) rounded
+// again with one scale for the row. out holds rows*cols int8, then rows f32 scales.
+extern "C" __global__ void q8_rows(const unsigned char* w, unsigned char* out, int rows, int cols) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols) + (size_t)r * (cols / 32);
+    auto scale = [&](int k) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(d[k])); return f; };
+    round_row((const signed char*)w + (size_t)r * cols, scale, (signed char*)out + (size_t)r * cols, (float*)(out + (size_t)rows * cols) + r, cols);
+}
+
+// The fast prompt's tokens: each token's int8 values with a scale per 32 (quant_q8's) rounded again
+// with one scale for the token, into tq and t[token]. One block a token.
+extern "C" __global__ void q8_tokens(const unsigned char* xq, const float* xd, unsigned char* tq, float* t, int cols) {
+    int r = blockIdx.x;
+    const float* d = xd + (size_t)r * (cols / 32);
+    auto scale = [&](int k) { return d[k]; };
+    round_row((const signed char*)xq + (size_t)r * cols, scale, (signed char*)tq + (size_t)r * cols, t + r, cols);
 }
 
 // Two f32 to one f16 pair, lo in the low half: the order an mma fragment holds neighbouring columns in.
@@ -1233,7 +1306,7 @@ fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, Stri
     } else {
         stream.clone_htod(raw).map_err(e("copy weights"))?
     };
-    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32 })
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, fast: None })
 }
 
 /// A Q8_0 matrix's GGUF blocks (an f16 scale then 32 quants, 34 bytes) split into the layout the
@@ -1286,12 +1359,17 @@ struct DevMat {
     cols: i32,
     /// F32 rows; otherwise Q8_0 blocks.
     f32: bool,
+    /// With the opt-in fast prompt, `q8_rows`' copy of a Q8_0 matrix: int8 rows, then a scale a row.
+    fast: Option<CudaSlice<u8>>,
 }
 
-/// A chunk's activations rounded to Q8_0 for the int8 GEMM: 32 values a block, one scale.
+/// A chunk's activations rounded to Q8_0 for the int8 GEMM: 32 values a block, one scale. With the
+/// fast prompt, also each token rounded again with one scale (`q8_tokens`): tq and t.
 struct Q8x {
     q: CudaSlice<u8>,
     d: CudaSlice<f32>,
+    tq: CudaSlice<u8>,
+    t: CudaSlice<f32>,
 }
 
 enum DevFfn {
@@ -1335,6 +1413,11 @@ struct Kernels {
     mma: Option<CudaFunction>,
     /// The same GEMM over up to three matrices of one input in one launch.
     mma3: Option<CudaFunction>,
+    /// The opt-in fast prompt's GEMMs, and the rounding of its weight rows and tokens.
+    fast: Option<CudaFunction>,
+    fast3: Option<CudaFunction>,
+    fast_rows: Option<CudaFunction>,
+    fast_tokens: Option<CudaFunction>,
     /// A prompt's attention over an f16 cache on tensor cores, on a card with mma over f16.
     attn_mma: Option<CudaFunction>,
     f32_matvec: CudaFunction,
@@ -1845,6 +1928,53 @@ fn yarn_args(y: Option<&crate::qwen3::Yarn>) -> (f32, f32, f32, f32) {
 }
 
 impl Gpu {
+    /// The opt-in fast prompt, which CHANGES THE TEXT: from now on a prompt chunk's matrices multiply
+    /// as int8 with one scale per weight row and one per token, summed in int32 over the whole row,
+    /// instead of the exact default's per-32 blocks. Each layer's Q8_0 matrices get a rounded copy on
+    /// the card, about as many bytes again as their quants. Decode is unchanged. Whether it took: only
+    /// a dense model on a card with mma over s8 has the int8 prompt to make fast.
+    pub fn fast_prompt(&mut self) -> Result<bool, String> {
+        let Some(rows_f) = self.f.fast_rows.as_ref().filter(|_| self.int8_prompt() && self.can_prefill()) else {
+            return Ok(false);
+        };
+        for l in &mut self.layers {
+            let mut ms = vec![&mut l.q, &mut l.k, &mut l.v, &mut l.o];
+            if let DevFfn::Dense { gate, up, down } = &mut l.ffn {
+                ms.extend([gate, up, down]);
+            }
+            for m in ms.into_iter().filter(|m| !m.f32) {
+                let (rows, cols) = (m.rows as usize, m.cols as usize);
+                let mut out = self.stream.alloc_zeros::<u8>(rows * cols + 4 * rows).map_err(e("alloc fast weights"))?;
+                let cfg = LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                let mut lb = self.stream.launch_builder(rows_f);
+                lb.arg(&m.w).arg(&mut out).arg(&m.rows).arg(&m.cols);
+                // SAFETY: w holds rows*cols/32 Q8_0 blocks split (cols a multiple of 32); out holds
+                // rows*cols bytes and rows f32 after them.
+                unsafe { lb.launch(cfg) }.map_err(e("q8_rows"))?;
+                self.placed_bytes += (rows * cols + 4 * rows) as u64;
+                m.fast = Some(out);
+            }
+        }
+        self.stream.synchronize().map_err(e("sync"))?;
+        Ok(true)
+    }
+
+    /// qx's `b` tokens of `cols` int8 values, a scale per 32, rounded again with one scale a token
+    /// into qx.tq and qx.t, for the fast prompt's GEMM.
+    fn round_tokens(&self, b: usize, cols: usize, qx: &mut Q8x) -> Result<(), String> {
+        let f = self.f.fast_tokens.as_ref().ok_or("GPU: no fast prompt on this card")?;
+        if qx.tq.len() < b * cols || qx.t.len() < b {
+            return Err(format!("GPU: fast prompt scratch holds {} values, a {b}-token matmul needs {}", qx.tq.len(), b * cols));
+        }
+        let ci = cols as i32;
+        let cfg = LaunchConfig { grid_dim: (b as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(f);
+        l.arg(&qx.q).arg(&qx.d).arg(&mut qx.tq).arg(&mut qx.t).arg(&ci);
+        // SAFETY: qx holds b*cols int8 and b*cols/32 scales (q8_scratch, checked by every caller
+        // first); tq b*cols bytes and t b floats, checked above.
+        unsafe { l.launch(cfg) }.map_err(e("q8_tokens")).map(|_| ())
+    }
+
     /// The rope the card computes from the next token on: YaRN, or none.
     pub fn set_yarn(&mut self, y: Option<crate::qwen3::Yarn>) {
         self.cfg.yarn = y;
@@ -1886,6 +2016,10 @@ impl Gpu {
             quant: km("quant_q8")?,
             mma: km("q8_mma_gemm")?,
             mma3: km("q8_mma_gemm3")?,
+            fast: km("q8_fast_gemm")?,
+            fast3: km("q8_fast_gemm3")?,
+            fast_rows: km("q8_rows")?,
+            fast_tokens: km("q8_tokens")?,
             attn_mma: km("attn_mma_h")?,
             f32_matvec: k("f32_matvec")?,
             rmsnorm: k("rmsnorm")?,
@@ -2248,17 +2382,30 @@ impl Gpu {
         let (bi, zero) = (b as i32, 0i32);
         let cfg = LaunchConfig { grid_dim: mma_grid(tiles, b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let two = ms.len() == 2;
-        let mut l = self.stream.launch_builder(mma3);
+        // The opt-in fast prompt: its weight copies, and the tokens rounded again.
+        let fast = match &self.f.fast3 {
+            Some(f) if ms.iter().all(|(m, _)| m.fast.is_some()) => Some(f),
+            _ => None,
+        };
+        if fast.is_some() {
+            self.round_tokens(b, cols as usize, qx)?;
+        }
+        let (kernel, xq, xd) = match fast {
+            Some(f) => (f, &qx.tq, &qx.t),
+            None => (mma3, &qx.q, &qx.d),
+        };
+        let mut l = self.stream.launch_builder(kernel);
         for (m, y) in ms.iter_mut() {
-            l.arg(&m.w).arg(&mut **y).arg(&m.rows);
+            l.arg(m.fast.as_ref().filter(|_| fast.is_some()).unwrap_or(&m.w)).arg(&mut **y).arg(&m.rows);
         }
         if two {
             // A third group of no rows: it has no tiles, so nothing reads or writes these.
-            l.arg(&qx.q).arg(&qx.d).arg(&zero);
+            l.arg(xq).arg(xd).arg(&zero);
         }
-        l.arg(&qx.q).arg(&qx.d).arg(&cols).arg(&bi);
-        // SAFETY: each w holds its rows*cols/32 Q8_0 blocks and each y b*rows floats; every matrix has
-        // `cols` columns; qx holds b*cols int8 and b*cols/32 scales, checked above.
+        l.arg(xq).arg(xd).arg(&cols).arg(&bi);
+        // SAFETY: each w holds its rows*cols/32 Q8_0 blocks (fast: q8_rows' rows*cols int8 and rows
+        // f32) and each y b*rows floats; every matrix has `cols` columns; qx holds b*cols int8 and
+        // b*cols/32 scales, checked above (fast: tq b*cols and t b, checked by round_tokens).
         unsafe { l.launch(cfg) }.map_err(e("q8_mma_gemm3")).map(|_| ())
     }
 
@@ -2292,6 +2439,15 @@ impl Gpu {
                     self.round_q8(x, b, m.cols as usize, qx)?;
                 }
                 let cfg = LaunchConfig { grid_dim: mma_grid((m.rows as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                // The opt-in fast prompt: its weight copy, and the tokens rounded again.
+                if let (Some(f), Some(w)) = (&self.f.fast, &m.fast) {
+                    self.round_tokens(b, m.cols as usize, qx)?;
+                    let mut l = self.stream.launch_builder(f);
+                    l.arg(w).arg(&qx.tq).arg(&qx.t).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
+                    // SAFETY: w holds q8_rows' rows*cols int8 and rows f32; tq b*cols int8 and t b
+                    // floats, checked by round_tokens; y has b*rows floats.
+                    return unsafe { l.launch(cfg) }.map_err(e("q8_fast_gemm")).map(|_| ());
+                }
                 let mut l = self.stream.launch_builder(mma);
                 l.arg(&m.w).arg(&qx.q).arg(&qx.d).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
                 // SAFETY: w holds rows*cols/32 Q8_0 blocks; qx holds b*cols int8 and b*cols/32
@@ -2425,7 +2581,14 @@ impl Gpu {
         let (mut h, mut q, mut k, mut v, mut att) = (z(n.h)?, z(n.q)?, z(n.kv)?, z(n.kv)?, z(n.q)?);
         let (mut g, mut u) = (z(n.ff)?, z(n.ff)?);
         let mut part = z(n.part)?;
-        let mut qx = Q8x { q: self.stream.alloc_zeros::<u8>(n.q8.max(1)).map_err(e("alloc chunk"))?, d: z((n.q8 / 32).max(1))? };
+        let fast = self.layers.iter().any(|l| l.q.fast.is_some());
+        let (tq, tn) = if fast { (n.q8.max(1), b) } else { (1, 1) };
+        let mut qx = Q8x {
+            q: self.stream.alloc_zeros::<u8>(n.q8.max(1)).map_err(e("alloc chunk"))?,
+            d: z((n.q8 / 32).max(1))?,
+            tq: self.stream.alloc_zeros::<u8>(tq).map_err(e("alloc chunk"))?,
+            t: z(tn)?,
+        };
         let ne = self.experts;
         let (mut sc, mut moe, mut hg, mut ey) = (z(n.scores)?, z(n.moe)?, z(n.moe)?, z(n.moe)?);
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
@@ -3026,6 +3189,118 @@ mod tests {
         let got_q: Vec<i8> = got_q.iter().map(|&v| v as i8).collect();
         assert_eq!(got_q, want_q, "the activations rounded to int8");
         assert!(got_d.iter().zip(&want_d).all(|(a, b)| a.to_bits() == b.to_bits()), "the activations' scales");
+        let bad = got_y.iter().zip(&want_y).position(|(a, b)| a.to_bits() != b.to_bits());
+        assert!(bad.is_none(), "y[{}] = {} on the card, {} by the reference", bad.unwrap_or(0), got_y[bad.unwrap_or(0)], want_y[bad.unwrap_or(0)]);
+    }
+
+    /// `v` rounded again to int8 with one scale for all of it, amax / 127, nearest even.
+    fn round_whole(v: &[f32]) -> (Vec<i8>, f32) {
+        let s = v.iter().fold(0f32, |m, a| m.max(a.abs())) / 127.0;
+        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+        (v.iter().map(|a| (a * inv).round_ties_even() as i8).collect(), s)
+    }
+
+    /// The fast prompt's GEMM on the CPU: every weight row and every token's int8 values (each value
+    /// its own Q8_0 block's int8 times that block's scale) rounded again with one scale for the whole
+    /// row or token, the products summed exactly as integers over all of cols, then
+    /// `sum * s_row * s_token`.
+    fn fast_reference(q: &[i8], dw: &[f32], xq: &[i8], xd: &[f32], rows: usize, cols: usize, b: usize) -> (Vec<i8>, Vec<f32>, Vec<i8>, Vec<f32>, Vec<f32>) {
+        let nblk = cols / 32;
+        let whole = |q: &[i8], d: &[f32], n: usize| -> (Vec<i8>, Vec<f32>) {
+            let (mut out, mut s) = (Vec::new(), Vec::new());
+            for r in 0..n {
+                let v: Vec<f32> = (0..cols).map(|i| q[r * cols + i] as f32 * d[r * nblk + i / 32]).collect();
+                let (rq, rs) = round_whole(&v);
+                out.extend(rq);
+                s.push(rs);
+            }
+            (out, s)
+        };
+        let (wq, ws) = whole(q, dw, rows);
+        let (tq, ts) = whole(xq, xd, b);
+        let mut y = vec![0f32; b * rows];
+        for c in 0..b {
+            for r in 0..rows {
+                let sum: i32 = (0..cols).map(|i| wq[r * cols + i] as i32 * tq[c * cols + i] as i32).sum();
+                y[c * rows + r] = sum as f32 * ws[r] * ts[c];
+            }
+        }
+        (wq, ws, tq, ts, y)
+    }
+
+    #[test]
+    fn the_fast_gemm_rounds_each_weight_row_and_each_token_once_and_sums_them_as_the_cpu_reference_does() {
+        use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        // Two row tiles, three blocks a row, 70 tokens: one full column tile and a ragged one. Row 5's
+        // scales and token 3's values are all zero: a zero scale rounds to zeros, not to NaN.
+        let (rows, cols, b) = (128usize, 96usize, 70usize);
+        let nblk = cols / 32;
+        let mut seed = 0x5eed_fa57_0bad_cafeu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let q: Vec<i8> = (0..rows * cols).map(|_| (rnd() % 255) as i8).collect();
+        let mut dh: Vec<half::f16> = (0..rows * nblk).map(|_| half::f16::from_f32(0.001 + (rnd() % 1000) as f32 * 1e-5)).collect();
+        dh[5 * nblk..6 * nblk].fill(half::f16::ZERO);
+        let mut x: Vec<f32> = (0..b * cols).map(|_| (rnd() % 20001) as f32 / 1000.0 - 10.0).collect();
+        x[3 * cols..4 * cols].fill(0.0);
+        let mut raw = Vec::new();
+        for r in 0..rows {
+            for k in 0..nblk {
+                raw.extend(dh[r * nblk + k].to_le_bytes());
+                raw.extend(q[r * cols + k * 32..r * cols + k * 32 + 32].iter().map(|&v| v as u8));
+            }
+        }
+        let dw: Vec<f32> = dh.iter().map(|h| h.to_f32()).collect();
+        let (xq, xd, _) = q8_q8_reference(&q, &dw, &x, rows, cols, b);
+        let (want_wq, want_ws, want_tq, want_ts, want_y) = fast_reference(&q, &dw, &xq, &xd, rows, cols, b);
+
+        let stream = ctx.new_stream().unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let (rows_f, tokens_f, fast) = (
+            module.load_function("q8_rows").unwrap(),
+            module.load_function("q8_tokens").unwrap(),
+            module.load_function("q8_fast_gemm").unwrap(),
+        );
+        let w = stream.clone_htod(&split_q8_0(&raw, cols)).unwrap();
+        let mut wf = stream.alloc_zeros::<u8>(rows * cols + 4 * rows).unwrap();
+        let xqs = stream.clone_htod(&xq.iter().map(|&v| v as u8).collect::<Vec<u8>>()).unwrap();
+        let xds = stream.clone_htod(&xd).unwrap();
+        let mut tq = stream.alloc_zeros::<u8>(b * cols).unwrap();
+        let mut ts = stream.alloc_zeros::<f32>(b).unwrap();
+        let mut y = stream.alloc_zeros::<f32>(b * rows).unwrap();
+        let (ri, ci, bi) = (rows as i32, cols as i32, b as i32);
+        let mut l = stream.launch_builder(&rows_f);
+        l.arg(&w).arg(&mut wf).arg(&ri).arg(&ci);
+        // SAFETY: w holds rows*cols/32 Q8_0 blocks split; wf rows*cols bytes and rows f32.
+        unsafe { l.launch(LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let mut l = stream.launch_builder(&tokens_f);
+        l.arg(&xqs).arg(&xds).arg(&mut tq).arg(&mut ts).arg(&ci);
+        // SAFETY: xqs holds b*cols int8 and xds b*cols/32 scales; tq b*cols bytes; ts b floats.
+        unsafe { l.launch(LaunchConfig { grid_dim: (b as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let mut l = stream.launch_builder(&fast);
+        l.arg(&wf).arg(&tq).arg(&ts).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
+        // SAFETY: wf as above; tq, ts as above; y b*rows floats.
+        unsafe { l.launch(LaunchConfig { grid_dim: super::mma_grid((rows as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let wf = stream.clone_dtoh(&wf).unwrap();
+        let got_wq: Vec<i8> = wf[..rows * cols].iter().map(|&v| v as i8).collect();
+        let got_ws: Vec<f32> = wf[rows * cols..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let got_tq: Vec<i8> = stream.clone_dtoh(&tq).unwrap().iter().map(|&v| v as i8).collect();
+        let (got_ts, got_y) = (stream.clone_dtoh(&ts).unwrap(), stream.clone_dtoh(&y).unwrap());
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        assert_eq!(got_wq, want_wq, "the weights rounded again per row");
+        assert!(same(&got_ws, &want_ws), "the weight rows' scales");
+        assert_eq!(got_tq, want_tq, "the tokens rounded again per token");
+        assert!(same(&got_ts, &want_ts), "the tokens' scales");
         let bad = got_y.iter().zip(&want_y).position(|(a, b)| a.to_bits() != b.to_bits());
         assert!(bad.is_none(), "y[{}] = {} on the card, {} by the reference", bad.unwrap_or(0), got_y[bad.unwrap_or(0)], want_y[bad.unwrap_or(0)]);
     }

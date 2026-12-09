@@ -532,7 +532,10 @@ context less the 256 tokens to generate and the chat template. `bench-press` is 
 The race above at lemur `d74cdae`, timed on two clocks. **Cold** is launch → first token: the
 process is spawned and the clock stops at the first generated token, load included. It is what a
 one-shot command waits. **Warm** is ready → first token: the model is loaded and the clock starts
-when the prompt is sent. It is what a running server waits. Cold is load time plus warm.
+when the prompt is sent. Cold is load time plus warm. The two clocks mean different things for the
+two runtimes. llama.cpp's warm is what its running `llama-server` waits for each request. lemur has
+no server mode: every lemur run is one command that loads the model and then answers. lemur's warm
+is the part of that run after its load, not a wait a lemur user can have on its own.
 
 lemur runs three ways, all at `d74cdae`:
 
@@ -570,17 +573,21 @@ and rose to as much as 4.0 within it.
 | 3840 | lemur, after learning (runs 2 and 3) | **7.88 · 7.48 s** | **4.86 · 4.71 s** | 75.5 · 75.0 | | 23,522 MiB |
 | 3840 | llama.cpp (`aa16847`) | 10.25 s | 8.01 s | 29.2 | 10.25 · 10.28 · 10.25 and 8.02 · 8.01 · 8.00 | 10,830 MiB |
 
-**From launch, a fresh install of lemur reaches the first token sooner than llama.cpp at every
-length: 1.15× at 240 tokens, 1.07× at 1008 and 1.24× at 3840. From ready, llama.cpp is sooner at
-240 and 1008 tokens, 1.77× and 1.47×, and lemur is 1.04× sooner at 3840. lemur decodes 2.5–2.6×
-faster at every length.** Ratios are of the medians.
+**What a lemur user waits is the cold clock. From launch, a fresh install of lemur reaches the first
+token sooner than llama.cpp at every length: 1.15× at 240 tokens, 1.07× at 1008 and 1.24× at
+3840. lemur decodes 2.5–2.6× faster at every length.** Ratios are of the medians. From ready,
+llama.cpp's running server is sooner than the prompt part of a fresh lemur run at 240 and 1008
+tokens, 1.77× and 1.47×, and lemur is 1.04× sooner at 3840.
 
-**After learning, a running lemur reaches the first token 1.5–1.9× sooner than llama.cpp at every
-length. A one-shot command is not faster at 240 tokens: it is slower.** A learned run loads its
-counted experts first, so its load takes 2.55–3.02 s against a fresh run's 0.55–0.58 s. At 240
-tokens that costs more than the shorter prompt saves: cold 3.37 and 3.64 s against a fresh
-install's 3.32. At 1008 and 3840 tokens it costs less, and the learned cold is the soonest of all.
-That load at `d74cdae` is lemur's to fix.
+**After learning, lemur reads the prompt part of a one-shot run 1.5–1.9× sooner than llama.cpp's
+running server, but the whole wait from launch is not shorter at 240 tokens: it is longer.** A
+learned run loads its counted experts first, so its load takes 2.55–3.02 s against a fresh run's
+0.55–0.58 s. At 240 tokens that costs more than the shorter prompt saves: cold 3.37 and 3.64 s
+against a fresh install's 3.32. At 1008 and 3840 tokens it costs less, and the learned cold is the
+soonest of all. These learned runs are a best case, learned on the very prompt they then read. A
+separate sweep of the whole answer on the same card, 9 cases, found it finished soonest with no
+preload in every case. That load at `d74cdae` is lemur's to fix; the learned rows will be raced
+again once the fix lands.
 
 With board flags, lemur keeps about 10 GB on the card, as llama.cpp does, and at 3840 tokens it is
 behind llama.cpp on both clocks: 10.50 s against 10.25 from launch, 9.94 s against 8.01 from ready.
