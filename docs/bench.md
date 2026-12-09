@@ -527,6 +527,40 @@ bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-
 context less the 256 tokens to generate and the chat template. `bench-press` is the harness at
 [agentic-underground/bench-press](https://github.com/agentic-underground/bench-press).
 
+## A first-ever prompt with the experts' pages mapped ahead — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `5c49cfd` against `cf84cb2`, 2026-12-10
+
+A run with no counts file copies every expert its prompt chooses from the mapped file to the card,
+and before `cf84cb2` the thread doing those copies also took every page fault on them: about 398,000
+minor faults on the 240-token prompt. From `cf84cb2` a helper thread asks the kernel to map the
+card's expert pages (`MADV_POPULATE_READ`), layer by layer and ahead of the prompt. Nothing read or
+computed changes. It landed on main as `970c698`, the same helper with a test fix.
+
+Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on one RTX 3090 (24 GB)
+of the server, the other card hidden, lemur's default placement with `--experts-file none`. The
+prompt is one sentence, "On day N the lemur read page N of the manual and wrote down what it
+learned.", for N from 1 to 11 (236 tokens) and from 1 to 42. Each run is a fresh process that
+generates 32 tokens with the end of text ignored; the file's pages were already in the page cache
+for both builds. The clock is [`lemur-trace`](trace.md)'s, from process start to the first token,
+with load (start to ready) shown apart. Three pairs per prompt, the builds alternating, every run
+listed. All 12 runs generated the same text.
+
+| prompt | lemur | first token, median of 3 | runs | load, median of 3 | minor faults |
+|---|---|---|---|---|---|
+| 11 sentences, 236 tokens | `5c49cfd` | 4.04 s | 4.09 · 3.90 · 4.04 | 0.56 s | ~398,000 |
+| 11 sentences, 236 tokens | `cf84cb2` | **3.48 s** | 3.25 · 3.48 · 3.67 | 0.54 s | ~540,000 |
+| 42 sentences | `5c49cfd` | 5.10 s | 5.12 · 5.10 · 5.09 | 0.55 s | ~420,000 |
+| 42 sentences | `cf84cb2` | **4.82 s** | 4.71 · 4.82 · 4.84 | 0.55 s | ~543,000 |
+
+**The first token comes 0.56 s sooner on the 236-token prompt (0.86×) and 0.28 s sooner on the
+42-sentence one (0.94×), and every pair was faster.** Load does not change. The helper maps every
+expert of the card's layers, including those the prompt never chooses, so the process takes more
+faults in all; they are taken on the helper's thread instead.
+
+```sh
+lemur run --model qwen3-30b-a3b --raw --ignore-eos --max-tokens 32 --experts-file none \
+    --prompt-file prompt.txt --trace --trace-out trace.json
+```
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at
