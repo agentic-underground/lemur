@@ -182,6 +182,10 @@ pub(crate) trait KvElem: Copy + Send + Sync + 'static {
     fn zeroed(len: usize) -> Vec<Self>;
     /// `src` as f32: itself for f32, and widened into `buf` for f16.
     fn widen<'a>(src: &'a [Self], buf: &'a mut Vec<f32>) -> &'a [f32];
+    /// `src` itself where it is f32 already.
+    fn as_f32(src: &[Self]) -> Option<&[f32]>;
+    /// `src` widened into `dst`, of the same length.
+    fn widen_into(src: &[Self], dst: &mut [f32]);
 }
 
 impl KvElem for f32 {
@@ -193,6 +197,12 @@ impl KvElem for f32 {
     }
     fn widen<'a>(src: &'a [f32], _: &'a mut Vec<f32>) -> &'a [f32] {
         src
+    }
+    fn as_f32(src: &[f32]) -> Option<&[f32]> {
+        Some(src)
+    }
+    fn widen_into(src: &[f32], dst: &mut [f32]) {
+        dst.copy_from_slice(src);
     }
 }
 
@@ -208,6 +218,36 @@ impl KvElem for f16 {
         buf.resize(src.len(), 0.0);
         src.convert_to_f32_slice(buf);
         buf
+    }
+    fn as_f32(_: &[f16]) -> Option<&[f32]> {
+        None
+    }
+    fn widen_into(src: &[f16], dst: &mut [f32]) {
+        assert_eq!(src.len(), dst.len());
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("f16c") {
+            // SAFETY: the features the copy is compiled for were just detected; lengths are equal.
+            return unsafe { widen_f16c(src, dst) };
+        }
+        src.convert_to_f32_slice(dst);
+    }
+}
+
+/// f16 to f32 eight at a time by the F16C instruction: exact, as every widening is.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn widen_f16c(src: &[f16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n8 = src.len() / 8 * 8;
+    // SAFETY: elements i..i+8 of both, i + 8 <= n8 <= len, are in bounds.
+    unsafe {
+        for i in (0..n8).step_by(8) {
+            let h = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
+        }
+    }
+    for (d, s) in dst[n8..].iter_mut().zip(&src[n8..]) {
+        *d = s.to_f32();
     }
 }
 
@@ -1084,38 +1124,43 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
     for i in 0..b {
         off.push(off[i] + nh * n(i));
     }
-    let mut sc = vec![0.0f32; off[b]];
-    // Score tasks: (query, key/value head, span), as `attention` makes for each query.
+    // The scores and widened keys and values live in buffers kept from call to call: allocated
+    // fresh, megabytes each, every layer of every chunk paid for their pages again.
+    let [mut sc, mut kbuf, mut vbuf] = ATT_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    // Every score is written before it is read, so no clearing is needed.
+    sc.resize(off[b], 0.0);
+    // Score tasks: (run of SCORE_QUERIES queries, key/value head, span), the queries one after
+    // another, so a span's keys are read from memory once for the run and from cache after.
     let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
-    for i in 0..b {
+    for i0 in (0..b).step_by(SCORE_QUERIES) {
         for kvh in 0..nkv {
-            for span in 0..n(i).div_ceil(SCORE_SPAN) {
-                tasks.push((i, kvh, span));
+            for span in 0..n((i0 + SCORE_QUERIES).min(b) - 1).div_ceil(SCORE_SPAN) {
+                tasks.push((i0, kvh, span));
             }
         }
     }
+    // The chunk's keys and values as f32, widened once for all its queries rather than once per
+    // query (widening is exact, so every value read is the one it was).
+    let total = pos0 + b;
+    let cap = vc.len() / kvd;
+    let kf = widened(&kc[..total.div_ceil(STEPS) * kvd * STEPS], team, &mut kbuf);
+    let vf: Vec<&[f32]> = {
+        let parts: Vec<&[E]> = (0..nkv).map(|kvh| &vc[kvh * cap * hd..(kvh * cap + total) * hd]).collect();
+        widened_parts(&parts, team, &mut vbuf)
+    };
     {
         let sc = Shared(sc.as_mut_ptr());
+        let k = ScoreArgs { kf, kvd, hd, grp, scale };
         run_on(team, tasks.len(), &|t| {
-            let (i, kvh, span) = tasks[t];
-            let (n, qi) = (n(i), &q[i * qd..(i + 1) * qd]);
-            let mut buf = Vec::new();
-            for t0 in (span * SCORE_SPAN..((span + 1) * SCORE_SPAN).min(n)).step_by(STEPS) {
-                let bk = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
-                let block = E::widen(&kc[bk..bk + hd * STEPS], &mut buf);
-                for h in kvh * grp..(kvh + 1) * grp {
-                    let qh = &qi[h * hd..(h + 1) * hd];
-                    let mut acc = [-0.0f32; STEPS];
-                    for (a, ks) in qh.iter().zip(block.chunks_exact(STEPS)) {
-                        for j in 0..STEPS {
-                            acc[j] += a * ks[j];
-                        }
-                    }
-                    for (j, a) in acc.into_iter().enumerate().take(n - t0) {
-                        // SAFETY: task (i, kvh, span) alone writes query i's heads kvh*grp.. at its span.
-                        unsafe { *sc.at(off[i] + h * n + t0 + j) = a * scale };
-                    }
+            let (i0, kvh, span) = tasks[t];
+            for i in i0..(i0 + SCORE_QUERIES).min(b) {
+                let (n, qi) = (n(i), &q[i * qd..(i + 1) * qd]);
+                if span * SCORE_SPAN >= n {
+                    continue;
                 }
+                // Task (i0, kvh, span) alone writes its queries' heads kvh*grp.. at its span: rows of n from off[i].
+                let rows = Rows8 { dst: &sc, row0: off[i], n };
+                score_span(&k, qi, kvh, span * SCORE_SPAN, ((span + 1) * SCORE_SPAN).min(n), &rows);
             }
         });
     }
@@ -1128,33 +1173,205 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
             softmax(unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) });
         });
     }
-    // Weighted sums: one task per (query, key/value head), as `attention`'s `vsum`.
-    let cap = vc.len() / kvd;
+    // Weighted sums: one task per (run of SUM_QUERIES queries, key/value head), the queries one
+    // after another so the head's values are read from memory once for the run; each query's sums
+    // are `attention`'s `vsum`.
     let out = Shared(att.as_mut_ptr());
-    run_on(team, b * nkv, &|t| {
-        let (i, kvh) = (t / nkv, t % nkv);
-        let (n, si) = (n(i), &sc[off[i]..off[i + 1]]);
-        // SAFETY: query i's heads kvh*grp.. are this task's alone, inside `att`.
-        let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + kvh * grp * hd), grp * hd) };
-        let vk = &vc[kvh * cap * hd..(kvh * cap + n) * hd];
-        let mut buf = Vec::new();
-        o.fill(0.0);
-        for t0 in (0..n).step_by(VSUM_RUN) {
-            let t1 = (t0 + VSUM_RUN).min(n);
-            let run = E::widen(&vk[t0 * hd..t1 * hd], &mut buf);
-            for (h, oh) in (kvh * grp..).zip(o.chunks_exact_mut(hd)) {
-                for (w, v) in si[h * n + t0..h * n + t1].iter().zip(run.chunks_exact(hd)) {
-                    for (ov, vv) in oh.iter_mut().zip(v) {
-                        *ov += w * vv;
+    let runs = b.div_ceil(SUM_QUERIES);
+    run_on(team, runs * nkv, &|t| {
+        let (r, kvh) = (t / nkv, t % nkv);
+        for i in r * SUM_QUERIES..(r * SUM_QUERIES + SUM_QUERIES).min(b) {
+            let (n, si) = (n(i), &sc[off[i]..off[i + 1]]);
+            // SAFETY: query i's heads kvh*grp.. are this task's alone, inside `att`.
+            let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + kvh * grp * hd), grp * hd) };
+            weighted_sums(o, &si[kvh * grp * n..(kvh + 1) * grp * n], &vf[kvh][..n * hd], n, hd);
+        }
+    });
+    drop(vf);
+    ATT_SCRATCH.with(|s| *s.borrow_mut() = [sc, kbuf, vbuf]);
+}
+
+thread_local! {
+    /// `attention_chunk`'s scores and widened keys and values, kept for the next call on this thread.
+    static ATT_SCRATCH: std::cell::RefCell<[Vec<f32>; 3]> = const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
+}
+
+/// `src` as f32, widened in parallel pieces into `buf` where it is not f32 already.
+fn widened<'a, E: KvElem>(src: &'a [E], team: Option<&Team>, buf: &'a mut Vec<f32>) -> &'a [f32] {
+    if let Some(f) = E::as_f32(src) {
+        return f;
+    }
+    widened_parts(&[src], team, buf)[0]
+}
+
+/// Each of `parts` as f32, widened in parallel pieces into `buf` one after another (or the part
+/// itself where it is f32 already).
+fn widened_parts<'a, E: KvElem>(parts: &[&'a [E]], team: Option<&Team>, buf: &'a mut Vec<f32>) -> Vec<&'a [f32]> {
+    if let Some(fs) = parts.iter().map(|p| E::as_f32(p)).collect::<Option<Vec<_>>>() {
+        return fs;
+    }
+    const PIECE: usize = 1 << 14;
+    let starts: Vec<usize> = parts.iter().scan(0, |a, p| Some(std::mem::replace(a, *a + p.len()))).collect();
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    buf.resize(total, 0.0);
+    let pieces: Vec<(usize, usize)> = parts.iter().enumerate().flat_map(|(k, p)| (0..p.len()).step_by(PIECE).map(move |a| (k, a))).collect();
+    let dst = Shared(buf.as_mut_ptr());
+    run_on(team, pieces.len(), &|t| {
+        let (k, a) = pieces[t];
+        let src = &parts[k][a..(a + PIECE).min(parts[k].len())];
+        // SAFETY: piece t alone writes buf[starts[k] + a ..][..src.len()], inside `buf`.
+        E::widen_into(src, unsafe { std::slice::from_raw_parts_mut(dst.at(starts[k] + a), src.len()) });
+    });
+    let buf: &'a [f32] = buf;
+    parts.iter().zip(&starts).map(|(p, &s)| &buf[s..s + p.len()]).collect()
+}
+
+/// Where a score task writes: head h's score at position p is `dst[row0 + h * n + p]`.
+struct Rows8<'a> {
+    dst: &'a Shared,
+    row0: usize,
+    n: usize,
+}
+
+impl Rows8<'_> {
+    #[inline(always)]
+    fn put(&self, h: usize, p: usize, v: f32) {
+        debug_assert!(p < self.n);
+        // SAFETY: the task holding these rows alone writes them, inside the scores buffer.
+        unsafe { *self.dst.at(self.row0 + h * self.n + p) = v };
+    }
+}
+
+/// What a score task reads: the widened keys, in `k_put`'s blocks of STEPS positions.
+struct ScoreArgs<'a> {
+    kf: &'a [f32],
+    kvd: usize,
+    hd: usize,
+    grp: usize,
+    scale: f32,
+}
+
+/// The scores of every head sharing key/value head `kvh` against positions `lo..hi` (`lo` a
+/// multiple of STEPS), each into `rows`: per score the same left-to-right sum of
+/// products from -0, scaled, as `attention`. SCORE_BLOCKS blocks of keys at a time, so that many
+/// independent sums are in flight rather than one chain of `hd` additions; AVX2 where the CPU has it, the same
+/// multiplies and additions eight lanes wide (Rust fuses none of them).
+fn score_span(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature this copy is compiled for was just detected.
+        return unsafe { score_span_avx2(k, qi, kvh, lo, hi, rows) };
+    }
+    score_span_any(k, qi, kvh, lo, hi, rows)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn score_span_avx2(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
+    score_span_any(k, qi, kvh, lo, hi, rows)
+}
+
+#[inline(always)]
+fn score_span_any(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
+    let &ScoreArgs { kf, kvd, hd, grp, scale } = k;
+    let block = |t0: usize| {
+        let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
+        &kf[b..b + hd * STEPS]
+    };
+    let mut t0 = lo;
+    while t0 < hi {
+        if hi - t0 > (SCORE_BLOCKS - 1) * STEPS {
+            let blocks: [&[f32]; SCORE_BLOCKS] = std::array::from_fn(|j| block(t0 + j * STEPS));
+            for h in kvh * grp..(kvh + 1) * grp {
+                let acc = score_blocks(&qi[h * hd..(h + 1) * hd], blocks);
+                for (j, a) in acc.iter().enumerate() {
+                    for (l, s) in a.iter().enumerate().take(hi - (t0 + j * STEPS)) {
+                        rows.put(h, t0 + j * STEPS + l, s * scale);
                     }
                 }
             }
+            t0 += SCORE_BLOCKS * STEPS;
+        } else {
+            for h in kvh * grp..(kvh + 1) * grp {
+                let [a] = score_blocks(&qi[h * hd..(h + 1) * hd], [block(t0)]);
+                for (l, s) in a.iter().enumerate().take(hi - t0) {
+                    rows.put(h, t0 + l, s * scale);
+                }
+            }
+            t0 += STEPS;
         }
-    });
+    }
+}
+
+/// `K` blocks' STEPS scores against `qh`: each lane's sum over the head's dimensions in order, from -0.
+#[inline(always)]
+fn score_blocks<const K: usize>(qh: &[f32], blocks: [&[f32]; K]) -> [[f32; STEPS]; K] {
+    assert!(blocks.iter().all(|b| b.len() >= qh.len() * STEPS));
+    let mut acc = [[-0.0f32; STEPS]; K];
+    for (d, &a) in qh.iter().enumerate() {
+        for (acc, blk) in acc.iter_mut().zip(&blocks) {
+            for j in 0..STEPS {
+                // SAFETY: d * STEPS + j < qh.len() * STEPS <= blk.len(), by the assert.
+                acc[j] += a * unsafe { *blk.get_unchecked(d * STEPS + j) };
+            }
+        }
+    }
+    acc
+}
+
+/// The weighted sums of a group of heads, `o` (`hd` per head) from their score rows `si` (`n` per
+/// head) and the widened values `vf` (`hd` per position): each element summed over the positions in
+/// order, from 0, as `attention`'s `vsum`. AVX2 where the CPU has it, the same arithmetic.
+fn weighted_sums(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature this copy is compiled for was just detected.
+        return unsafe { weighted_sums_avx2(o, si, vf, n, hd) };
+    }
+    weighted_sums_any(o, si, vf, n, hd)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn weighted_sums_avx2(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
+    weighted_sums_any(o, si, vf, n, hd)
+}
+
+#[inline(always)]
+fn weighted_sums_any(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
+    // 64 elements of a head at a time, held in registers across every position rather than loaded
+    // and stored once per position; each element's sum is still over the positions in order, from 0.
+    const T: usize = 64;
+    for (oh, sh) in o.chunks_exact_mut(hd).zip(si.chunks_exact(n)) {
+        let mut e0 = 0;
+        while e0 + T <= hd {
+            let mut acc = [0.0f32; T];
+            for (w, v) in sh.iter().zip(vf.chunks_exact(hd)) {
+                let v: &[f32; T] = v[e0..e0 + T].try_into().unwrap();
+                for e in 0..T {
+                    acc[e] += w * v[e];
+                }
+            }
+            oh[e0..e0 + T].copy_from_slice(&acc);
+            e0 += T;
+        }
+        oh[e0..].fill(0.0);
+        for (w, v) in sh.iter().zip(vf.chunks_exact(hd)) {
+            for (ov, vv) in oh[e0..].iter_mut().zip(&v[e0..]) {
+                *ov += w * vv;
+            }
+        }
+    }
 }
 
 /// Positions per score task.
 const SCORE_SPAN: usize = 64;
+/// Blocks of keys a score step takes at once: that many independent sums in flight.
+const SCORE_BLOCKS: usize = 4;
+/// Queries per score task, which read the same keys.
+const SCORE_QUERIES: usize = 8;
+/// Queries per weighted-sum task, which read the same values.
+const SUM_QUERIES: usize = 4;
 /// Positions of values the weighted sum widens at a time: 16 KiB of f32 at the 0.6B's head size.
 const VSUM_RUN: usize = 32;
 
@@ -1694,6 +1911,38 @@ mod tests {
             net.prefill(&file, &mut s, &tokens, 8).unwrap();
             let full = net.cfg.n_layer * (k_cache_len(64, kvd) + 64 * kvd) * bytes;
             assert_eq!(s.cache_bytes(), full, "{kv:?}: every layer read on the CPU holds its whole cache");
+        }
+    }
+
+    #[test]
+    fn a_chunks_attention_is_each_querys_own_attention_bit_for_bit() {
+        // Many queries, several spans of scores, query runs and key blocks cut short, a head size
+        // with a tile and a remainder of the weighted sums: every output element must be the one
+        // `attention` gives for that query alone, with either cache.
+        let mut rnd = xorshift(0x5eed_a77e_0000_0001);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for (hd, nh, nkv) in [(128, 4, 2), (80, 6, 3)] {
+            let heads = Heads { hd, nh, nkv };
+            let (kvd, qd, cap, pos0, b) = (nkv * hd, nh * hd, 200, 70, 61);
+            let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f()).collect();
+            let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+            let q: Vec<f32> = (0..b * qd).map(|_| f()).collect();
+            fn check<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, bits: &dyn Fn(&[f32]) -> Vec<u32>) {
+                let qd = s.nh * s.hd;
+                let mut got = vec![f32::NAN; b * qd];
+                attention_chunk(q, kc, vc, pos0, b, s, &mut got, None);
+                for i in 0..b {
+                    let mut want = vec![0.0f32; qd];
+                    attention(&q[i * qd..(i + 1) * qd], kc, vc, pos0 + i, s, &mut want, None);
+                    let at = bits(&got[i * qd..(i + 1) * qd]).iter().zip(bits(&want)).position(|(a, b)| *a != b);
+                    assert!(at.is_none(), "hd {}, {}: query {i} differs from its own attention, first at element {at:?}", s.hd, std::any::type_name::<E>());
+                }
+            }
+            check::<f32>(&q, &kf, &vf, pos0, b, heads, &bits);
+            let k16: Vec<f16> = kf.iter().map(|&x| f16::from_f32(x)).collect();
+            let v16: Vec<f16> = vf.iter().map(|&x| f16::from_f32(x)).collect();
+            check::<f16>(&q, &k16, &v16, pos0, b, heads, &bits);
         }
     }
 

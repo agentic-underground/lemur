@@ -59,11 +59,11 @@ PROMPT = [
      {"lemur": 39411.5, "llama.cpp": 20564.0, "vLLM": 32981.2}),
     ("Qwen3-0.6B", "528-token prompt", GPU_3090,
      {"lemur": 47008.8, "llama.cpp": 23776.3, "vLLM": 51040.2}),
-    # lemur 13c2ee3, llama.cpp and OpenVINO GenAI re-raced together, each at its fastest thread count.
+    # lemur 7250d25, llama.cpp and OpenVINO GenAI re-raced together, each at its fastest median thread count.
     ("Qwen3-0.6B", "264-token prompt · each at its fastest thread count", CPU_SERVER,
-     {"lemur": 1089.7, "llama.cpp": 806.1, "OpenVINO GenAI": 1532.0}),
+     {"lemur": 1272.5, "llama.cpp": 718.6, "OpenVINO GenAI": 1523.5}),
     ("Qwen3-0.6B", "528-token prompt · each at its fastest thread count", CPU_SERVER,
-     {"lemur": 763.0, "llama.cpp": 832.3, "OpenVINO GenAI": 1749.5}),
+     {"lemur": 1035.0, "llama.cpp": 789.8, "OpenVINO GenAI": 1728.2}),
     ("Qwen3-30B-A3B", "240-token prompt", GPU_3090,
      {"lemur": 33.0, "llama.cpp": 153.5}),
     ("Qwen3-30B-A3B", "1008-token prompt", GPU_3090,

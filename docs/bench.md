@@ -116,6 +116,27 @@ rate, so the decode figures above stand.
 528. lemur at `13c2ee3` reads the 264-token prompt 1.35× faster than llama.cpp, but llama.cpp reads
 the 528-token one 1.09× faster than lemur.**
 
+**Re-raced on the CPU at lemur `7250d25`**, 2026-12-10, whose prompt attention widens the cache once
+per chunk: the same rivals, containers, prompts, 256 tokens and load condition as above. This time
+each runtime's thread count was chosen by the median of three runs at each of 8, 16, 24 and 32
+threads, the three rounds alternated in the same hold; the medians, in prompt tok/s at 528 tokens,
+were lemur 1169.7 / 1076.0 / 1188.8 / 713.1, llama.cpp 691.8 / 547.3 / 677.0 / 881.6 and OpenVINO
+GenAI 1742.0 / 902.5 / 1023.2 / 1090.6, so the counts are again lemur 24, llama.cpp 32 and OpenVINO
+GenAI 8. Only prompt reading is shown, for the reason given above.
+
+| prompt tokens | runtime | threads | prompt tok/s, median of 3 | runs |
+|---|---|---|---|---|
+| 264 | lemur (`7250d25`) | 24 | 1272.5 | 991.2 · 1388.0 · 1272.5 |
+| 264 | llama.cpp (`aa16847`) | 32 | 718.6 | 632.1 · 897.4 · 718.6 |
+| 264 | OpenVINO GenAI (2026.5, INT8 IR) | 8 | **1523.5** | 1565.4 · 1450.6 · 1523.5 |
+| 528 | lemur (`7250d25`) | 24 | 1035.0 | 1035.0 · 1092.5 · 1027.9 |
+| 528 | llama.cpp (`aa16847`) | 32 | 789.8 | 815.8 · 789.8 · 733.8 |
+| 528 | OpenVINO GenAI (2026.5, INT8 IR) | 8 | **1728.2** | 1728.2 · 1690.2 · 1760.6 |
+
+**lemur at `7250d25` reads both prompts faster than llama.cpp: 1.77× at 264 tokens and 1.31× at 528.
+OpenVINO GenAI still reads them fastest, 1.20× and 1.67× lemur.** Each ratio is that of the two
+medians in the table. lemur's medians are 1.17× and 1.36× its own at `13c2ee3`.
+
 Not raced, and why:
 
 - **SGLang** and **ExLlamaV3**: not raced, no disk for their images on the server.

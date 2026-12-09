@@ -11,13 +11,16 @@ use story::{lemur_bin, model, Run};
 
 const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
-/// The machine the board was measured on, and llama.cpp's CPU prompt rate there (board ffd9621,
-/// medians, CUDA hidden, 32 threads): 673 tok/s at 264 tokens and 569 at 528.
+/// The machine the board was measured on, and llama.cpp's CPU prompt rate there (board at lemur
+/// 7250d25, 2026-12-10: medians of 3, no GPU in the container, llama.cpp at 32 threads, its fastest
+/// median in a 3-round sweep of 8/16/24/32): 718.6 tok/s at 264 tokens and 789.8 at 528.
+/// lemur runs at its DEFAULT thread count here, as a person running it with no flags gets: the race
+/// is against llama.cpp at its best, not lemur at a hand-picked count.
 /// The board machine's CPU, by the model number its /proc/cpuinfo name ends with.
 const BOARD_CPU: &str = "13900F";
 const BOARD_THREADS: usize = 32;
-const LLAMA_AT_264: f64 = 673.0;
-const LLAMA_AT_528: f64 = 569.0;
+const LLAMA_AT_264: f64 = 718.6;
+const LLAMA_AT_528: f64 = 789.8;
 
 /// About 22 tokens a sentence, the same every run: 12 sentences are ~259 tokens, 24 are ~535.
 fn prompt_of(sentences: usize) -> String {
@@ -31,6 +34,8 @@ fn traced(prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (Vec<u8>, s
         Command::new(lemur_bin())
             // A CUDA-linked build may hand a CPU run's work to a visible card; this is a CPU race.
             .env("CUDA_VISIBLE_DEVICES", "")
+            // lemur's own default thread count: a caller's RAYON_NUM_THREADS would pick it instead.
+            .env_remove("RAYON_NUM_THREADS")
             .args(["run", "--model", "qwen3-0.6b", "--raw", "--ignore-eos", "--vram", "0", "--trace"])
             .args(["--prompt", prompt])
             .args(["--max-tokens", &tokens.to_string()])
@@ -136,10 +141,11 @@ fn a_person_with_a_short_prompt_on_the_cpu_gets_the_token_by_token_answer() {
 }
 
 // PENDING, not failing: the race is red until lemur beats llama.cpp, and a red race on main would
-// make every release check read red. The commit that beats 673 / 569 removes these `ignore`s.
+// make every release check read red. The commit that beats 718.6 / 789.8 at lemur's default thread
+// count removes these `ignore`s.
 // Run them on the board's machine with `cargo test -p story --test cpu_prompt_race -- --ignored`.
 #[test]
-#[ignore = "PENDING until lemur beats llama.cpp on the CPU: 612.9 tok/s against 673 at 259 tokens (the board's machine, quiet, 8-column tile, loadavg 1.2-2.3, runs 635.4 / 612.9 / 608.0, 2026-12-09)"]
+#[ignore = "PENDING until lemur at its default thread count beats llama.cpp on the CPU: llama.cpp reads 718.6 tok/s at 264 tokens (board at 7250d25); lemur 7250d25 reads 1272.5 there at a hand-picked 24 threads, and its default is untested"]
 fn a_person_with_a_264_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
     let _file = story::model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {
@@ -149,7 +155,7 @@ fn a_person_with_a_264_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp
 }
 
 #[test]
-#[ignore = "PENDING until lemur beats llama.cpp on the CPU: 324.7 tok/s against 569 at 535 tokens (the board's machine, batched attention, loadavg 10-12, 2026-12-09)"]
+#[ignore = "PENDING until lemur at its default thread count beats llama.cpp on the CPU: llama.cpp reads 789.8 tok/s at 528 tokens (board at 7250d25); lemur 7250d25 reads 1035.0 there at a hand-picked 24 threads, and its default is untested"]
 fn a_person_with_a_528_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
     let _file = story::model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {
