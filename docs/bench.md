@@ -13,6 +13,73 @@ back, and so can time any runtime. lemur's story tests and `lemur tune` use
 [`lemur-trace`](trace.md)'s clock, on a shorter prompt. The two agree closely but not exactly, so
 compare numbers only within a table.
 
+## Short prompts, every runtime in a sealed container — Qwen3-0.6B, lemur at `ffd9621`, the server, 2026-12-09
+
+Every runtime here ran inside its own Docker container with no network, the model mounted
+read-only, timed by [bench-press](https://github.com/agentic-underground/bench-press). The prompt is
+a RULER needle-in-a-haystack document of 264 or 528 tokens; each run generates 256 tokens with the
+end of text ignored, greedy, and every answer was checked correct. Medians of 3 timed runs after a
+warm-up, all runs listed. Each runtime's rates are its own account where it gives one (vLLM's
+metrics, llama-server's timings, OpenVINO GenAI's perf metrics, lemur's trace).
+
+The weights are matched at 8 bits but are not all one file. lemur and llama.cpp read the same
+`Qwen3-0.6B-Q8_0.gguf`. vLLM 0.25.1 reads a W8A8 INT8 checkpoint (8-bit weights *and*
+activations), since it refuses the GGUF; OpenVINO GenAI 2026.5 reads an INT8 weight-only IR.
+
+**On one RTX 3090 (24 GB)**, the other card hidden; vLLM with `--kv-cache-memory-bytes 2147483648`,
+CUDA graphs on. A process outside the race shares the card and was not paused.
+
+| prompt tokens | runtime | prompt tok/s, median of 3 | runs | decode tok/s, median of 3 | runs |
+|---|---|---|---|---|---|
+| 264 | lemur (`ffd9621`) | 3546.3 | 3546.3 · 3520.7 · 3554.4 | **625.4** | 625.6 · 621.4 · 625.4 |
+| 264 | llama.cpp (`aa16847`) | 20125 | 20333 · 20052 · 20125 | 447.4 | 447.6 · 447.4 · 446.5 |
+| 264 | vLLM (0.25.1, W8A8 INT8) | **32825** | 31819 · 33290 · 32825 | 391.4 | 390.6 · 391.4 · 392.2 |
+| 528 | lemur (`ffd9621`) | 3246.2 | 3246.2 · 3241.2 · 3256.3 | **584.8** | 586.7 · 584.8 · 584.4 |
+| 528 | llama.cpp (`aa16847`) | 25369 | 23720 · 25369 · 25506 | 427.1 | 427.1 · 427.1 · 427.2 |
+| 528 | vLLM (0.25.1, W8A8 INT8) | **51231** | 51287 · 51231 · 50899 | 386.6 | 386.4 · 386.6 · 386.6 |
+
+**lemur decodes fastest on the card: 1.40× llama.cpp and 1.60× vLLM after 264 tokens, 1.37× and
+1.51× after 528. It reads the prompt slowest: vLLM reads 9.3× and 15.8× faster, llama.cpp 5.7× and
+7.8×.** Prompt reading is lemur's to fix.
+
+**On the CPU only** (the server's 32 threads, no GPU in the container), each runtime on its own default
+thread count. Other services kept the machine's load average near 3.9 and were not paused, so the
+CPU runs scatter more than the card's.
+
+| prompt tokens | runtime | prompt tok/s, median of 3 | runs | decode tok/s, median of 3 | runs |
+|---|---|---|---|---|---|
+| 264 | lemur (`ffd9621`) | 417.3 | 484.7 · 380.7 · 417.3 | 66.6 | 70.3 · 66.4 · 66.6 |
+| 264 | llama.cpp (`aa16847`) | 672.6 | 672.6 · 554.7 · 905.3 | 63.0 | 63.0 · 64.9 · 62.9 |
+| 264 | OpenVINO GenAI (2026.5, INT8 IR) | **1436.3** | 1534.8 · 1386.3 · 1436.3 | **70.1** | 70.7 · 70.0 · 70.1 |
+| 528 | lemur (`ffd9621`) | 347.0 | 402.0 · 333.1 · 347.0 | 60.6 | 60.6 · 62.0 · 60.6 |
+| 528 | llama.cpp (`aa16847`) | 568.9 | 667.7 · 568.9 · 537.9 | 56.4 | 59.7 · 54.4 · 56.4 |
+| 528 | OpenVINO GenAI (2026.5, INT8 IR) | **1696.2** | 1571.0 · 1737.1 · 1696.2 | **66.4** | 67.8 · 66.4 · 65.8 |
+
+**On the CPU, OpenVINO GenAI is fastest at both: it decodes 1.05× and 1.10× faster than lemur and
+reads the prompt 3.4× and 4.9× faster. lemur decodes 1.06× and 1.07× faster than llama.cpp, which
+reads the prompt 1.6× faster than lemur.**
+
+Not raced, and why:
+
+- **SGLang** and **ExLlamaV3**: not raced, no disk for their images on the server.
+- **Ollama**: not raced; it cannot be made to ignore the end of text, so it cannot be held to a
+  256-token answer.
+- **mistral.rs** 0.9.5: loaded and served, but not timed: its streamed answers report no token
+  counts, and bench-press does not guess them.
+
+```sh
+bench-press one --runtime lemur --bin target/release/lemur --image debian --lib path/to/lemur-libs \
+    --model Qwen3-0.6B-Q8_0.gguf --machine-class 3090 --where gpu --card 1 \
+    --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
+bench-press one --runtime vllm --bin vllm/vllm-openai --model Qwen3-0.6B-W8A8-INT8 \
+    --machine-class 3090 --where gpu --card 1 --extra "--kv-cache-memory-bytes 2147483648" \
+    --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
+bench-press one --runtime openvino --bin openvino-genai-image --model Qwen3-0.6B-OV-INT8 \
+    --machine-class cpu --where cpu --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
+```
+
+`--len 528` gives the 264-token prompt and `--len 784` the 528-token one.
+
 ## Head to head — `bench/headtohead.py`
 
 Qwen3-0.6B Q8_0, the same prompt bytes with the chat template applied once, greedy decoding,
