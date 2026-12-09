@@ -47,6 +47,7 @@ pub const DEFAULT_PROMPT_CHUNK: u32 = 64;
 
 /// The fewest prompt tokens a MoE model in VRAM reads at once: each chunk copies the experts the
 /// cache does not hold to the card once, so a chunk must be long enough to pay for the copies.
+/// Past two chunks of it, `gpu_prompt_chunk` rounds it up to whole waves of attention blocks on the card.
 pub const MOE_PROMPT_CHUNK: usize = 1024;
 
 /// The fewest prompt tokens a dense model in VRAM reads at once: each chunk reads every weight once,
@@ -276,16 +277,25 @@ impl Model {
         self.prompt_chunk = n.max(1);
     }
 
-    /// Positions the card reads a prompt at once when the whole model is in VRAM.
-    pub fn gpu_prompt_chunk(&self) -> usize {
-        self.prompt_chunk.max(if self.net.moe_layers().is_empty() { DENSE_PROMPT_CHUNK } else { MOE_PROMPT_CHUNK })
+    /// Positions the card reads a `prompt`-token prompt at once when the whole model is in VRAM.
+    pub fn gpu_prompt_chunk(&self, prompt: usize) -> usize {
+        // A model with experts attends in the f32 flash kernel: past two chunks of its floor, the floor
+        // rounds up to whole waves of that kernel's blocks on the card (1312 on a 3090), the same bits
+        // a row at any chunk size.
+        let c = &self.net.cfg;
+        let floor = if self.net.moe_layers().is_empty() {
+            DENSE_PROMPT_CHUNK
+        } else {
+            gpu::moe_prompt_chunk(MOE_PROMPT_CHUNK, prompt, gpu::sm_count(), c.n_head, c.n_kv)
+        };
+        self.prompt_chunk.max(floor)
     }
 
     /// Bytes of the buffers the card reads a prompt of `prompt` tokens in, its KV cache reserved for
     /// `positions`: what `gpu::Gpu::prefill` allocates for its largest chunk.
     pub fn prompt_buffer_bytes(&self, prompt: usize, positions: usize) -> usize {
         let experts = self.net.moe_layers().first().map_or(0, |m| m.experts);
-        gpu::ChunkFloats::of(&self.net.cfg, experts, self.gpu_prompt_chunk().min(prompt), positions).bytes()
+        gpu::ChunkFloats::of(&self.net.cfg, experts, self.gpu_prompt_chunk(prompt).min(prompt), positions).bytes()
     }
 
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
@@ -311,7 +321,7 @@ impl Model {
         } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
             g.prompt_begins(prompt_ids.len());
-            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk())?;
+            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk(prompt_ids.len()))?;
         } else {
             for &t in prompt_ids {
                 next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;

@@ -2293,6 +2293,47 @@ mod tests {
     }
 
     #[test]
+    fn a_model_with_experts_reads_a_prompt_to_the_same_bits_in_chunks_of_984_1024_or_1312() {
+        // The 30B's prompt chunk may be any size from GEMM_MIN on without moving a bit: each row's
+        // sums run in one order whatever the chunk around it. An f16 cache, as the 30B reads with;
+        // 2 000 tokens, so the sizes cut the prompt in different places: 984+984+32, 1024+976, 1312+688.
+        let mut rnd = xorshift(0x0984_1024_c0de_0030);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        assert!(gpu.can_prefill(), "a Q8_0 model with experts wholly in VRAM");
+        assert!(!gpu.int8_prompt(), "a model with experts reads its prompt in f32");
+        let tokens: Vec<u32> = (0..2000).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let run = |chunk: usize| {
+            gpu.begin_kv(2048, true).unwrap();
+            let mut s = net.session(2048, KvType::F32);
+            let next = if chunk == 0 {
+                tokens.iter().fold(0, |_, &t| net.next_token(&file, Some(&gpu), &mut s, t).unwrap())
+            } else {
+                net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap()
+            };
+            (next, gpu.on_card(tokens.len()).unwrap())
+        };
+        let (want, (logits, kc, vc)) = run(1024);
+        // The control: one token at a time sums in decode's order, and this comparison sees it.
+        let (_, (l1, _, _)) = run(0);
+        assert!(bits(&l1) != bits(&logits), "one token at a time gave chunks of 1024's very bits: the comparison sees nothing");
+        for chunk in [984, 1312] {
+            let (got, (l2, k2, v2)) = run(chunk);
+            assert_eq!(got, want, "chunks of {chunk}: the next token");
+            assert!(bits(&l2) == bits(&logits), "chunks of {chunk}: the last logits differ from chunks of 1024");
+            for li in 0..kc.len() {
+                assert!(bits(&k2[li]) == bits(&kc[li]), "chunks of {chunk}: layer {li}'s keys differ from chunks of 1024");
+                assert!(bits(&v2[li]) == bits(&vc[li]), "chunks of {chunk}: layer {li}'s values differ from chunks of 1024");
+            }
+            println!("chunks of {chunk}: the logits and every layer's keys and values are chunks of 1024's bits");
+        }
+    }
+
+    #[test]
     fn a_card_with_an_f16_cache_holds_the_f32_values_rounded_and_reads_chunks_as_one_token_at_a_time() {
         let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0f16_ca5e_d00d_b10b);

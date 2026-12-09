@@ -1713,6 +1713,44 @@ pub fn decode_part_floats(cfg: &Config, cap: usize) -> usize {
 /// grows with the slice times the cache.
 const ATT_SLICE: usize = 128;
 
+/// attn_flash blocks a multiprocessor runs at once: `__launch_bounds__(256, 2)` and 48 KiB of shared
+/// memory each, against sm_86's 100 KiB. `flash_bench` asserts it against what the card reports.
+const FLASH_BLOCKS_PER_SM: usize = 2;
+
+/// The card's multiprocessors, asked of the driver without a context: `None` with no driver or card.
+/// Device 0, the one every context here opens.
+pub fn sm_count() -> Option<usize> {
+    static SMS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *SMS.get_or_init(|| {
+        use cudarc::driver::{result, sys::CUdevice_attribute};
+        result::init().ok()?;
+        let dev = result::device::get(0).ok()?;
+        // SAFETY: dev came from cuDeviceGet.
+        let n = unsafe { result::device::get_attribute(dev, CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) }.ok()?;
+        usize::try_from(n).ok().filter(|&n| n > 0)
+    })
+}
+
+/// The prompt chunk from `floor` rows up whose attention fills whole waves of attn_flash blocks on a
+/// card of `sms` multiprocessors. A chunk of b rows launches nkv * ceil(b * G / 64) blocks, and the
+/// card runs sms * FLASH_BLOCKS_PER_SM at a time: a part-filled last wave costs as long as a full one.
+/// The fewest whole waves at or past floor's blocks, and the most rows that launch exactly them; the
+/// floor itself with no card, or none within twice it. No bit of a row depends on the chunk around it.
+pub fn whole_wave_chunk(floor: usize, sms: Option<usize>, n_head: usize, n_kv: usize) -> usize {
+    let Some(sms) = sms else { return floor };
+    let slots = sms * FLASH_BLOCKS_PER_SM;
+    let blocks = |b: usize| n_kv * (b * (n_head / n_kv)).div_ceil(64);
+    let Some(first) = (floor..=2 * floor).find(|&b| blocks(b) % slots == 0) else { return floor };
+    (first..=2 * floor).take_while(|&b| blocks(b) == blocks(first)).last().unwrap_or(first)
+}
+
+/// The prompt chunk a model with experts reads a `prompt`-token prompt in: `floor` for a prompt of
+/// two chunks of it or fewer, where attention is a small share and a longer first chunk leaves a
+/// slower short second one (1 768 tokens, ~3% slower on a 3090); past that, whole waves.
+pub fn moe_prompt_chunk(floor: usize, prompt: usize, sms: Option<usize>, n_head: usize, n_kv: usize) -> usize {
+    if prompt <= 2 * floor { floor } else { whole_wave_chunk(floor, sms, n_head, n_kv) }
+}
+
 /// The f32 buffers `prefill` allocates to read a chunk of `b` positions into a cache of `cap`, each
 /// a count of floats; `prefill` allocates exactly these, so a fit that asks [`chunk_bytes`] reserves
 /// what the card will hold.
@@ -3502,12 +3540,46 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
                      f.local_size_bytes().unwrap(), f.shared_size_bytes().unwrap(),
                      f.occupancy_max_active_blocks_per_multiprocessor(256, 0, None).unwrap());
         }
+        // whole_wave_chunk sizes the 30B's prompt chunk by this count: a card that runs another
+        // number of blocks an SM needs it changed.
+        let blocks = module.load_function("attn_flash_h").unwrap().occupancy_max_active_blocks_per_multiprocessor(256, 0, None).unwrap();
+        assert_eq!(blocks as usize, super::FLASH_BLOCKS_PER_SM, "attn_flash_h blocks an SM on this card");
+        println!("flash_bench whole-wave chunk on this card: {} rows ({:?} SMs)", super::whole_wave_chunk(1024, super::sm_count(), 32, 4), super::sm_count());
         for p0 in [15_360usize, 64_512] {
             let (q, kc, vc) = flash_inputs(7, 32, 4, p0, 1024);
             let (_, old) = flash_run(&ctx, &module.load_function("attn_flash_main_h").unwrap(), true, &q, &kc, &vc, 32, 4, p0, 1024, 3);
             let (_, new) = flash_run(&ctx, &module.load_function("attn_flash_h").unwrap(), true, &q, &kc, &vc, 32, 4, p0, 1024, 3);
             println!("flash_bench p0 {p0} b 1024: main {:.2} ms · this {:.2} ms · {:.2}x", old * 1e3, new * 1e3, old / new);
         }
+        // Rows per chunk against whole waves: b / 2 blocks, 164 at a time on the 3090.
+        let f = module.load_function("attn_flash_h").unwrap();
+        for b in [656usize, 984, 1024, 1312] {
+            let (q, kc, vc) = flash_inputs(7, 32, 4, 64_512, b);
+            let (_, t) = flash_run(&ctx, &f, true, &q, &kc, &vc, 32, 4, 64_512, b, 3);
+            println!("flash_bench waves p0 64512 b {b}: {} blocks · {:.2} ms · {:.2} ms per 1000 rows", b / 2, t * 1e3, t * 1e6 / b as f64);
+        }
+    }
+
+    #[test]
+    fn a_30b_prompt_chunk_fills_whole_waves_of_attention_blocks_on_the_card() {
+        // 1024 rows of the 30B launch 4 x 128 = 512 attn_flash blocks: 3.12 waves of a 3090's 164,
+        // its last wave 12% full. 1312 rows launch 656, four whole waves; a 3060's 56 take 1120.
+        assert_eq!(super::whole_wave_chunk(1024, Some(82), 32, 4), 1312, "a 3090");
+        assert_eq!(super::whole_wave_chunk(1024, Some(28), 32, 4), 1120, "a 3060");
+        // A card whose waves 1024 rows already fill keeps 1024: 512 blocks are 4 waves of 128.
+        assert_eq!(super::whole_wave_chunk(1024, Some(64), 32, 4), 1024, "a 64-SM card");
+        // No card to ask: the floor as it was.
+        assert_eq!(super::whole_wave_chunk(1024, None, 32, 4), 1024, "no card");
+    }
+
+    #[test]
+    fn a_30b_prompt_of_two_chunks_or_fewer_keeps_chunks_of_1024() {
+        // On a 3090, 1 768 tokens read ~3% slower as 1312+456 than as 1024+744, and 2 672 no slower
+        // as 1312+1312+48 (2026-12-10): whole waves only past two chunks of the floor.
+        assert_eq!(super::moe_prompt_chunk(1024, 1768, Some(82), 32, 4), 1024, "1 768 tokens");
+        assert_eq!(super::moe_prompt_chunk(1024, 2048, Some(82), 32, 4), 1024, "exactly two chunks");
+        assert_eq!(super::moe_prompt_chunk(1024, 2049, Some(82), 32, 4), 1312, "past two chunks");
+        assert_eq!(super::moe_prompt_chunk(1024, 65_486, Some(82), 32, 4), 1312, "65k");
     }
 
     #[test]
