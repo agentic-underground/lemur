@@ -186,6 +186,8 @@ pub(crate) trait KvElem: Copy + Send + Sync + 'static {
     fn as_f32(src: &[Self]) -> Option<&[f32]>;
     /// `src` widened into `dst`, of the same length.
     fn widen_into(src: &[Self], dst: &mut [f32]);
+    /// `src` itself where it is f16: what a chunk's attention reads in place, widening as it loads.
+    fn as_f16(src: &[Self]) -> Option<&[f16]>;
 }
 
 impl KvElem for f32 {
@@ -203,6 +205,9 @@ impl KvElem for f32 {
     }
     fn widen_into(src: &[f32], dst: &mut [f32]) {
         dst.copy_from_slice(src);
+    }
+    fn as_f16(_: &[f32]) -> Option<&[f16]> {
+        None
     }
 }
 
@@ -230,6 +235,9 @@ impl KvElem for f16 {
             return unsafe { widen_f16c(src, dst) };
         }
         src.convert_to_f32_slice(dst);
+    }
+    fn as_f16(src: &[f16]) -> Option<&[f16]> {
+        Some(src)
     }
 }
 
@@ -1207,20 +1215,54 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
             }
         }
     }
-    // The chunk's keys and values as f32, widened once for all its queries rather than once per
-    // query (widening is exact, so every value read is the one it was).
     let total = pos0 + b;
     let cap = vc.len() / kvd;
-    let kf = widened(&kc[..total.div_ceil(STEPS) * kvd * STEPS], team, &mut kbuf);
-    let vf: Vec<&[f32]> = {
-        let parts: Vec<&[E]> = (0..nkv).map(|kvh| &vc[kvh * cap * hd..(kvh * cap + total) * hd]).collect();
-        widened_parts(&parts, team, &mut vbuf)
+    // An f16 cache is read in place where the CPU widens as it loads (F16C): each key and value is
+    // widened in a register on its way to the same multiply, which is exact, so every score and sum
+    // is the one it was, without a widened copy of the cache per chunk. Otherwise the chunk's keys
+    // and values are widened to f32 once for all its queries (an f32 cache is used as it is).
+    let in_place = match (E::as_f16(kc), E::as_f16(vc)) {
+        (Some(kh), Some(vh)) if f16_in_place() => Some((kh, vh)),
+        _ => None,
+    };
+    let (kf, vf): (&[f32], Vec<&[f32]>) = match in_place {
+        Some(_) => (&[], Vec::new()),
+        None => (
+            widened(&kc[..total.div_ceil(STEPS) * kvd * STEPS], team, &mut kbuf),
+            {
+                let parts: Vec<&[E]> = (0..nkv).map(|kvh| &vc[kvh * cap * hd..(kvh * cap + total) * hd]).collect();
+                widened_parts(&parts, team, &mut vbuf)
+            },
+        ),
     };
     {
         let sc = Shared(sc.as_mut_ptr());
         let k = ScoreArgs { kf, kvd, hd, grp, scale };
         run_on(team, tasks.len(), &|t| {
             let (i0, kvh, span) = tasks[t];
+            if let Some((kh, _)) = in_place {
+                // Tiles of SCORE_ROWS (query, head) rows, so each key is loaded and widened once
+                // for all of them.
+                let (kh, lo) = (&kh[..total.div_ceil(STEPS) * kvd * STEPS], span * SCORE_SPAN);
+                let mut tile = [ScoreRow { qh: &[], h: 0, row0: 0, n: 0, hi: 0 }; SCORE_ROWS];
+                let mut m = 0;
+                for i in i0..(i0 + SCORE_QUERIES).min(b) {
+                    let n = n(i);
+                    if lo >= n {
+                        continue;
+                    }
+                    for h in kvh * grp..(kvh + 1) * grp {
+                        tile[m] = ScoreRow { qh: &q[i * qd + h * hd..i * qd + (h + 1) * hd], h, row0: off[i], n, hi: ((span + 1) * SCORE_SPAN).min(n) };
+                        m += 1;
+                        if m == SCORE_ROWS {
+                            score_rows_f16(kh, &k, &sc, kvh, lo, &tile);
+                            m = 0;
+                        }
+                    }
+                }
+                score_rows_f16(kh, &k, &sc, kvh, lo, &tile[..m]);
+                return;
+            }
             for i in i0..(i0 + SCORE_QUERIES).min(b) {
                 let (n, qi) = (n(i), &q[i * qd..(i + 1) * qd]);
                 if span * SCORE_SPAN >= n {
@@ -1228,7 +1270,8 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
                 }
                 // Task (i0, kvh, span) alone writes its queries' heads kvh*grp.. at its span: rows of n from off[i].
                 let rows = Rows8 { dst: &sc, row0: off[i], n };
-                score_span(&k, qi, kvh, span * SCORE_SPAN, ((span + 1) * SCORE_SPAN).min(n), &rows);
+                let (lo, hi) = (span * SCORE_SPAN, ((span + 1) * SCORE_SPAN).min(n));
+                score_span(&k, qi, kvh, lo, hi, &rows);
             }
         });
     }
@@ -1248,11 +1291,32 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
     let runs = b.div_ceil(SUM_QUERIES);
     run_on(team, runs * nkv, &|t| {
         let (r, kvh) = (t / nkv, t % nkv);
-        for i in r * SUM_QUERIES..(r * SUM_QUERIES + SUM_QUERIES).min(b) {
+        let run = r * SUM_QUERIES..(r * SUM_QUERIES + SUM_QUERIES).min(b);
+        if let Some((_, vh)) = in_place {
+            // Tiles of SUM_ROWS (query, head) rows, so each value is loaded and widened once for
+            // all of them; the rows come in order of their query, so of how many positions they sum.
+            let vh = &vh[kvh * cap * hd..(kvh * cap + n(run.end - 1)) * hd];
+            let mut tile = Vec::with_capacity(SUM_ROWS);
+            for i in run {
+                let n = n(i);
+                for h in kvh * grp..(kvh + 1) * grp {
+                    // SAFETY: query i's head h is this task's alone, inside `att`.
+                    let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + h * hd), hd) };
+                    tile.push(SumRow { w: &sc[off[i] + h * n..off[i] + (h + 1) * n], o });
+                    if tile.len() == SUM_ROWS {
+                        sum_rows_f16(vh, hd, std::mem::replace(&mut tile, Vec::with_capacity(SUM_ROWS)));
+                    }
+                }
+            }
+            sum_rows_f16(vh, hd, tile);
+            return;
+        }
+        for i in run {
             let (n, si) = (n(i), &sc[off[i]..off[i + 1]]);
             // SAFETY: query i's heads kvh*grp.. are this task's alone, inside `att`.
             let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + kvh * grp * hd), grp * hd) };
-            weighted_sums(o, &si[kvh * grp * n..(kvh + 1) * grp * n], &vf[kvh][..n * hd], n, hd);
+            let si = &si[kvh * grp * n..(kvh + 1) * grp * n];
+            weighted_sums(o, si, &vf[kvh][..n * hd], n, hd);
         }
     });
     drop(vf);
@@ -1432,6 +1496,223 @@ fn weighted_sums_any(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize)
     }
 }
 
+/// Whether a chunk's attention can read an f16 cache in place: AVX2 and F16C.
+fn f16_in_place() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// One row of a score tile: head `h` of a query, `qh` its `hd` elements, its scores into the row of
+/// `n` at `row0` for positions up to `hi`.
+#[derive(Clone, Copy)]
+struct ScoreRow<'a> {
+    qh: &'a [f32],
+    h: usize,
+    row0: usize,
+    n: usize,
+    hi: usize,
+}
+
+/// The scores of `rows` (heads sharing key/value head `kvh`, at most SCORE_ROWS, ordered by `hi`)
+/// against positions `lo..` each row's `hi`, over an f16 cache `kh` in `k_put`'s blocks read in place.
+/// Each eight keys are widened in a register (exact) once for every row of the tile; each row's
+/// score is still its own left-to-right sum of products from -0, a multiply then an addition per
+/// dimension, scaled: `score_span`'s bits over the widened cache. Needs `f16_in_place()`.
+fn score_rows_f16(kh: &[f16], k: &ScoreArgs, dst: &Shared, kvh: usize, lo: usize, rows: &[ScoreRow]) {
+    assert!(f16_in_place() && rows.iter().all(|r| r.qh.len() == k.hd && r.hi <= r.n));
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the features the copies are compiled for were just asserted.
+    unsafe {
+        let r = |i: usize| rows[i];
+        match rows.len() {
+            0 => {}
+            1 => score_tile_f16c::<1>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            2 => score_tile_f16c::<2>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            3 => score_tile_f16c::<3>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            4 => score_tile_f16c::<4>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            _ => unreachable!("at most SCORE_ROWS rows"),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn score_tile_f16c<const R: usize>(kh: &[f16], k: &ScoreArgs, dst: &Shared, kvh: usize, lo: usize, rows: [ScoreRow; R]) {
+    let &ScoreArgs { kvd, hd, scale, .. } = k;
+    let hi = rows.iter().map(|r| r.hi).max().unwrap_or(0);
+    let block = |t0: usize| {
+        let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
+        &kh[b..b + hd * STEPS]
+    };
+    let qs: [&[f32]; R] = rows.map(|r| r.qh);
+    let put = |t0: usize, acc: &[[[f32; STEPS]; TILE_BLOCKS]], blocks: usize| {
+        for (r, a) in rows.iter().zip(acc) {
+            for (j, lanes) in a.iter().enumerate().take(blocks) {
+                for (l, s) in lanes.iter().enumerate() {
+                    let p = t0 + j * STEPS + l;
+                    if p < r.hi {
+                        // SAFETY: row (query, h) at row0 is this task's alone, p < hi <= n, inside the scores.
+                        unsafe { *dst.at(r.row0 + r.h * r.n + p) = s * scale };
+                    }
+                }
+            }
+        }
+    };
+    let mut t0 = lo;
+    while t0 < hi {
+        if hi - t0 > (TILE_BLOCKS - 1) * STEPS {
+            let blocks: [&[f16]; TILE_BLOCKS] = std::array::from_fn(|j| block(t0 + j * STEPS));
+            // SAFETY: this function's features are the kernel's.
+            let acc = unsafe { score_tile_blocks::<R, TILE_BLOCKS>(qs, blocks) };
+            put(t0, &acc, TILE_BLOCKS);
+            t0 += TILE_BLOCKS * STEPS;
+        } else {
+            let mut acc = [[[0.0f32; STEPS]; TILE_BLOCKS]; R];
+            // SAFETY: as above.
+            let one = unsafe { score_tile_blocks::<R, 1>(qs, [block(t0)]) };
+            for (a, o) in acc.iter_mut().zip(&one) {
+                a[0] = o[0];
+            }
+            put(t0, &acc, 1);
+            t0 += STEPS;
+        }
+    }
+}
+
+/// `K` blocks' STEPS scores against each of `R` query heads: per dimension, each block's eight keys
+/// widened (F16C) once, then for every head multiplied by its element and added to the lane's sum,
+/// which starts from -0. Each sum is over the dimensions in order, one multiply and one addition
+/// each: no fused multiply-add.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn score_tile_blocks<const R: usize, const K: usize>(qs: [&[f32]; R], blocks: [&[f16]; K]) -> [[[f32; STEPS]; K]; R] {
+    use std::arch::x86_64::*;
+    const { assert!(STEPS == 8) };
+    let hd = qs[0].len();
+    assert!(qs.iter().all(|q| q.len() == hd) && blocks.iter().all(|b| b.len() >= hd * STEPS));
+    let mut out = [[[0.0f32; STEPS]; K]; R];
+    // SAFETY: block k's keys d*8 .. d*8+8 lie inside it and qs[r][d] inside its head, d < hd, by
+    // the assert; out holds R by K rows of eight.
+    unsafe {
+        let mut acc = [[_mm256_set1_ps(-0.0); K]; R];
+        let mut kv = [_mm256_setzero_ps(); K];
+        for d in 0..hd {
+            for (v, blk) in kv.iter_mut().zip(&blocks) {
+                *v = _mm256_cvtph_ps(_mm_loadu_si128(blk.as_ptr().add(d * STEPS) as *const __m128i));
+            }
+            for (acc, q) in acc.iter_mut().zip(&qs) {
+                let a = _mm256_set1_ps(*q.get_unchecked(d));
+                for (acc, v) in acc.iter_mut().zip(&kv) {
+                    *acc = _mm256_add_ps(*acc, _mm256_mul_ps(a, *v));
+                }
+            }
+        }
+        for (o, a) in out.iter_mut().zip(&acc) {
+            for (o, a) in o.iter_mut().zip(a) {
+                _mm256_storeu_ps(o.as_mut_ptr(), *a);
+            }
+        }
+    }
+    out
+}
+
+/// One row of a weighted-sum tile: a head's score row `w` (its `n` positions) and its `hd` outputs.
+struct SumRow<'a> {
+    w: &'a [f32],
+    o: &'a mut [f32],
+}
+
+/// The weighted sums of `rows` (heads sharing one key/value head, at most SUM_ROWS, ordered by
+/// `w.len()`), over that head's f16 values `vh` (`hd` per position) read in place. Each value is
+/// widened in a register (exact) once for every row of the tile; each element is still its own sum
+/// over the positions in order from 0, a multiply then an addition per position: `weighted_sums`'s
+/// bits over the widened values. Needs `f16_in_place()`.
+fn sum_rows_f16(vh: &[f16], hd: usize, rows: Vec<SumRow>) {
+    assert!(f16_in_place() && rows.iter().all(|r| r.o.len() == hd && vh.len() >= r.w.len() * hd));
+    assert!(rows.windows(2).all(|p| p[0].w.len() <= p[1].w.len()));
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the features the copies are compiled for were just asserted.
+    unsafe {
+        let m = rows.len();
+        let mut it = rows.into_iter();
+        let mut r = |_| it.next().unwrap();
+        match m {
+            0 => {}
+            1 => sum_tile_f16c::<1>(vh, hd, std::array::from_fn(&mut r)),
+            2 => sum_tile_f16c::<2>(vh, hd, std::array::from_fn(&mut r)),
+            3 => sum_tile_f16c::<3>(vh, hd, std::array::from_fn(&mut r)),
+            4 => sum_tile_f16c::<4>(vh, hd, std::array::from_fn(&mut r)),
+            _ => unreachable!("at most SUM_ROWS rows"),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn sum_tile_f16c<const R: usize>(vh: &[f16], hd: usize, mut rows: [SumRow; R]) {
+    let mut e0 = 0;
+    while e0 + SUM_REGS * STEPS <= hd {
+        // SAFETY: this function's features are the kernel's.
+        unsafe { sum_tile_regs::<R, SUM_REGS>(vh, hd, e0, &mut rows) };
+        e0 += SUM_REGS * STEPS;
+    }
+    while e0 + STEPS <= hd {
+        // SAFETY: as above.
+        unsafe { sum_tile_regs::<R, 1>(vh, hd, e0, &mut rows) };
+        e0 += STEPS;
+    }
+    for r in rows.iter_mut() {
+        r.o[e0..].fill(0.0);
+        for (p, &w) in r.w.iter().enumerate() {
+            for (ov, vv) in r.o[e0..].iter_mut().zip(&vh[p * hd + e0..(p + 1) * hd]) {
+                *ov += w * vv.to_f32();
+            }
+        }
+    }
+}
+
+/// Elements `e0 .. e0 + 8V` of every row's sums: the positions all rows see with each value
+/// widened once for all of them, then each row's own further positions, in order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn sum_tile_regs<const R: usize, const V: usize>(vh: &[f16], hd: usize, e0: usize, rows: &mut [SumRow; R]) {
+    use std::arch::x86_64::*;
+    const { assert!(STEPS == 8) };
+    assert!(e0 + V * STEPS <= hd && rows.iter().all(|r| vh.len() >= r.w.len() * hd && r.o.len() >= e0 + V * STEPS));
+    let n0 = rows.iter().map(|r| r.w.len()).min().unwrap_or(0);
+    // SAFETY: position p's elements e0 .. e0+8V lie inside vh for p < each row's n (asserted), and
+    // the row's outputs e0 .. e0+8V inside its o.
+    unsafe {
+        let load = |p: usize, v: usize| _mm256_cvtph_ps(_mm_loadu_si128(vh.as_ptr().add(p * hd + e0 + v * STEPS) as *const __m128i));
+        let mut acc = [[_mm256_setzero_ps(); V]; R];
+        let mut val = [_mm256_setzero_ps(); V];
+        for p in 0..n0 {
+            for (v, x) in val.iter_mut().enumerate() {
+                *x = load(p, v);
+            }
+            for (acc, r) in acc.iter_mut().zip(rows.iter()) {
+                let w = _mm256_set1_ps(*r.w.get_unchecked(p));
+                for (a, x) in acc.iter_mut().zip(&val) {
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(w, *x));
+                }
+            }
+        }
+        for (acc, r) in acc.iter_mut().zip(rows.iter_mut()) {
+            for p in n0..r.w.len() {
+                let w = _mm256_set1_ps(*r.w.get_unchecked(p));
+                for (v, a) in acc.iter_mut().enumerate() {
+                    *a = _mm256_add_ps(*a, _mm256_mul_ps(w, load(p, v)));
+                }
+            }
+            for (v, a) in acc.iter().enumerate() {
+                _mm256_storeu_ps(r.o.as_mut_ptr().add(e0 + v * STEPS), *a);
+            }
+        }
+    }
+}
+
 /// Positions per score task.
 const SCORE_SPAN: usize = 64;
 /// Blocks of keys a score step takes at once: that many independent sums in flight.
@@ -1440,6 +1721,14 @@ const SCORE_BLOCKS: usize = 4;
 const SCORE_QUERIES: usize = 8;
 /// Queries per weighted-sum task, which read the same values.
 const SUM_QUERIES: usize = 4;
+/// (Query, head) rows of an in-place score tile, which share each widened key.
+const SCORE_ROWS: usize = 4;
+/// Blocks of keys an in-place score tile takes at once.
+const TILE_BLOCKS: usize = 2;
+/// (Query, head) rows of an in-place weighted-sum tile, which share each widened value.
+const SUM_ROWS: usize = 2;
+/// Registers of eight elements each row of an in-place weighted-sum tile holds.
+const SUM_REGS: usize = 4;
 /// Positions of values the weighted sum widens at a time: 16 KiB of f32 at the 0.6B's head size.
 const VSUM_RUN: usize = 32;
 
@@ -1893,6 +2182,7 @@ mod tests {
 
     #[test]
     fn a_prompt_fed_to_the_card_in_chunks_leaves_the_token_logits_and_cache_of_one_token_at_a_time() {
+        let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x5eed_9a11_c0de_f00d);
         let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
         let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
@@ -1938,6 +2228,7 @@ mod tests {
 
     #[test]
     fn a_model_with_experts_reads_a_prompt_on_the_card_without_rounding_it_to_int8() {
+        let _card = crate::gpu::card_shared();
         // Rounding the 30B's activations to int8 moved its text at ~4k tokens where main's f32 chunks
         // did not, so a model with experts keeps the f32 GEMM: chunks of 64 within CHUNK_TOL_EXPERTS.
         let mut rnd = xorshift(0x0e9e_47a5_c0de_beef);
@@ -1970,6 +2261,7 @@ mod tests {
 
     #[test]
     fn a_card_with_an_f16_cache_holds_the_f32_values_rounded_and_reads_chunks_as_one_token_at_a_time() {
+        let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0f16_ca5e_d00d_b10b);
         let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
         let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
@@ -2047,7 +2339,9 @@ mod tests {
         let mut rnd = xorshift(0x5eed_a77e_0000_0001);
         let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
         let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-        for (hd, nh, nkv) in [(128, 4, 2), (80, 6, 3)] {
+        // Groups of 2 (the 0.6B's), 8 (the 30B's), 1 and 3: tiles of rows filled, cut short and
+        // spanning queries; head sizes leaving no remainder, a remainder of eights, and one under eight.
+        for (hd, nh, nkv) in [(128, 4, 2), (80, 6, 3), (128, 8, 1), (64, 2, 2), (20, 3, 1)] {
             let heads = Heads { hd, nh, nkv };
             let (kvd, qd, cap, pos0, b) = (nkv * hd, nh * hd, 200, 70, 61);
             let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f()).collect();

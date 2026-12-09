@@ -2654,6 +2654,21 @@ impl Gpu {
     }
 }
 
+/// The card, as a test holds it. A test that captures a graph holds it alone; every other test that
+/// makes a context shares it. In one process, the first stream of each new CudaContext synchronizes
+/// the whole context, which a capture under way on another thread refuses
+/// (CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED), and the refusal invalidates that capture.
+#[cfg(test)]
+static CARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+pub(crate) fn card_shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    CARD.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+#[cfg(test)]
+pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
+    CARD.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
@@ -2691,6 +2706,7 @@ mod tests {
     #[test]
     fn the_int8_gemm_sums_each_q8_0_block_exactly_and_scales_it_as_the_cpu_reference_does() {
         use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
         let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
             return println!("SKIPPED — the card has no mma over s8");
@@ -2750,6 +2766,7 @@ mod tests {
     #[test]
     fn one_launch_over_three_matrices_leaves_the_bits_of_three_launches() {
         use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
         let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
             return println!("SKIPPED — the card has no mma over s8");
@@ -2854,6 +2871,7 @@ mod tests {
     #[test]
     fn a_prompt_attends_on_tensor_cores_within_f16_rounding_of_exact_attention() {
         use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
         let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
             return println!("SKIPPED — the card has no mma over f16");
@@ -2900,6 +2918,7 @@ mod tests {
     #[test]
     fn a_norm_and_swiglu_that_round_their_output_leave_the_bits_of_rounding_it_after() {
         use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
         let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
             return println!("SKIPPED — the card has no mma over s8");
@@ -3167,6 +3186,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
 
     #[test]
     fn a_faster_flash_attention_keeps_every_bit_of_mains() {
+        let _card = super::card_shared();
         let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         let module = flash_module(&ctx);
         // The 30B's heads and the 0.6B's; chunks from one row to a full 1024 after short and long
@@ -3191,6 +3211,7 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
     #[test]
     #[ignore]
     fn flash_bench() {
+        let _card = super::card_shared();
         let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
         let module = flash_module(&ctx);
         for name in ["attn_flash_main_h", "attn_flash_h"] {
