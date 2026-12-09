@@ -527,6 +527,86 @@ bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-
 context less the 256 tokens to generate and the chat template. `bench-press` is the harness at
 [agentic-underground/bench-press](https://github.com/agentic-underground/bench-press).
 
+## The first token, from launch and from ready — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `d74cdae`, 2026-12-10
+
+The race above at lemur `d74cdae`, timed on two clocks. **Cold** is launch → first token: the
+process is spawned and the clock stops at the first generated token, load included. It is what a
+one-shot command waits. **Warm** is ready → first token: the model is loaded and the clock starts
+when the prompt is sent. It is what a running server waits. Cold is load time plus warm.
+
+lemur runs three ways, all at `d74cdae`:
+
+- **board flags**: the placement of the race above, `--vram 48 --vram-experts 8 --experts-file none`.
+- **a fresh install's first run**: `--fit` and no counts file. lemur places the model on the card
+  itself, its default.
+- **after learning on this prompt set**: `--fit` with a counts file that starts empty for each prompt
+  length. lemur counts which experts each run chose and, on the next run, loads the most chosen
+  onto the card before it reads the prompt. Run 1 writes the file and is a fresh install's first
+  run again (cold 3.19, 4.92 and 7.91 s; warm 2.63, 4.36 and 7.35 s). Runs 2 and 3 are listed
+  below. Every run at one length reads the same prompt, so this is learning on the very prompt that
+  is then timed: a best case.
+
+These are two points in one install's life, not two products. llama.cpp `llama-server` build
+`aa16847` runs with `-ngl 999 --n-cpu-moe 34`, temperature 0, top-k 1, its prompt cache off.
+Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on one RTX 3090 (24 GB)
+of the server, the other card hidden. The prompt is a RULER needle-in-a-haystack document; each run
+generates 256 tokens with the end of text ignored, and every answer was checked correct. The four
+setups alternate run by run, three rounds per length. A process outside the race that uses the
+cards stood aside for each hold. The server's load average was under 2 at the start of each hold
+and rose to as much as 4.0 within it.
+
+| prompt tokens | runtime | cold, median of 3 | warm, median of 3 | decode tok/s | runs: cold · warm | peak VRAM |
+|---|---|---|---|---|---|---|
+| 240 | lemur, board flags | 3.44 s | 2.89 s | 41.8 | 4.80 · 3.44 · 3.30 and 2.95 · 2.89 · 2.75 | 9,826 MiB |
+| 240 | lemur, a fresh install's first run | **3.32 s** | 2.75 s | **74.6** | 3.26 · 3.34 · 3.32 and 2.69 · 2.75 · 2.76 | 18,050 MiB |
+| 240 | lemur, after learning (runs 2 and 3) | 3.37 · 3.64 s | **0.82 · 1.03 s** | 92.6 · 84.0 | | 20,066 MiB |
+| 240 | llama.cpp (`aa16847`) | 3.82 s | 1.55 s | 28.9 | 3.92 · 3.77 · 3.82 and 1.55 · 1.55 · 1.57 | 10,488 MiB |
+| 1008 | lemur, board flags | 4.73 s | 4.16 s | 33.6 | 4.73 · 4.72 · 4.90 and 4.16 · 4.16 · 4.34 | 9,954 MiB |
+| 1008 | lemur, a fresh install's first run | 4.90 s | 4.34 s | **76.5** | 4.79 · 5.12 · 4.90 and 4.23 · 4.56 · 4.34 | 23,266 MiB |
+| 1008 | lemur, after learning (runs 2 and 3) | **4.43 · 4.51 s** | **1.64 · 1.68 s** | 84.0 · 84.4 | | 23,266 MiB |
+| 1008 | llama.cpp (`aa16847`) | 5.22 s | 2.96 s | 29.5 | 5.22 · 5.21 · 5.22 and 2.95 · 2.96 · 2.96 | 10,562 MiB |
+| 3840 | lemur, board flags | 10.50 s | 9.94 s | 30.2 | 10.47 · 10.50 · 10.56 and 9.89 · 9.94 · 9.99 | 10,210 MiB |
+| 3840 | lemur, a fresh install's first run | 8.27 s | 7.69 s | **73.4** | 8.40 · 8.27 · 8.22 and 7.83 · 7.69 · 7.64 | 23,522 MiB |
+| 3840 | lemur, after learning (runs 2 and 3) | **7.88 · 7.48 s** | **4.86 · 4.71 s** | 75.5 · 75.0 | | 23,522 MiB |
+| 3840 | llama.cpp (`aa16847`) | 10.25 s | 8.01 s | 29.2 | 10.25 · 10.28 · 10.25 and 8.02 · 8.01 · 8.00 | 10,830 MiB |
+
+**From launch, a fresh install of lemur reaches the first token sooner than llama.cpp at every
+length: 1.15× at 240 tokens, 1.07× at 1008 and 1.24× at 3840. From ready, llama.cpp is sooner at
+240 and 1008 tokens, 1.77× and 1.47×, and lemur is 1.04× sooner at 3840. lemur decodes 2.5–2.6×
+faster at every length.** Ratios are of the medians.
+
+**After learning, a running lemur reaches the first token 1.5–1.9× sooner than llama.cpp at every
+length. A one-shot command is not faster at 240 tokens: it is slower.** A learned run loads its
+counted experts first, so its load takes 2.55–3.02 s against a fresh run's 0.55–0.58 s. At 240
+tokens that costs more than the shorter prompt saves: cold 3.37 and 3.64 s against a fresh
+install's 3.32. At 1008 and 3840 tokens it costs less, and the learned cold is the soonest of all.
+That load at `d74cdae` is lemur's to fix.
+
+With board flags, lemur keeps about 10 GB on the card, as llama.cpp does, and at 3840 tokens it is
+behind llama.cpp on both clocks: 10.50 s against 10.25 from launch, 9.94 s against 8.01 from ready.
+`--fit` fills the card instead, up to 23,522 MiB of its 24,576.
+
+```sh
+# board flags
+bench-press one --runtime lemur --bin target/release/lemur --model Qwen3-30B-A3B-Q8_0.gguf \
+    --machine-class 3090 --where gpu --layers 48 --extra "--vram-experts 8 --experts-file none" \
+    --len 512 --max-tokens 256 --ignore-eos --out runs.jsonl
+# a fresh install's first run
+bench-press one --runtime lemur --bin target/release/lemur --model Qwen3-30B-A3B-Q8_0.gguf \
+    --machine-class 3090 --where gpu --fit --extra "--experts-file none" \
+    --len 512 --max-tokens 256 --ignore-eos --out runs.jsonl
+# after learning: the same, three times, with a counts file that does not exist before the first
+bench-press one --runtime lemur --bin target/release/lemur --model Qwen3-30B-A3B-Q8_0.gguf \
+    --machine-class 3090 --where gpu --fit --extra "--experts-file counts.json" \
+    --len 512 --max-tokens 256 --ignore-eos --out runs.jsonl
+bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-30B-A3B-Q8_0.gguf \
+    --machine-class 3090 --where gpu --layers 48 --extra "--n-cpu-moe 34" \
+    --len 512 --max-tokens 256 --ignore-eos --out runs.jsonl
+```
+
+`--len 1280` gives the 1008-token prompt and `--len 4096` the 3840-token one. Each record carries
+both clocks: `timings.cold_ttft_s` and `timings.ttft_s`.
+
 ## Packed CPU decode, and the file's pages let go — Qwen3-0.6B, lemur `b0cbea5` against `c8fbfa4`, the server, 2026-12-10
 
 From `c8fbfa4`, decode on the CPU reads the same packed matrices the prompt reads, and lets go of the
