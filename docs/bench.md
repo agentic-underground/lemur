@@ -345,7 +345,7 @@ with a run it overlapped was run again whole.
 ## Reading the prompt, and decode after it — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `ffd9621`, 2026-12-09
 
 Every race above times decode after a short prompt. This one also times how fast each runtime
-**reads** the prompt, at two prompt lengths. Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256
+**reads** the prompt, at three prompt lengths. Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256
 `4ad960d180b16f56…`, the file of the race above) on one RTX 3090 (24 GB) of the server, the other
 card hidden from both runtimes. lemur at `ffd9621` with `--vram 48 --vram-experts 8 --experts-file
 none`; llama.cpp `llama-server` build `aa16847` with `-ngl 999 --n-cpu-moe 34`, temperature 0,
@@ -359,11 +359,13 @@ generates 256 tokens with the end of text ignored, and every answer was checked 
 | 240 | llama.cpp (`aa16847`) | **153.5** | 154.5 · 151.6 · 153.5 | 29.8 | 29.9 · 29.8 · 29.6 |
 | 1008 | lemur (`ffd9621`) | 53.7 | 53.7 · 54.4 · 53.6 | **33.6** | 34.3 · 33.6 · 33.0 |
 | 1008 | llama.cpp (`aa16847`) | **339.6** | 340.8 · 339.6 · 337.6 | 29.6 | 29.6 · 29.9 · 29.2 |
+| 3840 | lemur (`ffd9621`) | 63.0 | 61.1 · 63.0 · 63.6 | 29.4 | 27.5 · 29.4 · 29.7 |
+| 3840 | llama.cpp (`aa16847`) | **477.1** | 473.0 · 477.1 · 477.8 | 29.4 | 28.4 · 29.4 · 29.9 |
 
-**llama.cpp reads the prompt 4.65× faster at 240 tokens and 6.32× faster at 1008; lemur decodes
-1.31× and 1.14× faster after them.** lemur reads a 30B prompt through the same expert path as
-decode; that is lemur's to fix, and the decode lead narrows as the prompt grows, as in the race
-above. A process outside the race uses both cards in bursts and was not paused, as in the races
+**llama.cpp reads the prompt 4.65× faster at 240 tokens, 6.32× faster at 1008 and 7.57× faster at
+3840; lemur decodes 1.31× and 1.14× faster after the first two, and the two tie at 29.4 after
+3840.** lemur reads a 30B prompt through the same expert path as decode; that is lemur's to fix,
+and the decode lead narrows as the prompt grows, as in the race above. A process outside the race uses both cards in bursts and was not paused, as in the races
 above.
 
 ```sh
@@ -375,7 +377,8 @@ bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-
     --len 512 --max-tokens 256 --ignore-eos --out runs.jsonl
 ```
 
-`--len 512` gives the 240-token prompt and `--len 1280` the 1008-token one: the prompt fills the
+`--len 512` gives the 240-token prompt, `--len 1280` the 1008-token one and `--len 4096` the
+3840-token one: the prompt fills the
 context less the 256 tokens to generate and the chat template. `bench-press` is the harness at
 [agentic-underground/bench-press](https://github.com/agentic-underground/bench-press).
 
