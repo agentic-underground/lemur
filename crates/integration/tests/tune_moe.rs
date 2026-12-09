@@ -86,7 +86,7 @@ fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastes
     let top = budgets.iter().copied().fold(0.0, f64::max);
     assert_eq!(fit["top_gib"].as_f64(), Some(top), "the recorded top is not the largest budget measured: {fit}");
     for c in cands.iter().filter(|c| c.pointer("/experts/vram_gib").and_then(|x| x.as_f64()).is_some_and(|b| b > 0.0)) {
-        // A first run fills the cache as tokens choose experts; the runs after it start preloaded.
+        // A first run fills the cache as tokens choose experts; the runs after it carry its counts.
         assert!(n(c, "/experts/first_run_tok_s") > 0.0, "no first run kept: {c}");
     }
 

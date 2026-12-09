@@ -538,10 +538,10 @@ extern "C" __global__ void attn_partial_h(float* part, const float* q, const uns
 template <typename C>
 __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C* kc, const C* vc,
                                              int nh, int nkv, const int* posp, float scale, int B) {
-    // Qs[128][64]: the block's 64 query vectors, read from q once; then Ks[32][65] for a slice of 32
-    // dimensions, or Vs[32][128] for half a tile, in the 16 KiB after them. 48 KiB in all.
-    __shared__ __align__(16) float sh[128 * 64 + 32 * 128];
-    float *Qs = sh, *Ks = sh + 128 * 64, *Vs = sh + 128 * 64;
+    // Qs[128][64]: the block's 64 query vectors, read from q once; then Ks[32][68] for a slice of 32
+    // dimensions, or Vs[16][128] and Ps[16][68] for a quarter of a tile, in the 12.25 KiB after them.
+    __shared__ __align__(16) float sh[128 * 64 + 16 * 128 + 16 * 68];
+    float *Qs = sh, *Ks = sh + 128 * 64, *Vs = sh + 128 * 64, *Ps = Vs + 16 * 128;
     const int hd = 128;
     int kvh = blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp;
     int g0 = blockIdx.y * 64, ng = B * G;
@@ -621,23 +621,25 @@ __device__ __forceinline__ void attn_flash_t(float* att, const float* q, const C
 #pragma unroll
             for (int j = 0; j < 8; j++) o[i][j] *= alpha;
         }
-        // Position r's probabilities are s[.][r / 16] of lane r % 16 in this thread's half-warp: a
-        // shuffle hands the values themselves over, so every product and its order are main's.
-        int half = tid & 16;
+        // Quarter h of the tile is positions 16h + r, whose probabilities thread (ty, r) holds as
+        // s[.][h]: each thread stores its four in Ps once, and every thread reads a position's four
+        // for its queries in one 16-byte read. The values themselves pass, so every product and its
+        // order are main's. Rows 68 apart: a quarter-warp's stores fall in distinct banks.
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < 4; h++) {
             __syncthreads();
 #pragma unroll
-            for (int u = 0; u < 4; u++) {
-                int i = tid + 256 * u, r = i >> 5, d4 = (i & 31) * 4, t = t0 + 32 * h + r;
+            for (int u = 0; u < 2; u++) {
+                int i = tid + 256 * u, r = i >> 5, d4 = (i & 31) * 4, t = t0 + 16 * h + r;
                 *(float4*)&Vs[r * 128 + d4] = t < top ? kv_ld4(vc, (size_t)t * kvd + kvh * hd + d4) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
+            *(float4*)&Ps[tx * 68 + 4 * ty] = make_float4(s[0][h], s[1][h], s[2][h], s[3][h]);
             __syncthreads();
 #pragma unroll
-            for (int r = 0; r < 32; r++) {
+            for (int r = 0; r < 16; r++) {
                 float p[4], v[8];
-#pragma unroll
-                for (int i = 0; i < 4; i++) p[i] = __shfl_sync(0xffffffffu, s[i][(32 * h + r) >> 4], half | (r & 15));
+                float4 pv = *(const float4*)&Ps[r * 68 + 4 * ty];
+                p[0] = pv.x, p[1] = pv.y, p[2] = pv.z, p[3] = pv.w;
                 // Output dimensions 4tx..4tx+3 and 64+4tx..64+4tx+3: two 16-byte reads of V a
                 // position. No sum crosses threads here, so which thread owns a dimension is free.
                 float4 va = *(const float4*)&Vs[r * 128 + 4 * tx], vb = *(const float4*)&Vs[r * 128 + 64 + 4 * tx];
@@ -1149,13 +1151,36 @@ extern "C" __global__ void q8_rows(const unsigned char* w, unsigned char* out, i
     round_row((const signed char*)w + (size_t)r * cols, scale, (signed char*)out + (size_t)r * cols, (float*)(out + (size_t)rows * cols) + r, cols);
 }
 
-// The fast prompt's tokens: each token's int8 values with a scale per 32 (quant_q8's) rounded again
-// with one scale for the token, into tq and t[token]. One block a token.
-extern "C" __global__ void q8_tokens(const unsigned char* xq, const float* xd, unsigned char* tq, float* t, int cols) {
-    int r = blockIdx.x;
-    const float* d = xd + (size_t)r * (cols / 32);
-    auto scale = [&](int k) { return d[k]; };
-    round_row((const signed char*)xq + (size_t)r * cols, scale, (signed char*)tq + (size_t)r * cols, t + r, cols);
+// The fast prompt's tokens: each token's f32 values rounded once to int8 with one scale for the token,
+// amax / 127, nearest even, into tq and t[token]. One block of 256 a token; the values are read once,
+// four at a time, and held in registers: cols a multiple of 4, at most 4096.
+extern "C" __global__ void __launch_bounds__(256) q8_tokens(const float* x, unsigned char* tq, float* t, int cols) {
+    __shared__ float red[8];
+    const float4* xr = (const float4*)(x + (size_t)blockIdx.x * cols);
+    int n4 = cols / 4;
+    float4 v[4];
+    float a = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int i = threadIdx.x + 256 * j;
+        v[j] = i < n4 ? xr[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        a = fmaxf(a, fmaxf(fmaxf(fabsf(v[j].x), fabsf(v[j].y)), fmaxf(fabsf(v[j].z), fabsf(v[j].w))));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = a;
+    __syncthreads();
+    a = red[0];
+    #pragma unroll
+    for (int w = 1; w < 8; w++) a = fmaxf(a, red[w]);
+    float s = a / 127.0f, inv = s > 0.0f ? 1.0f / s : 0.0f;
+    char4* out = (char4*)(tq + (size_t)blockIdx.x * cols);
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int i = threadIdx.x + 256 * j;
+        if (i < n4) out[i] = make_char4(__float2int_rn(v[j].x * inv), __float2int_rn(v[j].y * inv), __float2int_rn(v[j].z * inv), __float2int_rn(v[j].w * inv));
+    }
+    if (threadIdx.x == 0) t[blockIdx.x] = s;
 }
 
 // Two f32 to one f16 pair, lo in the low half: the order an mma fragment holds neighbouring columns in.
@@ -1455,7 +1480,11 @@ struct ExpertCache {
     budget: u64,
     held: u64,
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
+    /// This run's choices of each expert; what earlier runs chose is `carried`.
     uses: Vec<u32>,
+    /// The counts earlier runs left, kept only to be saved with this run's: a run that chose its
+    /// experts by them was slower to its first token and decoded slower on both a 3090 and a 3060.
+    carried: Vec<u32>,
     /// `uses` when the prompt ended; empty until then. Swaps are judged on the choices made since,
     /// so a long prompt's counts cannot hold the cache against what decode chooses.
     base: Vec<u32>,
@@ -1502,8 +1531,7 @@ fn cpu_runs(rows_of: &[usize], resident: impl Fn(usize) -> bool, prompt_rows: Op
 type CpuExpertsOut = (CudaSlice<f32>, HashMap<usize, usize>);
 
 /// What the expert cache did with this run's choices. Every choice is exactly one of `in_vram`,
-/// `copied_in` or `on_cpu`; `preloaded` experts were copied before the run, from earlier counts;
-/// `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
+/// `copied_in` or `on_cpu`; `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExpertStats {
     pub chosen: u64,
@@ -1511,7 +1539,6 @@ pub struct ExpertStats {
     pub copied_in: u64,
     pub copied_bytes: u64,
     pub on_cpu: u64,
-    pub preloaded: u64,
     pub evicted: u64,
     pub held: u64,
     pub held_bytes: u64,
@@ -1554,11 +1581,19 @@ const COPY_PRICE: u32 = 11;
 /// positions left (39.1 against 52.6 tok/s) and faster with 1024 (60.4 against 57.1).
 const FILL_PRICE: u32 = 32;
 
-/// Whether copying an expert before the run pays: counted `uses` times over `prior_positions`, it is
-/// expected uses × positions ÷ prior_positions times in a run of `positions`, and must be expected
-/// COPY_PRICE times.
-fn preload_pays(uses: u32, positions: usize, prior_positions: f64) -> bool {
-    f64::from(uses) * positions as f64 / prior_positions.max(1.0) >= f64::from(COPY_PRICE)
+impl ExpertCache {
+    /// Take the counts earlier runs left: kept to be saved, and never consulted by this run.
+    fn carry(&mut self, prior: Vec<u32>) {
+        self.carried = prior;
+    }
+
+    /// What to save: this run's choices added to the ones it carried.
+    fn counts_to_save(&self) -> Vec<u32> {
+        if self.carried.is_empty() {
+            return self.uses.clone();
+        }
+        self.uses.iter().zip(&self.carried).map(|(a, b)| a.saturating_add(*b)).collect()
+    }
 }
 
 /// The resident a newcomer would displace: the one of least `heat`, the lowest (layer, expert) among
@@ -1959,19 +1994,24 @@ impl Gpu {
         Ok(true)
     }
 
-    /// qx's `b` tokens of `cols` int8 values, a scale per 32, rounded again with one scale a token
-    /// into qx.tq and qx.t, for the fast prompt's GEMM.
-    fn round_tokens(&self, b: usize, cols: usize, qx: &mut Q8x) -> Result<(), String> {
+    /// Whether the opt-in fast prompt is on (`fast_prompt`).
+    fn fast(&self) -> bool {
+        self.layers.first().is_some_and(|l| l.q.fast.is_some())
+    }
+
+    /// x's `b` tokens of `cols` f32 values rounded once with one scale a token into qx.tq and qx.t,
+    /// for the fast prompt's GEMM.
+    fn round_tokens(&self, x: &CudaSlice<f32>, b: usize, cols: usize, qx: &mut Q8x) -> Result<(), String> {
         let f = self.f.fast_tokens.as_ref().ok_or("GPU: no fast prompt on this card")?;
-        if qx.tq.len() < b * cols || qx.t.len() < b {
-            return Err(format!("GPU: fast prompt scratch holds {} values, a {b}-token matmul needs {}", qx.tq.len(), b * cols));
+        if qx.tq.len() < b * cols || qx.t.len() < b || x.len() < b * cols || cols % 4 != 0 || cols > 4096 {
+            return Err(format!("GPU: the fast prompt rounds tokens of at most 4096 values, a multiple of 4, into {} bytes; a {b}-token matmul of {cols}", qx.tq.len()));
         }
         let ci = cols as i32;
         let cfg = LaunchConfig { grid_dim: (b as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(f);
-        l.arg(&qx.q).arg(&qx.d).arg(&mut qx.tq).arg(&mut qx.t).arg(&ci);
-        // SAFETY: qx holds b*cols int8 and b*cols/32 scales (q8_scratch, checked by every caller
-        // first); tq b*cols bytes and t b floats, checked above.
+        l.arg(x).arg(&mut qx.tq).arg(&mut qx.t).arg(&ci);
+        // SAFETY: x holds b*cols floats, cols a multiple of 4 and at most 4096; tq b*cols bytes and t
+        // b floats; all checked above.
         unsafe { l.launch(cfg) }.map_err(e("q8_tokens")).map(|_| ())
     }
 
@@ -2098,10 +2138,9 @@ impl Gpu {
         Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed })
     }
 
-    /// Give MoE experts up to `bytes` of VRAM. With `prior` — the use counts an earlier run left —
-    /// the hottest experts are copied now, hottest first, while the budget lasts and a run of
-    /// `positions` is expected to choose each often enough to repay its copy ([`preload_pays`]).
-    pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>, positions: usize, net: &Qwen3, file: &[u8]) -> Result<(), String> {
+    /// Give MoE experts up to `bytes` of VRAM, filled as tokens choose them. `prior`, the use counts
+    /// earlier runs left, is carried to be saved with this run's and steers nothing.
+    pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>) -> Result<(), String> {
         let mut cache = self.cache.lock().unwrap();
         cache.budget = bytes;
         cache.stats.asked_bytes = bytes;
@@ -2109,31 +2148,14 @@ impl Gpu {
         if prior.len() != cache.uses.len() {
             return Err(format!("the expert use counts hold {} experts; this placement has {}", prior.len(), cache.uses.len()));
         }
-        cache.uses = prior;
-        let mut hot: Vec<usize> = (0..cache.uses.len()).filter(|&i| cache.uses[i] > 0).collect();
-        hot.sort_by(|&a, &b| cache.uses[b].cmp(&cache.uses[a]).then(a.cmp(&b)));
-        // Each position chooses `used` experts in every layer.
-        let layers = cache.uses.len() / self.experts.max(1);
-        let total: u64 = cache.uses.iter().map(|&u| u64::from(u)).sum();
-        let prior_positions = total as f64 / (layers * cache.used).max(1) as f64;
-        for i in hot {
-            if !preload_pays(cache.uses[i], positions, prior_positions) {
-                break;
-            }
-            let (li, ex) = (i / self.experts, i % self.experts);
-            let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else { continue };
-            if !cache.admit(&self.stream, file, li, ex, m)? {
-                break;
-            }
-            cache.stats.preloaded += 1;
-        }
-        self.stream.synchronize().map_err(e("sync"))
+        cache.carry(prior);
+        Ok(())
     }
 
     /// How many times each expert of each placed layer has been chosen, earlier runs included:
     /// `experts_per_layer` counts per layer.
     pub fn expert_uses(&self) -> (usize, Vec<u32>) {
-        (self.experts, self.cache.lock().unwrap().uses.clone())
+        (self.experts, self.cache.lock().unwrap().counts_to_save())
     }
 
     /// A prompt of `prompt_tokens` tokens is about to be read in chunks: how short it is decides
@@ -2319,9 +2341,10 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("add_rmsnorm")).map(|_| ())
     }
 
-    /// Whether a chunk of `b` rows multiplies on the int8 path, so its matrix inputs are rounded.
+    /// Whether a chunk of `b` rows multiplies on the exact int8 path, so its matrix inputs are rounded
+    /// per 32 by the kernel before them. The fast prompt rounds per token in the matmul instead.
     fn rounds(&self, b: usize) -> bool {
-        b >= GEMM_MIN && self.int8_prompt()
+        b >= GEMM_MIN && self.int8_prompt() && !self.fast()
     }
 
     /// `add_rmsnorm_rows` over a chunk of `rows`, which on the int8 path also rounds h into qx in the
@@ -2375,21 +2398,20 @@ impl Gpu {
             return Ok(());
         };
         self.q8_scratch(b, cols as usize, qx)?;
-        if round {
+        // The opt-in fast prompt: its weight copies, and x rounded once per token.
+        let fast = match &self.f.fast3 {
+            Some(f) if ms.iter().all(|(m, _)| m.fast.is_some()) => Some(f),
+            _ => None,
+        };
+        if fast.is_some() {
+            self.round_tokens(x, b, cols as usize, qx)?;
+        } else if round {
             self.round_q8(x, b, cols as usize, qx)?;
         }
         let tiles: u32 = ms.iter().map(|(m, _)| (m.rows as u32).div_ceil(64)).sum();
         let (bi, zero) = (b as i32, 0i32);
         let cfg = LaunchConfig { grid_dim: mma_grid(tiles, b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         let two = ms.len() == 2;
-        // The opt-in fast prompt: its weight copies, and the tokens rounded again.
-        let fast = match &self.f.fast3 {
-            Some(f) if ms.iter().all(|(m, _)| m.fast.is_some()) => Some(f),
-            _ => None,
-        };
-        if fast.is_some() {
-            self.round_tokens(b, cols as usize, qx)?;
-        }
         let (kernel, xq, xd) = match fast {
             Some(f) => (f, &qx.tq, &qx.t),
             None => (mma3, &qx.q, &qx.d),
@@ -2435,18 +2457,18 @@ impl Gpu {
             // 8-bit activations move the 30B's text at ~4k tokens; the user keeps it exact.
             if let (Some(mma), true) = (&self.f.mma, self.int8_prompt()) {
                 self.q8_scratch(b, m.cols as usize, qx)?;
-                if round {
-                    self.round_q8(x, b, m.cols as usize, qx)?;
-                }
                 let cfg = LaunchConfig { grid_dim: mma_grid((m.rows as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                // The opt-in fast prompt: its weight copy, and the tokens rounded again.
+                // The opt-in fast prompt: its weight copy, and x rounded once per token.
                 if let (Some(f), Some(w)) = (&self.f.fast, &m.fast) {
-                    self.round_tokens(b, m.cols as usize, qx)?;
+                    self.round_tokens(x, b, m.cols as usize, qx)?;
                     let mut l = self.stream.launch_builder(f);
                     l.arg(w).arg(&qx.tq).arg(&qx.t).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
                     // SAFETY: w holds q8_rows' rows*cols int8 and rows f32; tq b*cols int8 and t b
                     // floats, checked by round_tokens; y has b*rows floats.
                     return unsafe { l.launch(cfg) }.map_err(e("q8_fast_gemm")).map(|_| ());
+                }
+                if round {
+                    self.round_q8(x, b, m.cols as usize, qx)?;
                 }
                 let mut l = self.stream.launch_builder(mma);
                 l.arg(&m.w).arg(&qx.q).arg(&qx.d).arg(y).arg(&m.rows).arg(&m.cols).arg(&bi);
@@ -3200,24 +3222,23 @@ mod tests {
         (v.iter().map(|a| (a * inv).round_ties_even() as i8).collect(), s)
     }
 
-    /// The fast prompt's GEMM on the CPU: every weight row and every token's int8 values (each value
-    /// its own Q8_0 block's int8 times that block's scale) rounded again with one scale for the whole
-    /// row or token, the products summed exactly as integers over all of cols, then
-    /// `sum * s_row * s_token`.
-    fn fast_reference(q: &[i8], dw: &[f32], xq: &[i8], xd: &[f32], rows: usize, cols: usize, b: usize) -> (Vec<i8>, Vec<f32>, Vec<i8>, Vec<f32>, Vec<f32>) {
+    /// The fast prompt's GEMM on the CPU: every weight row (each value its own Q8_0 block's int8 times
+    /// that block's scale) rounded again with one scale for the whole row, every token's f32 values
+    /// rounded once with one scale for the token, the products summed exactly as integers over all of
+    /// cols, then `sum * s_row * s_token`.
+    fn fast_reference(q: &[i8], dw: &[f32], x: &[f32], rows: usize, cols: usize, b: usize) -> (Vec<i8>, Vec<f32>, Vec<i8>, Vec<f32>, Vec<f32>) {
         let nblk = cols / 32;
-        let whole = |q: &[i8], d: &[f32], n: usize| -> (Vec<i8>, Vec<f32>) {
+        let whole = |n: usize, v: &dyn Fn(usize, usize) -> f32| -> (Vec<i8>, Vec<f32>) {
             let (mut out, mut s) = (Vec::new(), Vec::new());
             for r in 0..n {
-                let v: Vec<f32> = (0..cols).map(|i| q[r * cols + i] as f32 * d[r * nblk + i / 32]).collect();
-                let (rq, rs) = round_whole(&v);
+                let (rq, rs) = round_whole(&(0..cols).map(|i| v(r, i)).collect::<Vec<f32>>());
                 out.extend(rq);
                 s.push(rs);
             }
             (out, s)
         };
-        let (wq, ws) = whole(q, dw, rows);
-        let (tq, ts) = whole(xq, xd, b);
+        let (wq, ws) = whole(rows, &|r, i| q[r * cols + i] as f32 * dw[r * nblk + i / 32]);
+        let (tq, ts) = whole(b, &|r, i| x[r * cols + i]);
         let mut y = vec![0f32; b * rows];
         for c in 0..b {
             for r in 0..rows {
@@ -3260,8 +3281,7 @@ mod tests {
             }
         }
         let dw: Vec<f32> = dh.iter().map(|h| h.to_f32()).collect();
-        let (xq, xd, _) = q8_q8_reference(&q, &dw, &x, rows, cols, b);
-        let (want_wq, want_ws, want_tq, want_ts, want_y) = fast_reference(&q, &dw, &xq, &xd, rows, cols, b);
+        let (want_wq, want_ws, want_tq, want_ts, want_y) = fast_reference(&q, &dw, &x, rows, cols, b);
 
         let stream = ctx.new_stream().unwrap();
         let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
@@ -3273,8 +3293,7 @@ mod tests {
         );
         let w = stream.clone_htod(&split_q8_0(&raw, cols)).unwrap();
         let mut wf = stream.alloc_zeros::<u8>(rows * cols + 4 * rows).unwrap();
-        let xqs = stream.clone_htod(&xq.iter().map(|&v| v as u8).collect::<Vec<u8>>()).unwrap();
-        let xds = stream.clone_htod(&xd).unwrap();
+        let xs = stream.clone_htod(&x).unwrap();
         let mut tq = stream.alloc_zeros::<u8>(b * cols).unwrap();
         let mut ts = stream.alloc_zeros::<f32>(b).unwrap();
         let mut y = stream.alloc_zeros::<f32>(b * rows).unwrap();
@@ -3284,8 +3303,8 @@ mod tests {
         // SAFETY: w holds rows*cols/32 Q8_0 blocks split; wf rows*cols bytes and rows f32.
         unsafe { l.launch(LaunchConfig { grid_dim: (rows as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
         let mut l = stream.launch_builder(&tokens_f);
-        l.arg(&xqs).arg(&xds).arg(&mut tq).arg(&mut ts).arg(&ci);
-        // SAFETY: xqs holds b*cols int8 and xds b*cols/32 scales; tq b*cols bytes; ts b floats.
+        l.arg(&xs).arg(&mut tq).arg(&mut ts).arg(&ci);
+        // SAFETY: xs holds b*cols floats, cols a multiple of 4 and at most 4096; tq b*cols bytes; ts b floats.
         unsafe { l.launch(LaunchConfig { grid_dim: (b as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
         let mut l = stream.launch_builder(&fast);
         l.arg(&wf).arg(&tq).arg(&ts).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
@@ -3299,7 +3318,7 @@ mod tests {
         let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
         assert_eq!(got_wq, want_wq, "the weights rounded again per row");
         assert!(same(&got_ws, &want_ws), "the weight rows' scales");
-        assert_eq!(got_tq, want_tq, "the tokens rounded again per token");
+        assert_eq!(got_tq, want_tq, "the tokens rounded once per token, from f32");
         assert!(same(&got_ts, &want_ts), "the tokens' scales");
         let bad = got_y.iter().zip(&want_y).position(|(a, b)| a.to_bits() != b.to_bits());
         assert!(bad.is_none(), "y[{}] = {} on the card, {} by the reference", bad.unwrap_or(0), got_y[bad.unwrap_or(0)], want_y[bad.unwrap_or(0)]);
@@ -3833,6 +3852,18 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
             let (_, t) = flash_run(&ctx, &f, true, &q, &kc, &vc, 32, 4, 64_512, b, 3);
             println!("flash_bench waves p0 64512 b {b}: {} blocks · {:.2} ms · {:.2} ms per 1000 rows", b / 2, t * 1e3, t * 1e6 / b as f64);
         }
+        // The chunks a short prompt runs, where a block walks few tiles: 1 768 tokens as 1024 + 744,
+        // 2 672 as 1312 + 1312 + 48. A layer's attention for the whole prompt is their sum.
+        for (prompt, chunks) in [(1768usize, &[(0usize, 1024usize), (1024, 744)][..]), (2672, &[(0, 1312), (1312, 1312), (2624, 48)][..])] {
+            let mut sum = 0.0;
+            for &(p0, b) in chunks {
+                let (q, kc, vc) = flash_inputs(7, 32, 4, p0, b);
+                let (_, t) = flash_run(&ctx, &f, true, &q, &kc, &vc, 32, 4, p0, b, 20);
+                println!("flash_bench short p0 {p0} b {b}: {:.3} ms", t * 1e3);
+                sum += t;
+            }
+            println!("flash_bench short prompt {prompt}: {:.3} ms a layer, {:.1} ms over 48 layers", sum * 1e3, sum * 48e3);
+        }
     }
 
     #[test]
@@ -3903,12 +3934,21 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
     }
 
     #[test]
+    fn a_run_carries_the_earlier_counts_to_save_them_and_chooses_by_its_own() {
+        let mut c = ExpertCache { uses: vec![0; 8], per_layer: 4, used: 2, ..Default::default() };
+        c.carry(vec![8, 4, 4, 0, 0, 8, 4, 4]);
+        assert_eq!(c.uses, vec![0; 8], "the earlier counts became this run's");
+        c.uses[3] += 2;
+        assert_eq!(c.counts_to_save(), vec![8, 4, 4, 2, 0, 8, 4, 4], "the saved counts lost a run");
+    }
+
+    #[test]
     fn decode_stats_count_only_what_happened_after_the_prompt() {
-        let at = super::ExpertStats { chosen: 100, in_vram: 60, copied_in: 10, copied_bytes: 1000, on_cpu: 30, preloaded: 5, evicted: 4, held: 9, held_bytes: 900, ..Default::default() };
-        let now = super::ExpertStats { chosen: 150, in_vram: 95, copied_in: 13, copied_bytes: 1300, on_cpu: 42, preloaded: 5, evicted: 6, held: 10, held_bytes: 1000, ..Default::default() };
+        let at = super::ExpertStats { chosen: 100, in_vram: 60, copied_in: 10, copied_bytes: 1000, on_cpu: 30, evicted: 4, held: 9, held_bytes: 900, ..Default::default() };
+        let now = super::ExpertStats { chosen: 150, in_vram: 95, copied_in: 13, copied_bytes: 1300, on_cpu: 42, evicted: 6, held: 10, held_bytes: 1000, ..Default::default() };
         let d = now.since(&at);
         assert_eq!((d.chosen, d.in_vram, d.copied_in, d.copied_bytes, d.on_cpu, d.evicted), (50, 35, 3, 300, 12, 2), "{d:?}");
-        assert_eq!((d.preloaded, d.held, d.held_bytes), (5, 10, 1000), "what is held is as now: {d:?}");
+        assert_eq!((d.held, d.held_bytes), (10, 1000), "what is held is as now: {d:?}");
     }
 
     #[test]
@@ -3925,16 +3965,6 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
         assert!(!c.displaces(1, 0), "a newcomer short of what its copy costs displaced: {:?}", c.uses);
         c.uses[1] = super::COPY_PRICE;
         assert!(c.displaces(1, 0), "a newcomer that pays for its copy did not displace: {:?}", c.uses);
-    }
-
-    #[test]
-    fn an_expert_is_preloaded_only_when_the_run_will_choose_it_often_enough_to_repay_the_copy() {
-        // The counts cover 213 positions and this run 71: an expert counted 30 times is expected 10
-        // times, one short of COPY_PRICE's 11 CPU runs; 33 times is expected 11, which repays it.
-        assert_eq!(super::COPY_PRICE, 11);
-        assert!(!super::preload_pays(30, 71, 213.0), "a copy its run cannot repay was preloaded");
-        assert!(super::preload_pays(33, 71, 213.0), "a copy its run repays was not preloaded");
-        assert!(super::preload_pays(30, 4 * 71, 213.0), "a run four times longer did not preload it");
     }
 
     #[test]

@@ -128,8 +128,8 @@ smallest of the VRAM budget, the card and the experts' own size. On one 24 GB ca
 budgets run from 0 to 20 GiB.
 
 A budget that caches experts starts its warm-up run with no use counts, and that rate is also kept
-as its `first_run_tok_s`. Its scored runs start with the most-used experts preloaded, from the
-counts the warm-up left. Tune keeps those counts in a file of its own for each placement and never
+as its `first_run_tok_s`. Its scored runs carry the counts the warm-up left, and fill the cache
+as their own tokens choose experts. Tune keeps those counts in a file of its own for each placement and never
 writes your `<model>.experts.json`.
 
 Each candidate in the placement file then carries `experts`: `vram_gib` and `first_run_tok_s`. A

@@ -507,7 +507,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         None => {}
     }
     let ids = prompt_ids(&model, a);
-    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64, ids.len() + a.max_tokens) {
+    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
@@ -529,13 +529,12 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     let _ = writeln!(out);
     if let Some(s) = model.expert_stats() {
         eprintln!(
-            "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), on the CPU {}; preloaded {}, evicted {}, holding {} ({} MiB)",
+            "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), on the CPU {}; evicted {}, holding {} ({} MiB)",
             s.chosen,
             s.in_vram,
             s.copied_in,
             s.copied_bytes >> 20,
             s.on_cpu,
-            s.preloaded,
             s.evicted,
             s.held,
             s.held_bytes >> 20

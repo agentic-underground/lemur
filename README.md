@@ -209,8 +209,8 @@ answer. Putting the last seven layers on the SSD costs 111 MiB of reads per toke
 from 52.5 to 16.5 tok/s, which is why the SSD tier is for models that do not otherwise fit.
 
 On a mixture of experts, `lemur tune` also measures the expert budget: every layer on the card,
-with 0, 2, 4, then every 4 GiB of experts cached by use, each scored on runs that start with the
-most-used experts preloaded. `lemur run` then takes the winner's budget with no flags. On one
+with 0, 2, 4, then every 4 GiB of experts cached by use, each scored on runs that fill the cache
+as tokens choose experts. `lemur run` then takes the winner's budget with no flags. On one
 RTX 3090 at `e0a1f59`, tune put every layer and 20 GiB of Qwen3-30B-A3B's (31 GB) experts on the card,
 at 81.9 tok/s against 12.8 on the CPU alone; 16 GiB was slower, at 78.0. [tune](docs/tune.md) has
 its picture and the details.
@@ -336,9 +336,11 @@ Where the weights live sets the speed (story runs at `962bae4`, page cache warm 
 The last row is from two quiet runs of the same code just before it landed; the others are from
 the landing's own gate. That cache filled in the order tokens first chose experts.
 
-**Experts placed by use.** Since `a26d5ce` every run saves how often each expert was chosen, and
-the next run loads the most-used ones into VRAM before its first token. On one RTX 3090 (24 GB),
-the same 30B model decodes the same text at:
+**Experts placed by use.** Every run saves how often each expert was chosen, and fills its expert
+budget in VRAM with the experts its own tokens choose. Loading the most-used ones before the first
+token, as `a26d5ce` did, made a run on a new prompt slower: on one RTX 3090 its last token came
+0.4–1.6 s later, and on one RTX 3060 (PCIe gen 1) up to 9.9 s later. At `a26d5ce`, on one RTX 3090
+(24 GB), the same 30B model repeating one prompt decoded the same text at:
 
 | `--vram-experts` | first run, no counts yet | next run, preloaded from the counts |
 |---|---|---|

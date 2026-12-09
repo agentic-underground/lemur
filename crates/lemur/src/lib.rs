@@ -135,11 +135,11 @@ impl Model {
         Ok(b)
     }
 
-    /// Give a MoE model's experts up to `bytes` of VRAM. The experts earlier runs chose most — their
-    /// counts are in `experts_file` — are copied now, as many as a run of `positions` (prompt and
-    /// answer) repays; the rest of the budget fills as tokens choose experts. Needs the MoE layers
-    /// placed with `place_in_vram`; `0` is no expert cache.
-    pub fn cache_experts_in_vram(&mut self, bytes: u64, positions: usize) -> Result<(), String> {
+    /// Give a MoE model's experts up to `bytes` of VRAM, filled as tokens choose experts. The counts
+    /// earlier runs left in `experts_file` are carried and saved with this run's, and choose nothing:
+    /// copying them in first, or letting them decide what stays, made a run slower on a 3090 and a
+    /// 3060 alike. Needs the MoE layers placed with `place_in_vram`; `0` is no expert cache.
+    pub fn cache_experts_in_vram(&mut self, bytes: u64) -> Result<(), String> {
         if bytes == 0 {
             return Ok(());
         }
@@ -165,7 +165,7 @@ impl Model {
             .collect();
         // SAFETY: the helper is a field declared before `map`, so it is joined before the map is unmapped.
         self.prefault = Some(unsafe { prefault::Prefault::start(&self.map, ranges) });
-        g.cache_experts(bytes, prior, positions, &self.net, &self.map)?;
+        g.cache_experts(bytes, prior)?;
         self.expert_budget = bytes;
         Ok(())
     }

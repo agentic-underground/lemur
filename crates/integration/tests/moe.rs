@@ -64,14 +64,13 @@ fn warm_err(extra: &[&str], tokens: usize, tag: &str) -> (serde_json::Value, Str
 }
 
 /// What the expert cache did, from the run's stderr line `lemur: experts — chosen N, in VRAM N,
-/// copied in N (N MiB), on the CPU N; preloaded N`.
+/// copied in N (N MiB), on the CPU N; evicted N, holding N (N MiB)`.
 struct CacheLine {
     chosen: u64,
     in_vram: u64,
     copied_in: u64,
     copied_mib: u64,
     on_cpu: u64,
-    preloaded: u64,
     held_mib: u64,
 }
 
@@ -87,7 +86,6 @@ fn cache_line(stderr: &str) -> CacheLine {
         copied_in: after("copied in"),
         copied_mib: after("("),
         on_cpu: after("on the CPU"),
-        preloaded: after("preloaded"),
         held_mib: line.rsplit('(').next().and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no held MiB in {line:?}")),
     }
 }
@@ -154,9 +152,9 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
     let _counts = Fresh::new();
-    // What a person does: run once, and the counts left beside the model preload the card on the runs
-    // after. One run seeds the counts; each preloaded run then reads its own copy of them, so no run
-    // is warmed by the one before it. Three ALTERNATED triples, compared by median: the CPU runs the
+    // What a person does: run once, and keep running with the counts left beside the model. One run
+    // seeds the counts; each run with counts then reads its own copy of them, so no run is warmed by
+    // the one before it. Three ALTERNATED triples, compared by median: the CPU runs the
     // experts the card does not hold, so a gate's other work slows one run and not its neighbour.
     // A cold fill (no counts) copies experts in during the decode, so on a slow PCIe link it reads at
     // or below the split: it is reported here and gated by its own story.
@@ -171,12 +169,11 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
         std::fs::copy(&seed, &mine).expect("a copy of the seeded counts");
         let mine_s = mine.to_str().expect("a UTF-8 temp path").to_owned();
         let (split, split_text) = warm(&["--vram", "48"], 128, &format!("split{i}"));
-        let (cache, cache_text, cache_err) = warm_err(&["--vram", "48", "--vram-experts", "8", "--experts-file", &mine_s], 128, &format!("cache{i}"));
+        let (cache, cache_text, _) = warm_err(&["--vram", "48", "--vram-experts", "8", "--experts-file", &mine_s], 128, &format!("cache{i}"));
         let (cold, cold_text, cold_err) = warm_err(&["--vram", "48", "--vram-experts", "8", "--experts-file", "none"], 128, &format!("cold{i}"));
         let _ = std::fs::remove_file(&mine);
-        assert_eq!(cache_text, split_text, "with experts preloaded in VRAM the text changed");
+        assert_eq!(cache_text, split_text, "with experts in VRAM and earlier counts the text changed");
         assert_eq!(cold_text, split_text, "with experts filling VRAM the text changed");
-        assert!(cache_line(&cache_err).preloaded > 0, "the preloaded run preloaded nothing from the seeded counts");
         splits.push(split);
         caches.push(cache);
         colds.push(cold);
@@ -197,8 +194,8 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
     };
     let (rs, rc, rcold) = (median(&splits), median(&caches), median(&colds));
     let copied: Vec<u64> = cold_lines.iter().map(|c| c.copied_mib).collect();
-    println!("MoE expert cache, median of 3 alternated — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts preloaded from counts {rc:.1} tok/s, {vc:.0} MiB · filled cold {rcold:.1} tok/s, copying in {copied:?} MiB");
-    assert!(rc >= 1.2 * rs, "the preloaded expert cache decoded at {rc} tok/s, the split at {rs}");
+    println!("MoE expert cache, median of 3 alternated — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts and earlier counts {rc:.1} tok/s, {vc:.0} MiB · with no counts {rcold:.1} tok/s, copying in {copied:?} MiB");
+    assert!(rc >= 1.2 * rs, "with earlier counts the expert cache decoded at {rc} tok/s, the split at {rs}");
 }
 
 #[test]
@@ -231,7 +228,7 @@ fn a_cold_expert_cache_pays_off_on_a_slow_link() {
 }
 
 #[test]
-fn a_person_runs_a_moe_twice_and_the_card_already_holds_the_hot_experts() {
+fn a_person_runs_a_moe_twice_and_the_counts_keep_both_runs() {
     let _file = exclusive();
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
@@ -254,24 +251,20 @@ fn a_person_runs_a_moe_twice_and_the_card_already_holds_the_hot_experts() {
     assert!(total >= 48 * 8 * 127, "{total} expert uses recorded");
 
     // The run says what its expert cache did with every choice: each was already in VRAM, copied in
-    // then, or computed on the CPU — and from an empty start nothing was preloaded.
+    // then, or computed on the CPU.
     let c1 = cache_line(&first_err);
     assert_eq!(c1.chosen, total, "the cache counted {} choices and the use counts hold {total}", c1.chosen);
     assert_eq!(c1.in_vram + c1.copied_in + c1.on_cpu, c1.chosen, "every choice is one of in VRAM, copied in or on the CPU");
-    assert_eq!(c1.preloaded, 0, "a run with no counts preloaded experts");
     assert!(c1.copied_in > 0 && c1.copied_mib >= c1.copied_in * 4, "{} experts copied in as {} MiB", c1.copied_in, c1.copied_mib);
 
-    let (second, second_text, second_err) = warm_err(&args, 128, "use2");
-    let c2 = cache_line(&second_err);
-    assert!(c2.preloaded > 0, "the second run preloaded nothing from the counts");
-    let rate = |c: &CacheLine| c.in_vram as f64 / c.chosen as f64;
-    println!("expert cache — first run {:.1}% of choices already in VRAM, second {:.1}%", 100.0 * rate(&c1), 100.0 * rate(&c2));
-    assert!(rate(&c2) > rate(&c1), "the preloaded run found {:.3} of its experts in VRAM, the first {:.3}", rate(&c2), rate(&c1));
+    // The second run makes the same choices, and the file keeps both runs': nothing it carried is lost.
+    let (second, second_text, _) = warm_err(&args, 128, "use2");
     assert_eq!(second_text, first_text, "the second run wrote different text");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("the use counts beside the model")).expect("json");
+    let both: u64 = v["uses"].as_array().expect("uses per layer").iter().flat_map(|l| l.as_array().expect("a layer").iter()).map(|n| n.as_u64().expect("a count")).sum();
+    assert_eq!(both, 2 * total, "after two runs of {total} choices each the counts hold {both}");
     let n = |v: &serde_json::Value| v.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap();
-    let (r1, r2) = (n(&first), n(&second));
-    println!("MoE placement by use — first run {r1:.1} tok/s · second, hot experts loaded from {total} recorded uses, {r2:.1} tok/s");
-    assert!(r2 >= 1.1 * r1, "the second run decoded at {r2} tok/s, the first at {r1}");
+    println!("MoE expert cache by use — first run {:.1} tok/s · second {:.1} tok/s · {both} recorded uses", n(&first), n(&second));
 }
 
 #[test]

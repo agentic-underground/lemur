@@ -320,7 +320,7 @@ pub struct Measured {
     /// The GPUs, by NVML index, the witness saw the runs hold memory on.
     pub gpus_used: Vec<u64>,
     /// The decode rate of the warm-up run, kept and never scored: the first time this placement ran,
-    /// with the model just loaded and, with experts cached by use, no counts yet to preload.
+    /// with the model just loaded and, with experts cached by use, no counts saved yet.
     pub first_run_tok_s: Option<f64>,
     /// Where in its round each scored run was measured, beside `rates`.
     pub positions: Vec<usize>,
@@ -604,7 +604,7 @@ pub fn slot(i: usize, round: usize, n: usize) -> usize {
 
 /// Measure every candidate, in rounds. The warm-up round runs each once in the given order — the
 /// first is the CPU reference every other answer must match, and a candidate caching experts starts
-/// it with no counts and leaves the counts that preload its scored runs. Its rates are kept as
+/// it with no counts and leaves counts its scored runs carry. Its rates are kept as
 /// first-run rates and never scored. Each scored round then rotates the order by one.
 pub fn measure(a: &Args, log: &mut dyn FnMut(&str)) -> Vec<Measured> {
     let pid = std::process::id();
