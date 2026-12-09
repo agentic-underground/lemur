@@ -474,6 +474,11 @@ impl Qwen3 {
 
     /// `prefill`, reading the matrices in `packs` from their packing: the same bits, faster.
     pub fn prefill_packed(&self, file: &[u8], s: &mut Session, tokens: &[u32], chunk: usize, packs: Option<&CpuPacks>) -> Result<Vec<f32>, String> {
+        self.prefill_on(file, s, tokens, chunk, packs, crate::threads::active_team())
+    }
+
+    /// `prefill_packed` on `team`, or on the pool when there is none: the same bits either way.
+    pub(crate) fn prefill_on(&self, file: &[u8], s: &mut Session, tokens: &[u32], chunk: usize, packs: Option<&CpuPacks>, team: Option<&Team>) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {
             return Err("prefill: no tokens".into());
         }
@@ -489,7 +494,7 @@ impl Qwen3 {
         let size = if packs.is_some() { tokens.len().div_ceil(parts) } else { chunk.max(1) };
         let mut last = Vec::new();
         for part in tokens.chunks(size) {
-            last = self.forward_chunk(file, s, part, packs);
+            last = self.forward_chunk(file, s, part, packs, team);
         }
         Ok(self.head_logits(file, &last))
     }
@@ -573,12 +578,11 @@ impl Qwen3 {
     }
 
     /// `tokens` at positions `s.pos..`, through every layer: the hidden state of the last.
-    fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32], packs: Option<&CpuPacks>) -> Vec<f32> {
+    fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32], packs: Option<&CpuPacks>, team: Option<&Team>) -> Vec<f32> {
         let c = &self.cfg;
         let (hd, nh, nkv, d, b) = (c.head_dim, c.n_head, c.n_kv, c.d_model, tokens.len());
         let (qd, kvd) = (nh * hd, nkv * hd);
         let pos0 = s.pos;
-        let team = crate::threads::active_team();
         // 8-bit activations by the card's rule, so the CPU and the card read a prompt alike: for a
         // dense model only (on one with experts they changed the 30B's text on long prompts), and
         // only for a chunk of GEMM_MIN tokens or more; a shorter one keeps decode's f32 sums.
@@ -592,23 +596,24 @@ impl Qwen3 {
         let (mut g, mut up) = (vec![0.0f32; b * c.d_ff], vec![0.0f32; b * c.d_ff]);
         let ropes: Vec<Vec<(f32, f32)>> = (0..b).map(|i| rope_table_scaled(hd, pos0 + i, c.rope_theta, c.yarn.as_ref())).collect();
         let heads = Heads { hd, nh, nkv };
-        let norm_all = |h: &mut [f32], x: &[f32], w: &[f32]| {
-            for (hi, xi) in h.chunks_exact_mut(d).zip(x.chunks_exact(d)) {
-                rmsnorm(hi, xi, w, c.eps);
-            }
+        // Every row of the chunk normed, and every row's residual added, one token per task in one
+        // dispatch: each row gets the serial loop's arithmetic, so the bits are the same.
+        let norm_all = |h: &mut [f32], x: &[f32], w: &[f32]| rows_on(team, h, d, |i, hi| rmsnorm(hi, &x[i * d..(i + 1) * d], w, c.eps));
+        let add_all = |x: &mut [f32], h: &[f32]| {
+            rows_on(team, x, d, |i, xi| {
+                for (a, hv) in xi.iter_mut().zip(&h[i * d..(i + 1) * d]) {
+                    *a += hv;
+                }
+            })
         };
         for (li, l) in self.layers.iter().enumerate() {
             norm_all(&mut h, &x, &vec_of(file, l.attn_norm));
             matmul_group_on(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])], b, q8, packs, team);
             let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
             s.reserve(li);
-            for i in 0..b {
-                let p = Prep { qn: &qn, kn: &kn, rope: &ropes[i], eps: c.eps };
-                let (qi, ki, vi) = (&mut q[i * qd..(i + 1) * qd], &mut k[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd]);
-                match &mut s.cache {
-                    Cache::F32 { k: kc, v: vc } => prep_and_put(qi, ki, vi, &p, &mut kc[li], &mut vc[li], pos0 + i, heads, team),
-                    Cache::F16 { k: kc, v: vc } => prep_and_put(qi, ki, vi, &p, &mut kc[li], &mut vc[li], pos0 + i, heads, team),
-                }
+            match &mut s.cache {
+                Cache::F32 { k: kc, v: vc } => prep_and_put_chunk(&mut q, &mut k, &v, &qn, &kn, &ropes, c.eps, &mut kc[li], &mut vc[li], pos0, heads, team),
+                Cache::F16 { k: kc, v: vc } => prep_and_put_chunk(&mut q, &mut k, &v, &qn, &kn, &ropes, c.eps, &mut kc[li], &mut vc[li], pos0, heads, team),
             }
             // Every position of the chunk is in the cache now: attend for all of them in one dispatch.
             match &s.cache {
@@ -616,9 +621,7 @@ impl Qwen3 {
                 Cache::F16 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
             }
             matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], b, q8, packs, team);
-            for (a, hv) in x.iter_mut().zip(&h) {
-                *a += hv;
-            }
+            add_all(&mut x, &h);
 
             norm_all(&mut h, &x, &vec_of(file, l.ffn_norm));
             match &l.ffn {
@@ -635,9 +638,7 @@ impl Qwen3 {
                     }
                 }
             }
-            for (a, o) in x.iter_mut().zip(&out) {
-                *a += o;
-            }
+            add_all(&mut x, &out);
         }
         s.pos += b;
         x.split_off((b - 1) * d)
@@ -1457,6 +1458,63 @@ impl Shared {
     }
 }
 
+/// `f(i, row)` for every `n`-float row of `data`, one row per task, on the team or on the pool.
+fn rows_on(team: Option<&Team>, data: &mut [f32], n: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    match team {
+        Some(team) => team.for_each_chunk(data, n, f),
+        None => data.par_chunks_mut(n).enumerate().for_each(|(i, row)| f(i, row)),
+    }
+}
+
+/// `prep_and_put` for every position of a chunk, `pos0` on, in one dispatch: one task per position,
+/// each with every head of its own row of `q` and `k`, its own lane of the key blocks and its own row
+/// of the value cache. Each element gets `prep_and_put`'s arithmetic, so the bits are the same as
+/// calling it once per position; a prompt makes one dispatch per layer instead of one per token.
+#[allow(clippy::too_many_arguments)]
+fn prep_and_put_chunk<E: KvElem>(q: &mut [f32], k: &mut [f32], v: &[f32], qn: &[f32], kn: &[f32], ropes: &[Vec<(f32, f32)>], eps: f32, kc: &mut [E], vc: &mut [E], pos0: usize, s: Heads, team: Option<&Team>) {
+    let (hd, b) = (s.hd, ropes.len());
+    let (qd, kvd, grp) = (s.nh * hd, s.nkv * hd, s.nh / s.nkv);
+    let cap = vc.len() / kvd;
+    assert!(q.len() == b * qd && k.len() == b * kvd && v.len() == b * kvd, "prep_and_put_chunk: rows of q, k and v for every position");
+    assert!(pos0 + b <= cap && (pos0 + b).div_ceil(STEPS) * kvd * STEPS <= kc.len(), "prep_and_put_chunk: every position inside the cache");
+    struct Ptr<T>(*mut T);
+    // SAFETY: task i writes only row i of q and k, lane (pos0 + i) % STEPS of its key block and row
+    // pos0 + i of each head's values, which no other task touches; all outlive the dispatch.
+    unsafe impl<T> Sync for Ptr<T> {}
+    impl<T> Ptr<T> {
+        fn at(&self, i: usize) -> *mut T {
+            self.0.wrapping_add(i)
+        }
+    }
+    let (qp, kp, kcp, vcp) = (Ptr(q.as_mut_ptr()), Ptr(k.as_mut_ptr()), Ptr(kc.as_mut_ptr()), Ptr(vc.as_mut_ptr()));
+    let one = |i: usize| {
+        let pos = pos0 + i;
+        // SAFETY: as above, and in bounds by the asserts.
+        let (qi, ki) = unsafe { (std::slice::from_raw_parts_mut(qp.at(i * qd), qd), std::slice::from_raw_parts_mut(kp.at(i * kvd), kvd)) };
+        let vi = &v[i * kvd..(i + 1) * kvd];
+        let rope = &ropes[i];
+        let block = pos / STEPS * kvd * STEPS;
+        for h in 0..s.nkv {
+            for hq in qi[h * grp * hd..(h + 1) * grp * hd].chunks_exact_mut(hd) {
+                rmsnorm_inplace(hq, qn, eps);
+                rope_apply(hq, rope);
+            }
+            let kh = &mut ki[h * hd..(h + 1) * hd];
+            rmsnorm_inplace(kh, kn, eps);
+            rope_apply(kh, rope);
+            for (e, &x) in kh.iter().enumerate() {
+                // SAFETY: as above.
+                unsafe { *kcp.at(block + h * hd * STEPS + e * STEPS + pos % STEPS) = E::narrow(x) };
+            }
+            for (j, &x) in vi[h * hd..(h + 1) * hd].iter().enumerate() {
+                // SAFETY: as above.
+                unsafe { *vcp.at((h * cap + pos) * hd + j) = E::narrow(x) };
+            }
+        }
+    };
+    run_on(team, b, &one);
+}
+
 /// Tasks `0..tasks` on the team, or on the pool when there is none.
 fn run_on(team: Option<&Team>, tasks: usize, f: &(dyn Fn(usize) + Sync)) {
     match team {
@@ -2010,6 +2068,86 @@ mod tests {
             let k16: Vec<f16> = kf.iter().map(|&x| f16::from_f32(x)).collect();
             let v16: Vec<f16> = vf.iter().map(|&x| f16::from_f32(x)).collect();
             check::<f16>(&q, &k16, &v16, pos0, b, heads, &bits);
+        }
+    }
+
+    #[test]
+    fn prepping_a_whole_chunk_at_once_leaves_the_bits_of_one_position_at_a_time() {
+        // 37 positions from 5: they cross blocks of STEPS keys, and 37 is no multiple of a team of 4.
+        fn check<E: KvElem>(team: Option<&crate::threads::Team>, how: &str) {
+            let mut rnd = xorshift(0x9e37_79b9_7f4a_7c15);
+            let mut f = || (rnd() % 2001) as f32 / 500.0 - 2.0;
+            let s = Heads { hd: 16, nh: 4, nkv: 2 };
+            let (qd, kvd, b, pos0, cap) = (s.nh * s.hd, s.nkv * s.hd, 37, 5, 48);
+            assert!(cap % STEPS == 0 && pos0 + b <= cap && b % 4 != 0 && pos0 % STEPS != 0, "the positions straddle blocks");
+            let q0: Vec<f32> = (0..b * qd).map(|_| f()).collect();
+            let k0: Vec<f32> = (0..b * kvd).map(|_| f()).collect();
+            let v: Vec<f32> = (0..b * kvd).map(|_| f()).collect();
+            let qn: Vec<f32> = (0..s.hd).map(|_| f()).collect();
+            let kn: Vec<f32> = (0..s.hd).map(|_| f()).collect();
+            let ropes: Vec<Vec<(f32, f32)>> = (0..b).map(|i| rope_table_scaled(s.hd, pos0 + i, 1e6, None)).collect();
+            let fresh = || (q0.clone(), k0.clone(), E::zeroed(k_cache_len(cap, kvd)), E::zeroed(cap * kvd));
+            let (mut q1, mut k1, mut kc1, mut vc1) = fresh();
+            for i in 0..b {
+                let p = Prep { qn: &qn, kn: &kn, rope: &ropes[i], eps: 1e-6 };
+                prep_and_put(&mut q1[i * qd..(i + 1) * qd], &mut k1[i * kvd..(i + 1) * kvd], &v[i * kvd..(i + 1) * kvd], &p, &mut kc1, &mut vc1, pos0 + i, s, None);
+            }
+            let (mut q2, mut k2, mut kc2, mut vc2) = fresh();
+            prep_and_put_chunk(&mut q2, &mut k2, &v, &qn, &kn, &ropes, 1e-6, &mut kc2, &mut vc2, pos0, s, team);
+            let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let wide = |c: &[E]| {
+                let mut w = vec![0.0f32; c.len()];
+                E::widen_into(c, &mut w);
+                bits(&w)
+            };
+            assert!(bits(&q1) == bits(&q2), "{how}: the queries differ from one position at a time");
+            assert!(bits(&k1) == bits(&k2), "{how}: the keys differ from one position at a time");
+            assert!(wide(&kc1) == wide(&kc2), "{how}: the key cache differs from one position at a time");
+            assert!(wide(&vc1) == wide(&vc2), "{how}: the value cache differs from one position at a time");
+        }
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        check::<f32>(None, "f32 cache, the pool");
+        check::<f32>(Some(&team), "f32 cache, a team of 4");
+        check::<f16>(None, "f16 cache, the pool");
+        check::<f16>(Some(&team), "f16 cache, a team of 4");
+    }
+
+    #[test]
+    fn a_chunk_read_on_a_team_leaves_the_bits_it_leaves_on_the_pool_and_one_token_at_a_time() {
+        // Every layer of a 37-token chunk on a team of 4, which does not divide it: its norms, residual
+        // adds and prep split by tokens must keep each row's own arithmetic, so the logits and the cache
+        // are those of one token at a time (unpacked), and of the pool (packed, read in 8 bits).
+        let mut rnd = xorshift(0x2545_f491_4f6c_dd1d);
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let same_cache = |a: &Session, b: &Session| match (&a.cache, &b.cache) {
+            (Cache::F32 { k, v }, Cache::F32 { k: k1, v: v1 }) => k.iter().zip(k1).chain(v.iter().zip(v1)).all(|(a, b)| bits(a) == bits(b)),
+            (Cache::F16 { k, v }, Cache::F16 { k: k1, v: v1 }) => k == k1 && v == v1,
+            _ => false,
+        };
+        for moe in [&[false, false][..], &[false, true][..]] {
+            let (net, file) = tiny_qwen3(&mut rnd, moe);
+            let tokens: Vec<u32> = (0..37).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            let packs = net.pack_for_cpu(&file);
+            for kv in [KvType::F32, KvType::F16] {
+                let read = |chunk: usize, packs: Option<&CpuPacks>, team: Option<&crate::threads::Team>| {
+                    let mut s = net.session(64, kv);
+                    let l = net.prefill_on(&file, &mut s, &tokens, chunk, packs, team).unwrap();
+                    (l, s)
+                };
+                let (one, s1) = read(1, None, None);
+                let (got, s37) = read(37, None, Some(&team));
+                let at = bits(&got).iter().zip(bits(&one)).position(|(a, b)| *a != b);
+                assert!(at.is_none(), "moe {moe:?}, {kv:?}: unpacked, 37 tokens on a team differ from one at a time, first at {at:?}");
+                assert!(same_cache(&s37, &s1), "moe {moe:?}, {kv:?}: unpacked, the cache of 37 tokens on a team differs from one at a time");
+                if let Some(p) = packs.as_ref() {
+                    let (pool, sp) = read(37, Some(p), None);
+                    let (on_team, st) = read(37, Some(p), Some(&team));
+                    let at = bits(&on_team).iter().zip(bits(&pool)).position(|(a, b)| *a != b);
+                    assert!(at.is_none(), "moe {moe:?}, {kv:?}: packed, 37 tokens on a team differ from the pool, first at {at:?}");
+                    assert!(same_cache(&st, &sp), "moe {moe:?}, {kv:?}: packed, the cache on a team differs from the pool");
+                }
+            }
         }
     }
 

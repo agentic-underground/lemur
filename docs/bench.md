@@ -527,6 +527,31 @@ bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-
 context less the 256 tokens to generate and the chat template. `bench-press` is the harness at
 [agentic-underground/bench-press](https://github.com/agentic-underground/bench-press).
 
+## Packed CPU decode, and the file's pages let go — Qwen3-0.6B, lemur `b0cbea5` against `c8fbfa4`, the server, 2026-12-10
+
+From `c8fbfa4`, decode on the CPU reads the same packed matrices the prompt reads, and lets go of the
+file's pages for every packed matrix. Before, it kept both the packing and the file's rows resident.
+It landed on main as `c599a41` and `6171499`.
+
+Qwen3-0.6B Q8_0 (`Qwen3-0.6B-Q8_0.gguf`) on the server's CPU, the GPUs hidden, lemur's default
+threads. Each run is a fresh process that generates 96 tokens after "The history of the printing
+press begins", the end of text ignored. Peak RSS is [`lemur-trace`](trace.md)'s
+`process.peak_rss_bytes` (the kernel's VmHWM). The two builds alternated, the order swapped every
+round. Every run's text was the same.
+
+| | `b0cbea5` | `c8fbfa4` | runs |
+|---|---|---|---|
+| peak RSS, median of 3 | 1,224 MiB | **725 MiB** | 1,224 · 1,224 · 1,224 and 725 · 725 · 725 |
+| decode, median of 7 | 71.0 tok/s | **72.5 tok/s** | ratio of medians 1.02×, every round faster |
+
+**lemur's peak memory on the CPU falls by 499 MiB, to 725 MiB, and decode is not slower.** The
+desktop measured the same peaks (1,224 and 725 MiB, three runs each).
+
+```sh
+lemur run --model qwen3-0.6b --raw --ignore-eos --vram 0 --max-tokens 96 \
+    --prompt "The history of the printing press begins" --trace --trace-out trace.json
+```
+
 ## A CPU prompt in equal chunks — Qwen3-0.6B, lemur `b17ed0a` against `4006594`, the server, 2026-12-09
 
 The CPU reads a prompt `--prompt-chunk` tokens at a time, 64 by default, and reads every layer's
