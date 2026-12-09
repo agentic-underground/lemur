@@ -42,6 +42,22 @@ CUDA graphs on. A process outside the race shares the card and was not paused.
 1.51× after 528. It reads the prompt slowest: vLLM reads 9.3× and 15.8× faster, llama.cpp 5.7× and
 7.8×.** Prompt reading is lemur's to fix.
 
+**Re-raced at lemur `75e84bd`**, 2026-12-09, against the same llama.cpp `aa16847`: the same card,
+containers, prompts and 256 tokens; lemur and llama.cpp alternated in one hold, the card's idle
+process stepped aside so the card was empty, and the machine's 1-minute load average under 2 when
+the hold began. vLLM was not re-raced: its numbers are the table's above.
+
+| prompt tokens | runtime | prompt tok/s, median of 3 | runs | decode tok/s, median of 3 | runs |
+|---|---|---|---|---|---|
+| 264 | lemur (`75e84bd`) | 26590.2 | 26239.3 · 26973.0 · 26590.2 | **629.6** | 629.9 · 629.4 · 629.6 |
+| 264 | llama.cpp (`aa16847`) | 20264.0 | 20376.7 · 20264.0 · 19894.5 | 442.9 | 446.7 · 442.9 · 441.2 |
+| 528 | lemur (`75e84bd`) | 36179.8 | 36194.2 · 36179.8 · 36021.1 | **596.8** | 598.9 · 596.8 · 595.3 |
+| 528 | llama.cpp (`aa16847`) | 23925.0 | 23925.0 · 23929.3 · 23535.7 | 427.4 | 427.4 · 423.3 · 427.9 |
+
+**lemur at `75e84bd` reads the prompt faster than llama.cpp: 1.31× at 264 tokens and 1.51× at 528,
+7.5× and 11.1× its own `ffd9621` rate. vLLM's earlier figures are still faster, by 1.23× and 1.42×.**
+lemur decodes 1.42× and 1.40× faster than llama.cpp.
+
 **On the CPU only** (the server's 32 threads, no GPU in the container), each runtime on its own default
 thread count. Other services kept the machine's load average near 3.9 and were not paused, so the
 CPU runs scatter more than the card's.

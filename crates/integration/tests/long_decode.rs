@@ -1,6 +1,12 @@
 //! INTEGRATION — a person gives the 30B on one card a long document, asks about one fact in it, and
-//! reads a long answer, with lemur's defaults: the answer finds the fact, and each token after a
-//! 5.7k-token document comes at least 10% faster than with the f32 reference cache (`--kv-f32`).
+//! reads a long answer: the answer finds the fact, and, on a card that holds ~8 GiB of experts,
+//! each token after a 5.7k-token document comes at least 10% faster than from the build before
+//! (`LEMUR_BASE_BIN`).
+//!
+//! The runs pin `--vram 48 --vram-experts 8`: on the 3090 that stands in for the budget a 12 GB card
+//! (a 3060) fits for itself. It is NOT the 3090's default — fitted to the 3090, the 30B holds 19 GiB
+//! of experts and only 6.6% of decode's expert uses on these documents run on the CPU, against 53%
+//! here (long-ops residency_probe_174332.log).
 
 use std::process::Command;
 use story::{lemur_bin, model, model_lock, Run};
@@ -27,8 +33,31 @@ fn read(doc: &str, tokens: usize, extra: &[&str], tag: &str) -> (serde_json::Val
     (v, text)
 }
 
+/// The 0.6B's continuation of the document, wholly on the card, by `bin`: a run that repeats itself
+/// to the byte, where the 30B's experts split between card and CPU by timing and do not.
+fn small_text(bin: &std::path::Path, doc: &str, tokens: usize, tag: &str) -> String {
+    let file = std::env::temp_dir().join(format!("lemur-long-decode-{}-{tag}.txt", std::process::id()));
+    std::fs::write(&file, doc).expect("write the document");
+    let out = Run::spawn(
+        Command::new(bin)
+            .args(["run", "--model", "qwen3-0.6b", "--vram", "28", "--raw", "--ignore-eos", "--ctx", "20480"])
+            .args(["--max-tokens", &tokens.to_string()])
+            .arg("--prompt-file")
+            .arg(&file),
+    )
+    .wait();
+    let _ = std::fs::remove_file(&file);
+    assert!(out.status.success(), "the 0.6B exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// `read` with a context of `ctx` and `extra` flags, and what the run said on stderr.
 fn read_err(doc: &str, tokens: usize, ctx: &str, extra: &[&str], tag: &str) -> (serde_json::Value, String, String) {
+    run_doc(&lemur_bin(), doc, tokens, ctx, extra, tag)
+}
+
+/// The document read by `bin`, at the profile's placement unless `extra` names `--vram-experts`.
+fn run_doc(bin: &std::path::Path, doc: &str, tokens: usize, ctx: &str, extra: &[&str], tag: &str) -> (serde_json::Value, String, String) {
     let dir = std::env::temp_dir();
     let file = dir.join(format!("lemur-long-decode-{}-{tag}.txt", std::process::id()));
     std::fs::write(&file, doc).expect("write the document");
@@ -36,9 +65,10 @@ fn read_err(doc: &str, tokens: usize, ctx: &str, extra: &[&str], tag: &str) -> (
     let out_file = dir.join(format!("lemur-long-decode-{}-{tag}.json", std::process::id()));
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
-        Command::new(lemur_bin())
+        Command::new(bin)
             .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--trace"])
-            .args(["--vram", "48", "--vram-experts", "8", "--experts-file", "none", "--ctx", ctx])
+            .args(["--vram", "48", "--experts-file", "none", "--ctx", ctx])
+            .args(if extra.contains(&"--vram-experts") { &[][..] } else { &["--vram-experts", "8"][..] })
             .args(["--prompt-file", &file_s, "--max-tokens", &tokens.to_string()])
             .args(extra)
             .arg("--trace-out")
@@ -123,8 +153,39 @@ fn a_person_fits_the_30b_for_32k_tokens_and_its_cache_costs_its_arithmetic() {
     assert!(grew >= kv - 256.0 * mib, "{pl} positions took only {:.0} MiB more than {ps}; their f16 cache is {:.0} MiB", grew / mib, kv / mib);
 }
 
+/// `lemur: experts in decode — chosen N, in VRAM M, …`: decode's expert uses served from the card.
+fn decode_in_vram(stderr: &str) -> u64 {
+    let line = stderr.lines().find(|l| l.starts_with("lemur: experts in decode — ")).unwrap_or_else(|| panic!("no decode expert line:\n{stderr}"));
+    line.split(", ")
+        .find_map(|f| f.strip_prefix("in VRAM "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no VRAM count in {line:?}"))
+}
+
+/// END TO END, on a card that holds ~8 GiB of experts (the pinned budget above): after a 5.7k-token
+/// document, each token comes at least 10% faster than from `LEMUR_BASE_BIN`, the build of the main
+/// this change sits on, because the experts the card holds follow what decode chooses rather than
+/// what the prompt chose (at this budget ~53% of decode's expert uses ran on the CPU).
+///
+/// What must not move: every fact is found, at 16k and on each document, by both builds; this build
+/// answers the same document identically twice, holding the same experts (the residency stays
+/// deterministic); and the answers no residency touches — the 0.6B wholly on the card, the 30B with
+/// every expert on the CPU — are the base's word for word. The 30B at the pinned placement is
+/// held to itself, not to the base: an expert moved between card and CPU runs on other arithmetic,
+/// so its text may change with the residency (fixed prices moved it from 2f07d8d9 to f8c7a7ea).
+///
+/// Anything else between that main and this build counts too, so the base is this change's parent.
+///
+/// PENDING, closed for the 3060 as measured. Long prompts weighed as 32 tokens' worth with a margin
+/// of 5 passed here on the 3090 (1.245x at the pin) and were reverted after the real 3060, with a
+/// different PCIe link, CPU or budget, lost at its fitted default of 8 GiB: decode 0.858x (story)
+/// and 0.931x (code), 3 alternated pairs each; its copies rose 473 to 1 219. Traced at that default,
+/// a decode copy there costs 2.36-2.40 ms against 0.100-0.107 ms a CPU expert use, at gen 1 x16
+/// under load (every busy sample), so a swap must win back 23-25 uses. A copy-cost gate at that
+/// price, replayed over the traces, predicts 0.986x to 1.002x: nothing clears noise. On that card
+/// decode CPU experts are ~21 of 44 ms a token (long-ops choice-trace-3060, gate-3060).
 #[test]
-#[ignore = "PENDING: split-K decode attention — the f16 cache alone decoded 1.04x --kv-f32 here"]
+#[ignore = "PENDING: on the 3060 a copy costs 23-25 CPU expert uses (2.4 ms vs 0.1 ms at gen 1 x16 under load); no copy-cost gate clears noise"]
 fn a_person_asks_the_30b_about_a_long_document_and_the_answer_comes_quickly() {
     let _file = model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {
@@ -135,37 +196,60 @@ fn a_person_asks_the_30b_about_a_long_document_and_the_answer_comes_quickly() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
     let n = |v: &serde_json::Value, k: &str| v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"));
+    let base = std::env::var_os("LEMUR_BASE_BIN").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        panic!("set LEMUR_BASE_BIN to the lemur built from the main this change sits on: the bar is a ratio to it")
+    });
+    assert!(model("Qwen3-0.6B-Q8_0.gguf").is_ok(), "the word-for-word check needs Qwen3-0.6B-Q8_0.gguf in LEMUR_MODELS");
 
-    // 16k: the fact is found at the length the f16 cache matters most.
+    // 16k: the fact is found.
     let (long, long_text) = read(&document(730, 6155709), 16, &[], "16k");
     let long_tokens = n(&long, "/tokens/prompt");
     assert!(long_tokens >= 15000.0, "the long document is {long_tokens} tokens; the story is about 16k");
     assert!(long_text.contains("6155709"), "at {long_tokens} tokens the answer lost the fact: {long_text:?}");
 
-    // 5.7k, three documents with three facts, each read with the default cache and with the f32
-    // reference, alternated so the machine's drift lands on both: every answer finds its fact, and
-    // the default's median decode rate is set against the reference's on the same documents. The
-    // bar is a ratio because the rate is the document's: these decode at ~28 tok/s on f32 where
-    // the profile's prompt of lemur's docs decoded at 40.1, at the same placement.
-    let (mut fast, mut slow) = (Vec::new(), Vec::new());
+    // What no residency touches is the base's, to the byte: the 0.6B wholly on the card, and the
+    // 30B with every expert on the CPU (four runs of each of two builds matched, long-ops
+    // attn-repeat-37bc2e1 30c).
+    for (i, fact) in [1074164u64, 8853369].into_iter().enumerate() {
+        let doc = document(235, fact);
+        let (tb, tn) = (small_text(&base, &doc, 256, &format!("small{i}-base")), small_text(&lemur_bin(), &doc, 256, &format!("small{i}-new")));
+        let k = tb.chars().zip(tn.chars()).take_while(|(a, b)| a == b).count();
+        assert!(tn == tb, "the 0.6B's answer is not the base's word for word, from char {k}:\n  base: {:?}\n  this: {:?}", tb.chars().skip(k.saturating_sub(40)).take(120).collect::<String>(), tn.chars().skip(k.saturating_sub(40)).take(120).collect::<String>());
+    }
+    let doc = document(235, 7792148);
+    let cpu = ["--vram-experts", "0"];
+    let (_, tb, _) = run_doc(&base, &doc, 256, "8192", &cpu, "cpu-experts-base");
+    let (_, tn, _) = run_doc(&lemur_bin(), &doc, 256, "8192", &cpu, "cpu-experts-new");
+    let k = tb.chars().zip(tn.chars()).take_while(|(a, b)| a == b).count();
+    assert!(tn == tb, "the 30B (experts on the CPU) is not the base's word for word, from char {k}:\n  base: {:?}\n  this: {:?}", tb.chars().skip(k.saturating_sub(40)).take(120).collect::<String>(), tn.chars().skip(k.saturating_sub(40)).take(120).collect::<String>());
+
+    // 5.7k, three documents with three facts, each read by the base build and by this one,
+    // alternated so the machine's drift lands on both: every answer finds its fact, and the median
+    // of the three pairs' rate ratios is the bar. The first document is read by this build twice:
+    // the same text, the same experts on the card.
+    let mut ratios = Vec::new();
     let mut tokens = 0.0;
     for (i, fact) in [1074164u64, 8853369, 7792148].into_iter().enumerate() {
-        for (arm, extra) in [("f32", &["--kv-f32"][..]), ("default", &[][..])] {
-            let (v, text) = read(&document(235, fact), 256, extra, &format!("6k{i}-{arm}"));
-            tokens = n(&v, "/tokens/prompt");
-            assert!(text.contains(&fact.to_string()), "{arm}: at {tokens} tokens the answer lost the fact {fact}: {:?}", &text[..text.len().min(200)]);
-            let into = if arm == "f32" { &mut slow } else { &mut fast };
-            into.push(n(&v, "/tokens/decode_tokens_per_s"));
+        let doc = document(235, fact);
+        let (vb, tb, eb) = run_doc(&base, &doc, 256, "20480", &[], &format!("6k{i}-base"));
+        let (vn, tn, en) = run_doc(&lemur_bin(), &doc, 256, "20480", &[], &format!("6k{i}-new"));
+        tokens = n(&vn, "/tokens/prompt");
+        assert!(tn.contains(&fact.to_string()), "at {tokens} tokens the answer lost the fact {fact}: {:?}", &tn[..tn.len().min(200)]);
+        assert!(tb.contains(&fact.to_string()), "at {tokens} tokens the base lost the fact {fact}: {:?}", &tb[..tb.len().min(200)]);
+        let (rb, rn) = (n(&vb, "/tokens/decode_tokens_per_s"), n(&vn, "/tokens/decode_tokens_per_s"));
+        let (hb, hn) = (decode_in_vram(&eb), decode_in_vram(&en));
+        println!("document {i}: base {rb:.2} tok/s ({hb} decode expert uses on the card), this {rn:.2} tok/s ({hn}) = {:.3}x", rn / rb);
+        ratios.push(rn / rb);
+        if i == 0 {
+            let (_, again, ea) = run_doc(&lemur_bin(), &doc, 256, "20480", &[], "6k0-again");
+            let k = tn.chars().zip(again.chars()).take_while(|(a, b)| a == b).count();
+            assert!(again == tn, "this build answered the same document two ways, from char {k}");
+            assert_eq!(decode_in_vram(&ea), hn, "this build held different experts reading the same document twice");
         }
     }
     assert!((5000.0..6500.0).contains(&tokens), "the short document is {tokens} tokens; the bar is set at 5.7k");
-    let median = |r: &mut Vec<f64>| {
-        r.sort_by(f64::total_cmp);
-        r[1]
-    };
-    let (rf, rs) = (median(&mut fast), median(&mut slow));
-    println!("30B long document — {long_tokens} tokens: fact found · {tokens} tokens: decode default {fast:?}, --kv-f32 {slow:?} tok/s, medians {rf:.1} / {rs:.1} = {:.3}x", rf / rs);
-    // On a binary whose card cache is f32 either way, both arms are the same run and the ratio is
-    // ~1.0. lemur 3687fe4's f16 cache alone read 29.2 against 28.1 (1.04x, two holds).
-    assert!(rf >= 1.10 * rs, "after {tokens} tokens the default decoded at {rf:.1} tok/s, --kv-f32 at {rs:.1}: {:.3}x, the bar is 1.10x", rf / rs);
+    ratios.sort_by(f64::total_cmp);
+    let ratio = ratios[1];
+    println!("30B long document — {long_tokens} tokens: fact found · {tokens} tokens: decode against the base {ratios:?}, median {ratio:.3}x");
+    assert!(ratio >= 1.10, "after {tokens} tokens this build decoded {ratio:.3}x the base's rate (median of three pairs); the bar is 1.10x");
 }

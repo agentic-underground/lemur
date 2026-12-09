@@ -492,3 +492,62 @@ fn prompt_run_err(prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (Re
     let _ = std::fs::remove_file(&out_file);
     (Ok(v), text, err)
 }
+
+/// INTEGRATION — a person runs the 30B with no placement flags, a second time, and sends it a
+/// ~240-token prompt: it is read faster than llama.cpp reads it on the same card. "A second time" is
+/// a counts file one earlier run of other text left; the first run's cold rate is printed beside.
+#[test]
+#[ignore = "PENDING: llama.cpp reads ~240 tokens of the 30B at 153.5 tok/s on a 3090; lemur's default reads 213 tokens at 80.6 warm, 49.8 cold"]
+fn a_person_sends_the_30b_a_short_prompt_and_it_is_read_faster_than_llama_cpp() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let counts = std::env::temp_dir().join(format!("lemur-moe-race-{}.experts.json", std::process::id()));
+    let counts_s = counts.to_str().expect("a UTF-8 temp path").to_owned();
+    let _ = std::fs::remove_file(&counts);
+    let (cold, _) = plain_prompt_read(&prompt_of(11), "none", 1, "race-cold");
+    let other: String = (200..360).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect();
+    plain_prompt_read(&other, &counts_s, 32, "race-first");
+    let mut rates = Vec::new();
+    let mut prompt = 0;
+    for run in 0..3 {
+        let (v, _) = plain_prompt_read(&prompt_of(11), &counts_s, 1, &format!("race-warm{run}"));
+        prompt = v.pointer("/tokens/prompt").and_then(|x| x.as_u64()).expect("prompt tokens");
+        rates.push(v.pointer("/tokens/prompt_tokens_per_s").and_then(|x| x.as_f64()).expect("prompt rate"));
+    }
+    let _ = std::fs::remove_file(&counts);
+    let cold_rate = cold.pointer("/tokens/prompt_tokens_per_s").and_then(|x| x.as_f64()).expect("prompt rate");
+    let mut sorted = rates.clone();
+    sorted.sort_by(f64::total_cmp);
+    println!("30B, no placement flags, a {prompt}-token prompt: {:.1} tok/s warm (median of {rates:.1?}), {cold_rate:.1} cold", sorted[1]);
+    assert!((225..=250).contains(&prompt), "the prompt is {prompt} tokens, not ~240");
+    assert!(sorted[1] >= 153.5, "a {prompt}-token prompt was read at a median {:.1} tok/s warm ({rates:.1?}); cold {cold_rate:.1}", sorted[1]);
+}
+
+/// A run of `prompt` at the placement a plain run fits, keeping the experts' counts in `counts` (or
+/// `none`), decoding `tokens`: the trace and the text.
+fn plain_prompt_read(prompt: &str, counts: &str, tokens: usize, tag: &str) -> (serde_json::Value, String) {
+    let dir = std::env::temp_dir();
+    let file = dir.join(format!("lemur-moe-prompt-{}-{tag}.txt", std::process::id()));
+    std::fs::write(&file, prompt).expect("write the prompt file");
+    let out_file = dir.join(format!("lemur-moe-{}-{tag}.json", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-30b-a3b", "--raw", "--ignore-eos", "--trace", "--experts-file", counts])
+            .arg("--prompt-file")
+            .arg(&file)
+            .args(["--max-tokens", &tokens.to_string(), "--trace-out"])
+            .arg(&out_file),
+    )
+    .wait();
+    let _ = std::fs::remove_file(&file);
+    assert!(out.status.success(), "lemur {tag} exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&out_file);
+    (v, String::from_utf8_lossy(&out.stdout).into_owned())
+}

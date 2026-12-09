@@ -75,8 +75,11 @@ struct RunArgs {
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
     /// The most tokens this run may hold: the prompt plus --max-tokens. Checked before the model
-    /// runs; past it, or past the model's own context (the GGUF's context_length), the run is
-    /// refused in one line with exit code 9. Default: the model's context.
+    /// runs; past it, or past 131 072, the run is refused in one line with exit code 9. Default:
+    /// what the prompt and answer need. A run past the GGUF's context_length (40 960 for Qwen3)
+    /// uses YaRN rope scaling, factor 4 over 32 768, as Qwen publishes for Qwen3-30B-A3B; the
+    /// Qwen3-0.6B card documents none, so a 0.6B run that long matches llama.cpp's YaRN but is
+    /// not vouched for by Qwen. A run that fits the native context is unchanged.
     #[arg(long, value_name = "TOKENS")]
     ctx: Option<usize>,
     /// Put the first N layers' weights in VRAM (all of them also moves the output head). 0 = CPU only.
@@ -427,18 +430,19 @@ fn prompt_ids(m: &lemur::Model, a: &RunArgs) -> Vec<u32> {
 }
 
 /// Err with the refusal when the prompt and --max-tokens do not fit --ctx, or --ctx (or, without
-/// it, the prompt and answer) is past the model's context. A model that cannot be opened is not
-/// refused here: the run reports it with its own exit code.
+/// it, the prompt and answer) is past the model's reach: its GGUF context_length, or past that with
+/// YaRN rope scaling. A model that cannot be opened is not refused here: the run reports it with its
+/// own exit code.
 fn fits_context(a: &RunArgs, m: Option<&lemur::Model>) -> Result<(), String> {
     let Some(m) = m else {
         return Ok(());
     };
-    let cap = m.net.cfg.ctx_max;
+    let (native, cap) = (m.net.cfg.ctx_max, m.net.cfg.reach_max());
     let n = prompt_ids(m, a).len();
     let need = n + a.max_tokens;
     match a.ctx {
         Some(c) if c > cap => Err(format!(
-            "--ctx {c} is past this model's context of {cap} tokens (its GGUF context_length), and lemur has no rope scaling to reach further"
+            "--ctx {c} is past this model's context of {cap} tokens ({native} native, its GGUF context_length, and YaRN rope scaling beyond it)"
         )),
         Some(c) if need > c => {
             Err(format!("the prompt ({n} tokens) and --max-tokens {} need {need} tokens, past --ctx {c}", a.max_tokens))
@@ -470,6 +474,8 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
+    // Past the native context, YaRN: on before placement, so the card computes the same rope.
+    model.reach(a.ctx.unwrap_or_else(|| prompt_ids(&model, a).len() + a.max_tokens));
     if let Err(e) = model.place_in_vram(place.vram, a.vram_head) {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
@@ -488,6 +494,8 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_BAD_PLACEMENT);
     }
+    // Packed while loading, before READY: a prompt read on the CPU is timed without the packing.
+    model.pack_for_cpu();
     let mut out = std::io::stdout().lock();
     if a.frames {
         let _ = out.write_all(&[lemur_trace::READY]);

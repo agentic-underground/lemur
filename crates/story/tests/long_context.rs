@@ -72,14 +72,65 @@ fn a_person_asks_for_more_context_than_the_model_has_and_is_told_its_cap() {
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
     }
-    for ctx in ["65536", "120000"] {
+    for ctx in ["131073", "200000"] {
         let line = refused(&["--prompt", "hi", "--ctx", ctx]);
         assert!(line.contains(ctx), "the refusal does not name the asked context {ctx}: {line}");
-        assert!(line.contains(&MODEL_CTX.to_string()), "the refusal does not name the model's cap: {line}");
+        assert!(line.contains(&YARN_CTX.to_string()), "the refusal does not name the model's cap: {line}");
     }
     // The same through the witness: a refusal is the child's, and stays one line.
-    let line = refused(&["--prompt", "hi", "--ctx", "65536", "--trace"]);
-    assert!(line.contains(&MODEL_CTX.to_string()), "{line}");
+    let line = refused(&["--prompt", "hi", "--ctx", "200000", "--trace"]);
+    assert!(line.contains(&YARN_CTX.to_string()), "{line}");
+}
+
+/// YaRN's reach, factor 4 over the 32 768 trained positions, as the Qwen3-30B-A3B card publishes it.
+/// The 0.6B's card documents no YaRN: this story proves lemur reads past 40 960 and finds the fact
+/// as llama.cpp's YaRN does on the same file, not that Qwen vouches for the 0.6B there.
+const YARN_CTX: usize = 4 * 32_768;
+
+/// About 24.7 tokens a sentence: the fact FIRST, so it sits furthest from the question, then filler,
+/// then the question, so the raw continuation is the fact.
+fn fact_first(sentences: usize, fact: u64) -> String {
+    let mut s = format!("The number the lemur must remember is {fact}. ");
+    for i in 1..=sentences {
+        s.push_str(&format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. "));
+    }
+    s.push_str("\n\nQuestion: what is the number the lemur must remember?\nAnswer: the number the lemur must remember is");
+    s
+}
+
+#[test]
+fn a_person_pastes_a_document_past_the_native_context_and_lemur_finds_the_fact_at_its_start() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    // ~48k and ~64k tokens: both past the 40 960 the GGUF names, so neither runs without rope scaling.
+    for (sentences, fact) in [(1_950, 48_213u64), (2_600, 71_906)] {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("lemur-story-yarn-{}-{sentences}.txt", std::process::id()));
+        let trace_out = dir.join(format!("lemur-story-yarn-{}-{sentences}.json", std::process::id()));
+        std::fs::write(&file, fact_first(sentences, fact)).expect("write the document");
+        let _ = std::fs::remove_file(&trace_out);
+        // No --ctx: a person pastes the document, and lemur sizes the context to it.
+        let out = Run::spawn(
+            Command::new(lemur_bin())
+                .args(["run", "--model", "qwen3-0.6b", "--vram", "28", "--raw", "--max-tokens", "8", "--trace", "--prompt-file"])
+                .arg(&file)
+                .arg("--trace-out")
+                .arg(&trace_out),
+        )
+        .wait();
+        let _ = std::fs::remove_file(&file);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{sentences} sentences: lemur exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}", out.status);
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&trace_out).expect("trace file")).expect("trace is JSON");
+        let _ = std::fs::remove_file(&trace_out);
+        let prompt = report.pointer("/tokens/prompt").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        assert!(prompt > MODEL_CTX, "the document is {prompt} tokens, not past the native {MODEL_CTX}: {report}");
+        assert!(stdout.contains(&fact.to_string()), "at {prompt} tokens the answer lost the fact {fact}:\n{stdout}");
+    }
 }
 
 #[test]

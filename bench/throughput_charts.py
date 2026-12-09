@@ -54,10 +54,11 @@ DECODE = [
      {"lemur": 21.1, "llama.cpp": 27.8}),
 ]
 PROMPT = [
-    ("Qwen3-0.6B", "264-token prompt", GPU_3090,
-     {"lemur": 3546.3, "llama.cpp": 20125, "vLLM": 32825}),
-    ("Qwen3-0.6B", "528-token prompt", GPU_3090,
-     {"lemur": 3246.2, "llama.cpp": 25369, "vLLM": 51231}),
+    # lemur 75e84bd and llama.cpp re-raced together; vLLM's are from its earlier ffd9621-table race.
+    ("Qwen3-0.6B", "264-token prompt · vLLM from its earlier race", GPU_3090,
+     {"lemur": 26590.2, "llama.cpp": 20264.0, "vLLM": 32825}),
+    ("Qwen3-0.6B", "528-token prompt · vLLM from its earlier race", GPU_3090,
+     {"lemur": 36179.8, "llama.cpp": 23925.0, "vLLM": 51231}),
     ("Qwen3-0.6B", "264-token prompt", CPU_SERVER,
      {"lemur": 417.3, "llama.cpp": 672.6, "OpenVINO GenAI": 1436.3}),
     ("Qwen3-0.6B", "528-token prompt", CPU_SERVER,

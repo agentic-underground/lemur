@@ -36,7 +36,11 @@ pub fn dot_many(dtype: DType, row: &[u8], xs: &[f32], out: &mut [f32]) {
                     1 => dot_q8_0_tile_avx2::<1>(row, x, n, &mut out[c..]),
                     2 => dot_q8_0_tile_avx2::<2>(row, x, n, &mut out[c..]),
                     3 => dot_q8_0_tile_avx2::<3>(row, x, n, &mut out[c..]),
-                    _ => dot_q8_0_tile_avx2::<4>(row, x, n, &mut out[c..]),
+                    4 => dot_q8_0_tile_avx2::<4>(row, x, n, &mut out[c..]),
+                    5 => dot_q8_0_tile_avx2::<5>(row, x, n, &mut out[c..]),
+                    6 => dot_q8_0_tile_avx2::<6>(row, x, n, &mut out[c..]),
+                    7 => dot_q8_0_tile_avx2::<7>(row, x, n, &mut out[c..]),
+                    _ => dot_q8_0_tile_avx2::<8>(row, x, n, &mut out[c..]),
                 }
             }
             c += TILE;
@@ -49,7 +53,7 @@ pub fn dot_many(dtype: DType, row: &[u8], xs: &[f32], out: &mut [f32]) {
 }
 
 /// Columns a Q8_0 tile dots at once: each block's weights are widened once for all of them.
-pub(crate) const TILE: usize = 4;
+pub(crate) const TILE: usize = 8;
 
 /// `dot_q8_0_avx2` for `N` columns of `n` floats from `xs` on, into `out[..N]`: the same operations
 /// in the same order per column, so each result is that function's bit for bit.
@@ -88,6 +92,344 @@ unsafe fn dot_q8_0_tile_avx2<const N: usize>(row: &[u8], xs: &[f32], n: usize, o
         let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
         *o = _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps::<1>(v, v)));
     }
+}
+
+/// Columns of activations rounded to 8 bits for an integer dot with Q8_0 rows: `n` values a
+/// column, and per block of 32 a scale `d` with the block's 32 signed bytes, its largest magnitude
+/// at ±127. Each column is rounded on its own, so a column's bytes do not depend on its neighbours.
+pub struct Q8Cols {
+    pub q: Vec<i8>,
+    /// The bytes plus 128, as unsigned bytes: what `Packed8` multiplies its signed weights by.
+    pub u: Vec<u8>,
+    pub d: Vec<f32>,
+    pub n: usize,
+}
+
+impl Q8Cols {
+    /// `xs` holds columns of `n` values one after another; `n` is a multiple of 32.
+    pub fn of(xs: &[f32], n: usize) -> Q8Cols {
+        Q8Cols::of_on(xs, n, None)
+    }
+
+    /// `of`, its blocks shared out over `team` (the rayon pool without one). Each block is rounded
+    /// alone, so the bytes are the same however the blocks are shared out.
+    pub fn of_on(xs: &[f32], n: usize, team: Option<&crate::threads::Team>) -> Q8Cols {
+        use rayon::prelude::*;
+        debug_assert!(n % 32 == 0 && xs.len() % n.max(1) == 0);
+        let blocks = xs.len() / 32;
+        let mut q = vec![0i8; blocks * 32];
+        let mut u = vec![0u8; blocks * 32];
+        let mut d = vec![0.0f32; blocks];
+        const PER: usize = 128;
+        struct Out(*mut i8, *mut u8, *mut f32);
+        // SAFETY: each task writes its own blocks of the three buffers, which outlive the dispatch.
+        unsafe impl Sync for Out {}
+        impl Out {
+            #[allow(clippy::mut_from_ref)]
+            fn at(&self, b0: usize, nb: usize) -> (&mut [i8], &mut [u8], &mut [f32]) {
+                // SAFETY: blocks b0..b0 + nb are this task's alone, inside all three buffers.
+                unsafe {
+                    (
+                        std::slice::from_raw_parts_mut(self.0.add(b0 * 32), nb * 32),
+                        std::slice::from_raw_parts_mut(self.1.add(b0 * 32), nb * 32),
+                        std::slice::from_raw_parts_mut(self.2.add(b0), nb),
+                    )
+                }
+            }
+        }
+        let out = Out(q.as_mut_ptr(), u.as_mut_ptr(), d.as_mut_ptr());
+        let one = |t: usize| {
+            let (b0, b1) = (t * PER, (t * PER + PER).min(blocks));
+            let (qs, us, ds) = out.at(b0, b1 - b0);
+            round_blocks(&xs[b0 * 32..b1 * 32], qs, ds);
+            for (o, &v) in us.iter_mut().zip(qs.iter()) {
+                *o = v as u8 ^ 0x80;
+            }
+        };
+        let tasks = blocks.div_ceil(PER);
+        match team {
+            Some(team) => team.run(tasks, &one),
+            None => (0..tasks).into_par_iter().for_each(one),
+        }
+        Q8Cols { q, u, d, n }
+    }
+}
+
+/// Blocks of 32 values to a scale and 32 signed bytes, as the card's `quant_q8` kernel rounds them:
+/// the scale is amax / 127 and each value times its inverse goes to the nearest byte, ties to even.
+/// AVX2 where the CPU has it, which rounds the same products the same way.
+fn round_blocks(xs: &[f32], q: &mut [i8], d: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature this function is compiled for was just detected.
+        return unsafe { round_blocks_avx2(xs, q, d) };
+    }
+    for ((blk, qb), db) in xs.chunks_exact(32).zip(q.chunks_exact_mut(32)).zip(d) {
+        let amax = blk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let s = amax / 127.0;
+        *db = s;
+        // 1 / s, not 127 / amax: the card's quant_q8 kernel rounds with this one, and the two can
+        // differ in the last bit, which moves a byte now and then.
+        let id = if s > 0.0 { 1.0 / s } else { 0.0 };
+        for (o, v) in qb.iter_mut().zip(blk) {
+            *o = (v * id).round_ties_even() as i8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn round_blocks_avx2(xs: &[f32], q: &mut [i8], d: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let nb = xs.len() / 32;
+    assert!(q.len() >= nb * 32 && d.len() >= nb);
+    // SAFETY: block b spans xs[b*32 .. b*32+32] and q[b*32 .. b*32+32], in bounds by the assert.
+    unsafe {
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for b in 0..nb {
+            let x = xs.as_ptr().add(b * 32);
+            let v = [_mm256_loadu_ps(x), _mm256_loadu_ps(x.add(8)), _mm256_loadu_ps(x.add(16)), _mm256_loadu_ps(x.add(24))];
+            let m = _mm256_max_ps(_mm256_max_ps(_mm256_and_ps(v[0], abs), _mm256_and_ps(v[1], abs)), _mm256_max_ps(_mm256_and_ps(v[2], abs), _mm256_and_ps(v[3], abs)));
+            let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+            let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m)));
+            let s = amax / 127.0;
+            *d.get_unchecked_mut(b) = s;
+            let id = _mm256_set1_ps(if s > 0.0 { 1.0 / s } else { 0.0 });
+            // The default rounding mode: nearest, ties to even.
+            let i = v.map(|vi| _mm256_cvtps_epi32(_mm256_mul_ps(vi, id)));
+            let p = _mm256_packs_epi16(_mm256_packs_epi32(i[0], i[1]), _mm256_packs_epi32(i[2], i[3]));
+            _mm256_storeu_si256(q.as_mut_ptr().add(b * 32) as *mut __m256i, _mm256_permutevar8x32_epi32(p, order));
+        }
+    }
+}
+
+/// One Q8_0 row dotted with columns `c0..c0 + out.len()` of `xs`, as whole numbers: per block, the
+/// 32 byte products summed exactly, then `sum * (d_w * d_x)` fused into the f32 total, block after
+/// block — the card's arithmetic, and `Packed8`'s, to the bit. Each column's result is the same
+/// whichever columns share its tile. AVX-VNNI where the CPU has it, AVX2 otherwise; `None` where it
+/// has neither, for the caller's f32 path. Where `Packed8` can run, it is several times faster.
+pub fn dot_many_q8(row: &[u8], xs: &Q8Cols, c0: usize, out: &mut [f32]) -> Option<()> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c") {
+        let vnni = std::is_x86_feature_detected!("avxvnni");
+        let mut c = 0;
+        while c < out.len() {
+            let rem = out.len() - c;
+            let (cc, o) = (c0 + c, &mut out[c..]);
+            macro_rules! tile {
+                ($n:literal) => {
+                    // SAFETY: the features these functions are compiled for were just detected.
+                    unsafe {
+                        if vnni {
+                            dot_q8_q8_tile_vnni::<$n>(row, xs, cc, o)
+                        } else {
+                            dot_q8_q8_tile_avx2::<$n>(row, xs, cc, o)
+                        }
+                    }
+                };
+            }
+            match rem {
+                1 => tile!(1),
+                2 => tile!(2),
+                3 => tile!(3),
+                4 => tile!(4),
+                5 => tile!(5),
+                6 => tile!(6),
+                7 => tile!(7),
+                _ => tile!(8),
+            }
+            c += TILE;
+        }
+        return Some(());
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot_q8_q8_tile_vnni<const N: usize>(row: &[u8], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+    // SAFETY: the caller detected every feature the body needs.
+    unsafe { dot_q8_q8_tile::<N, true>(row, xs, c0, out) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_q8_q8_tile_avx2<const N: usize>(row: &[u8], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+    // SAFETY: the caller detected every feature the body needs.
+    unsafe { dot_q8_q8_tile::<N, false>(row, xs, c0, out) }
+}
+
+/// 32 bytes on a 32-byte boundary: one AVX2 register's worth.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct Lane32([u8; 32]);
+
+/// What a group of eight rows holds per block in a `Packed8`: their scales, their bias, and their
+/// 32 bytes each in eight registers.
+const PACKED_LANES: usize = 10;
+
+/// A Q8_0 matrix's rows in groups of eight, packed once for the CPU's 8-bit prompt. Per group and
+/// block, ten registers: the eight rows' scales as f32; each row's bytes summed and times -128; then
+/// eight registers each holding four consecutive bytes of all eight rows, so one AVX-VNNI
+/// instruction does four multiply-adds for each of the eight rows. The columns go in as unsigned
+/// bytes, their own plus 128 (`Q8Cols::u`), and the bias takes the 128 back off: each block's sum
+/// is exact, and is scaled and summed as the card does (`gpu.rs`), so the result is the card's to
+/// the bit. Rows past the last whole group are not held: the caller dots them one at a time.
+pub struct Packed8 {
+    data: Vec<Lane32>,
+    groups: usize,
+    nb: usize,
+}
+
+impl Packed8 {
+    /// Whether this CPU can run the packed dot: AVX2, FMA and AVX-VNNI.
+    pub fn available() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("avxvnni");
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// `rows` Q8_0 rows of `n` values, one after another in `bytes`; `n` is a multiple of 32.
+    pub fn of(bytes: &[u8], rows: usize, n: usize) -> Packed8 {
+        use rayon::prelude::*;
+        let (nb, groups) = (n / 32, rows / 8);
+        let rb = nb * 34;
+        assert!(n % 32 == 0 && bytes.len() >= rows * rb);
+        let mut data = vec![Lane32([0; 32]); groups * nb * PACKED_LANES];
+        data.par_chunks_mut(nb * PACKED_LANES).enumerate().for_each(|(g, grp)| {
+            for (b, o) in grp.chunks_exact_mut(PACKED_LANES).enumerate() {
+                for r in 0..8 {
+                    let blk = &bytes[(g * 8 + r) * rb + b * 34..][..34];
+                    let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    o[0].0[r * 4..r * 4 + 4].copy_from_slice(&d.to_le_bytes());
+                    let sum: i32 = blk[2..].iter().map(|&w| w as i8 as i32).sum();
+                    o[1].0[r * 4..r * 4 + 4].copy_from_slice(&(-128 * sum).to_le_bytes());
+                    for j in 0..8 {
+                        o[2 + j].0[r * 4..r * 4 + 4].copy_from_slice(&blk[2 + 4 * j..2 + 4 * j + 4]);
+                    }
+                }
+            }
+        });
+        Packed8 { data, groups, nb }
+    }
+
+    /// Whole groups of eight rows held.
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// Bytes held.
+    pub fn bytes(&self) -> usize {
+        self.data.len() * 32
+    }
+
+    /// The bytes `of` would hold for `rows` rows of `n` values.
+    pub fn bytes_for(rows: usize, n: usize) -> usize {
+        rows / 8 * (n / 32) * PACKED_LANES * 32
+    }
+
+    /// Group `g`'s eight rows dotted with columns `c0..` of `xs`: column `c0 + c`'s eight results in
+    /// `out[c * 8..c * 8 + 8]`, for `out.len() / 8` columns. Each column's bits are the same
+    /// whichever columns share its call. Needs `available()`.
+    pub fn dot(&self, g: usize, xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+        assert!(Self::available() && g < self.groups && xs.n == self.nb * 32 && out.len() % 8 == 0);
+        let grp = &self.data[g * self.nb * PACKED_LANES..(g + 1) * self.nb * PACKED_LANES];
+        let cols = out.len() / 8;
+        let mut c = 0;
+        while c < cols {
+            let o = &mut out[c * 8..];
+            // SAFETY: `available` was just asserted, so the features the tile is compiled for are here.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                match cols - c {
+                    1 => packed_tile::<1>(grp, xs, c0 + c, o),
+                    2 => packed_tile::<2>(grp, xs, c0 + c, o),
+                    3 => packed_tile::<3>(grp, xs, c0 + c, o),
+                    _ => packed_tile::<4>(grp, xs, c0 + c, o),
+                }
+            }
+            c += 4;
+        }
+    }
+}
+
+/// One group's eight rows against `N` columns from `c0`. Per block and column: eight AVX-VNNI
+/// steps from the bias give each row's exact integer sum, which is fused into its f32 total with
+/// the product of the two scales, block after block, as the card does.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avxvnni")]
+unsafe fn packed_tile<const N: usize>(grp: &[Lane32], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (n, nb) = (xs.n, xs.n / 32);
+    assert!(grp.len() >= nb * PACKED_LANES && xs.u.len() >= (c0 + N) * n && xs.d.len() >= (c0 + N) * nb && out.len() >= N * 8);
+    // SAFETY: block b's registers are grp[b*10 .. b*10+10]; column c's bytes up[c*n + b*32 .. + 32]
+    // and its scale dp[c*nb + b]; out holds N groups of 8; all in bounds by the assert.
+    unsafe {
+        let (gp, up, dp) = (grp.as_ptr() as *const __m256i, xs.u.as_ptr().add(c0 * n), xs.d.as_ptr().add(c0 * nb));
+        let mut acc = [_mm256_setzero_ps(); N];
+        for b in 0..nb {
+            let p = gp.add(b * PACKED_LANES);
+            let dw = _mm256_load_ps(p as *const f32);
+            let bias = _mm256_load_si256(p.add(1));
+            let w: [__m256i; 8] = std::array::from_fn(|j| _mm256_load_si256(p.add(2 + j)));
+            for (c, a) in acc.iter_mut().enumerate() {
+                let x = up.add(c * n + b * 32) as *const i32;
+                let mut s = bias;
+                for (j, wj) in w.iter().enumerate() {
+                    s = _mm256_dpbusd_avx_epi32(s, _mm256_set1_epi32(x.add(j).read_unaligned()), *wj);
+                }
+                *a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(dw, _mm256_set1_ps(*dp.add(c * nb + b))), *a);
+            }
+        }
+        for (c, a) in acc.iter().enumerate() {
+            _mm256_storeu_ps(out.as_mut_ptr().add(c * 8), *a);
+        }
+    }
+}
+
+/// The tile, inlined into a caller compiled for its features. A block's byte products are summed
+/// as u8 × i8: the row's magnitudes times the columns' bytes carrying the row's signs, which is the
+/// signed product. VNNI sums four of them into each i32 lane in one instruction; AVX2 sums pairs
+/// into i16 (at most 2 × 127 × 127, never saturating, as both sides are within ±127) and then
+/// pairs of those into i32. The eight i32 lanes are then summed, exactly, to the block's sum.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn dot_q8_q8_tile<const N: usize, const VNNI: bool>(row: &[u8], xs: &Q8Cols, c0: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (n, nb) = (xs.n, xs.n / 32);
+    assert!(row.len() >= nb * 34 && xs.q.len() >= (c0 + N) * n && xs.d.len() >= (c0 + N) * nb && out.len() >= N);
+    let mut acc = [0.0f32; N];
+    // SAFETY: block b spans rp[b*34 .. b*34+34], column c's bytes qp[c*n + b*32 .. + 32] and its
+    // scale dp[c*nb + b]; all in bounds by the assert.
+    unsafe {
+        let (rp, qp, dp) = (row.as_ptr(), xs.q.as_ptr().add(c0 * n), xs.d.as_ptr().add(c0 * nb));
+        let ones = _mm256_set1_epi16(1);
+        for b in 0..nb {
+            let blk = rp.add(b * 34);
+            let h = (blk as *const u16).read_unaligned();
+            let dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+            let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+            let aw = _mm256_sign_epi8(w, w);
+            for (c, a) in acc.iter_mut().enumerate() {
+                let x = _mm256_loadu_si256(qp.add(c * n + b * 32) as *const __m256i);
+                let sx = _mm256_sign_epi8(x, w);
+                let p = if VNNI {
+                    _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), aw, sx)
+                } else {
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones)
+                };
+                // The block's exact integer sum, then one fused step: the card's arithmetic.
+                let s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
+                let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+                let s = _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)));
+                *a = (s as f32).mul_add(dw * *dp.add(c * nb + b), *a);
+            }
+        }
+    }
+    out[..N].copy_from_slice(&acc);
 }
 
 /// Q8_0: blocks of 34 bytes — an f16 scale, then 32 signed bytes. AVX2 where the CPU has it.
@@ -233,6 +575,114 @@ mod tests {
                     let alone = dot(dtype, row, &xs[c * n..(c + 1) * n]);
                     assert_eq!(o.to_bits(), alone.to_bits(), "{dtype:?}, column {c} of {cols}: {o} against {alone} alone");
                 }
+            }
+        }
+    }
+
+    /// A Q8_0 row (each block's f32 scale and bytes) dotted with column `c` of `xs` as the card's
+    /// int8 GEMM does it (gpu.rs, `q8_q8_reference`): each block's byte products summed exactly as
+    /// an integer, then `sum * (d_w * d_x)` fused into the running f32 total, block after block.
+    fn card_dot(wq: &[(f32, Vec<i8>)], xs: &Q8Cols, c: usize) -> f32 {
+        let nb = xs.n / 32;
+        let mut acc = 0.0f32;
+        for (b, (dw, qs)) in wq.iter().enumerate() {
+            let at = c * xs.n + b * 32;
+            let int: i32 = qs.iter().zip(&xs.q[at..at + 32]).map(|(&w, &x)| w as i32 * x as i32).sum();
+            acc = (int as f32).mul_add(dw * xs.d[c * nb + b], acc);
+        }
+        acc
+    }
+
+    #[test]
+    fn a_q8_0_matrix_packed_eight_rows_at_a_time_dots_8_bit_columns_as_the_card_does_bit_for_bit() {
+        if !Packed8::available() {
+            return println!("SKIPPED — this CPU has no AVX-VNNI");
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Two groups of eight rows and three over, which the packing leaves to the row-at-a-time dot.
+        let (rows, nb) = (19, 12);
+        let n = nb * 32;
+        let (mut bytes, mut wq) = (Vec::new(), Vec::new());
+        for _ in 0..rows {
+            let mut r = Vec::new();
+            for _ in 0..nb {
+                let d = (rnd() % 1000 + 1) as f32 * 1e-4;
+                let qs: Vec<i8> = (0..32).map(|_| ((rnd() % 255) as i32 - 127) as i8).collect();
+                bytes.extend(block(d, |i| qs[i]));
+                r.push((f16::from_f32(d).to_f32(), qs));
+            }
+            wq.push(r);
+        }
+        let p = Packed8::of(&bytes, rows, n);
+        assert_eq!(p.groups(), 2, "19 rows pack as two groups of eight");
+        for cols in [1, 2, 3, 4, 5, 8, 11] {
+            let xs: Vec<f32> = (0..cols * n).map(|_| (rnd() % 20001) as f32 * 1e-4 - 1.0).collect();
+            let qc = Q8Cols::of(&xs, n);
+            for g in 0..p.groups() {
+                // From column 0, and from column 1 on: a column's bits do not depend on its tile.
+                for c0 in [0, 1.min(cols - 1)] {
+                    let mut out = vec![f32::NAN; (cols - c0) * 8];
+                    p.dot(g, &qc, c0, &mut out);
+                    for c in c0..cols {
+                        for r in 0..8 {
+                            let (got, want) = (out[(c - c0) * 8 + r], card_dot(&wq[g * 8 + r], &qc, c));
+                            assert_eq!(got.to_bits(), want.to_bits(), "{cols} columns from {c0}: row {} column {c} is {got}, the card's {want}", g * 8 + r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_q8_0_row_dotted_with_8_bit_columns_is_the_exact_byte_sums_scaled_whichever_columns_share_its_tile() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (nb, n) = (40, 40 * 32);
+        let mut row = Vec::new();
+        let mut wq = Vec::new();
+        for _ in 0..nb {
+            let d = (rnd() % 1000 + 1) as f32 * 1e-4;
+            // Q8_0 weights sit within ±127, as llama.cpp writes them: -128 never occurs.
+            let qs: Vec<i8> = (0..32).map(|_| ((rnd() % 255) as i32 - 127) as i8).collect();
+            row.extend(block(d, |i| qs[i]));
+            wq.push((f16::from_f32(d).to_f32(), qs));
+        }
+        for cols in [1, 3, 8, 11] {
+            let xs: Vec<f32> = (0..cols * n).map(|_| (rnd() % 20001) as f32 * 1e-4 - 1.0).collect();
+            let qc = Q8Cols::of(&xs, n);
+            // The rounding: every value is within half a step of its block's scale times its byte.
+            // A tie sits at exactly half a step, and the f32 product that rounds it can land a hair
+            // either side; a wrong byte is a whole step out, so 1e-3 of a step separates the two.
+            for (i, (&x, &q)) in xs.iter().zip(&qc.q).enumerate() {
+                let d = qc.d[i / 32] as f64;
+                assert!((q as f64 * d - x as f64).abs() <= 0.5 * d * (1.0 + 1e-3), "value {i}: {x} rounds to {q} × {d}");
+            }
+            let mut out = vec![f32::NAN; cols];
+            dot_many_q8(&row, &qc, 0, &mut out).expect("this CPU has AVX2");
+            for c in 0..cols {
+                // The card's arithmetic, bit for bit: so a chunk the CPU reads in 8 bits is the card's.
+                let want = card_dot(&wq, &qc, c);
+                assert_eq!(out[c].to_bits(), want.to_bits(), "column {c} of {cols}: {} against the card's {want}", out[c]);
+                // Alone in its tile, the column's result is the same bits.
+                let mut alone = [f32::NAN];
+                dot_many_q8(&row, &qc, c, &mut alone).unwrap();
+                assert_eq!(out[c].to_bits(), alone[0].to_bits(), "column {c} of {cols}: {} in a tile, {} alone", out[c], alone[0]);
+                // And it is the f32 dot, to within the rounding of the activations.
+                let exact = dot(DType::Q8_0, &row, &xs[c * n..(c + 1) * n]);
+                let bound: f32 = wq.iter().enumerate().map(|(b, (dw, qs))| dw.abs() * 0.5 * qc.d[c * nb + b] * qs.iter().map(|&w| (w as f32).abs()).sum::<f32>()).sum();
+                assert!((out[c] - exact).abs() <= bound * 1.01 + 1e-5, "column {c} of {cols}: {} against the f32 dot {exact}, bound {bound}", out[c]);
             }
         }
     }

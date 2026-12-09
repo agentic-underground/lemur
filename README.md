@@ -11,7 +11,7 @@ in VRAM, which in system RAM, and which stay on the disk. Usually that decision 
 you guess (`-ngl 20`?) or an estimate of what will *fit*, and you never find out what it cost.
 
 <p align="center">
-  <img src="docs/throughput-bars.svg" alt="Inference throughput of lemur compared with llama.cpp, vLLM, Ollama and OpenVINO GenAI, as grouped bars. Generation: lemur is faster in 9 of 13 benchmarks, from 1.06× to 1.91×; it is at parity with llama.cpp after a 3840-token prompt, OpenVINO GenAI is 1.05× and 1.10× faster on the Core i9-13900F CPU, and llama.cpp is 1.32× faster after a 16128-token prompt. Prompt processing: lemur is slower in all 7 benchmarks, by 3.44× to 15.78×. Every number is a median from docs/bench.md." width="100%">
+  <img src="docs/throughput-bars.svg" alt="Inference throughput of lemur compared with llama.cpp, vLLM, Ollama and OpenVINO GenAI, as grouped bars. Generation: lemur is faster in 9 of 13 benchmarks, from 1.06× to 1.91×; it is at parity with llama.cpp after a 3840-token prompt, OpenVINO GenAI is 1.05× and 1.10× faster on the Core i9-13900F CPU, and llama.cpp is 1.32× faster after a 16128-token prompt. Prompt processing: lemur is slower than the fastest runtime in all 7 benchmarks, by 1.23× to 7.57×; on the RTX 3090 it reads Qwen3-0.6B's 264- and 528-token prompts 1.31× and 1.51× faster than llama.cpp, with vLLM 1.23× and 1.42× faster still. Every number is a median from docs/bench.md." width="100%">
 </p>
 
 <p align="center">

@@ -61,21 +61,22 @@ fn loadavg() -> String {
     std::fs::read_to_string("/proc/loadavg").map(|s| s.split_whitespace().next().unwrap_or("?").to_string()).unwrap_or_else(|_| "?".into())
 }
 
-/// The loadavg under which a CPU prompt rate is worth taking, and how long to wait for it.
-const QUIET_LOAD: f64 = 2.0;
-const QUIET_WAIT_S: u64 = 600;
+/// The mean clock of the cores, in MHz, as /proc/cpuinfo has it now.
+fn mhz() -> f64 {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let clocks: Vec<f64> = info.lines().filter(|l| l.starts_with("cpu MHz")).filter_map(|l| l.split_once(':')?.1.trim().parse().ok()).collect();
+    clocks.iter().sum::<f64>() / clocks.len().max(1) as f64
+}
 
-/// Wait up to QUIET_WAIT_S for the 1-minute loadavg to fall under QUIET_LOAD; Err(loadavg) if it never does.
-fn wait_quiet() -> Result<(), f64> {
-    let now = || loadavg().parse::<f64>().unwrap_or(f64::INFINITY);
-    let start = std::time::Instant::now();
-    while now() >= QUIET_LOAD {
-        if start.elapsed().as_secs() >= QUIET_WAIT_S {
-            return Err(now());
-        }
-        std::thread::sleep(std::time::Duration::from_secs(10));
-    }
-    Ok(())
+/// The loadavg under which a CPU prompt rate is worth taking. It is checked once and never waited
+/// for: the race runs under the server lock, and a waiter holding the lock stalls every other lane.
+/// Waiting for a quiet box is the caller's job, outside the lock.
+const QUIET_LOAD: f64 = 2.0;
+
+/// Ok if the 1-minute loadavg is under QUIET_LOAD now; Err(loadavg) if not.
+fn quiet() -> Result<(), f64> {
+    let now = loadavg().parse::<f64>().unwrap_or(f64::INFINITY);
+    if now < QUIET_LOAD { Ok(()) } else { Err(now) }
 }
 
 /// The answer to a prompt of about `near` tokens, read in the default chunks, is the one a
@@ -97,16 +98,20 @@ fn same_answer(sentences: usize, near: usize) -> serde_json::Value {
 /// board's machine.
 fn race(sentences: usize, near: usize, llama: f64) {
     // A rate taken under someone else's load says nothing about lemur: time on a quiet box or not at all.
-    if let Err(load) = wait_quiet() {
-        return println!("SKIPPED — the race: the 1-minute loadavg stayed at or above {QUIET_LOAD} for {QUIET_WAIT_S} s (now {load:.1}); no rate is taken on a busy box");
+    if let Err(load) = quiet() {
+        return println!("SKIPPED — the race: the 1-minute loadavg is {load:.1}, not under {QUIET_LOAD}; no rate is taken on a busy box");
     }
     println!("quiet: loadavg {} < {QUIET_LOAD}; timing", loadavg());
     let prompt = prompt_of(sentences);
+    let (load, clock) = (loadavg(), mhz());
     let first = same_answer(sentences, near);
     let tokens = n(&first, "/tokens/prompt");
     let mut rates = vec![n(&first, "/tokens/prompt_tokens_per_s")];
+    println!("run 1: {:.1} tok/s · loadavg {load} · {clock:.0} MHz (both taken before the answer check)", rates[0]);
     for r in 1..3 {
+        let (load, clock) = (loadavg(), mhz());
         rates.push(n(&traced(&prompt, &[], 1, &format!("rate-{near}-{r}")).1, "/tokens/prompt_tokens_per_s"));
+        println!("run {}: {:.1} tok/s · loadavg {load} · {clock:.0} MHz (before the run)", r + 1, rates[r]);
     }
     rates.sort_by(|a, b| a.total_cmp(b));
     let rate = rates[1];
@@ -134,7 +139,7 @@ fn a_person_with_a_short_prompt_on_the_cpu_gets_the_token_by_token_answer() {
 // make every release check read red. The commit that beats 673 / 569 removes these `ignore`s.
 // Run them on the board's machine with `cargo test -p story --test cpu_prompt_race -- --ignored`.
 #[test]
-#[ignore = "PENDING until lemur beats llama.cpp on the CPU: 372.4 tok/s against 673 at 259 tokens (the board's machine, batched attention, loadavg 9-10, 2026-12-09)"]
+#[ignore = "PENDING until lemur beats llama.cpp on the CPU: 612.9 tok/s against 673 at 259 tokens (the board's machine, quiet, 8-column tile, loadavg 1.2-2.3, runs 635.4 / 612.9 / 608.0, 2026-12-09)"]
 fn a_person_with_a_264_token_prompt_on_the_cpu_has_it_read_faster_than_llama_cpp() {
     let _file = story::model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {

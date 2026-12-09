@@ -34,6 +34,8 @@ pub struct Model {
     kv: qwen3::KvType,
     /// How many prompt tokens a run reads at once, on the CPU or wholly in VRAM.
     prompt_chunk: usize,
+    /// The dense matrices packed for the CPU's 8-bit prompt, once a run reads its prompt there.
+    packs: std::sync::OnceLock<Option<qwen3::CpuPacks>>,
 }
 
 /// How many prompt tokens a run reads at once unless told otherwise.
@@ -43,9 +45,10 @@ pub const DEFAULT_PROMPT_CHUNK: u32 = 64;
 /// cache does not hold to the card once, so a chunk must be long enough to pay for the copies.
 pub const MOE_PROMPT_CHUNK: usize = 1024;
 
-/// The fewest prompt tokens a dense model in VRAM reads at once: the tiled attention needs that
-/// many rows to fill the card, and each chunk reads every weight once.
-pub const DENSE_PROMPT_CHUNK: usize = 512;
+/// The fewest prompt tokens a dense model in VRAM reads at once: each chunk reads every weight once,
+/// and two chunks of 268 read at the rate of one 268-token prompt, so a 535-token page is one chunk.
+/// The buffers are sized to the prompt, so a short one pays nothing for the long limit.
+pub const DENSE_PROMPT_CHUNK: usize = 1024;
 
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
@@ -72,7 +75,20 @@ impl Model {
             ssd_ranges: Vec::new(),
             kv: qwen3::KvType::default(),
             prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
+            packs: std::sync::OnceLock::new(),
         })
+    }
+
+    /// With every layer on the CPU, pack a dense model's Q8_0 matrices eight rows at a time for the
+    /// prompt (`qwen3::Qwen3::pack_for_cpu`), once: call it after placing the model and before
+    /// timing, or the first prompt pays for it. The file's own pages stay mapped as they are; the
+    /// packing is new memory. Returns the bytes packed: 0 where nothing is (layers elsewhere, a
+    /// model with experts, a CPU without AVX-VNNI).
+    pub fn pack_for_cpu(&self) -> usize {
+        if self.gpu.is_some() || !self.ssd_ranges.is_empty() {
+            return 0;
+        }
+        self.packs.get_or_init(|| self.net.pack_for_cpu(&self.map)).as_ref().map_or(0, qwen3::CpuPacks::bytes)
     }
 
     /// Run the first `n` layers whole on the GPU, their weights and KV cache in VRAM (and the
@@ -208,6 +224,15 @@ impl Model {
         }
     }
 
+    /// Ready the model for a run of `n` positions, prompt and answer: past the GGUF's context, YaRN
+    /// rope scaling turns on, on the CPU and the card, and stays on; inside it nothing changes.
+    pub fn reach(&mut self, n: usize) {
+        self.net.cfg.reach(n);
+        if let Some(g) = &mut self.gpu {
+            g.set_yarn(self.net.cfg.yarn);
+        }
+    }
+
     /// What the KV cache stores, on the CPU and on the card, from the next generation on. f16 is the
     /// default, reading half the bytes per token of context; f32 is the reference, and the
     /// default's output may differ from it.
@@ -245,7 +270,9 @@ impl Model {
         let mut next = 0;
         if self.gpu.is_none() && self.ssd_ranges.is_empty() && !prompt_ids.is_empty() {
             // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
-            let logits = self.net.prefill(&self.map, &mut s, prompt_ids, self.prompt_chunk)?;
+            self.pack_for_cpu();
+            let packs = self.packs.get().and_then(Option::as_ref);
+            let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.prompt_chunk, packs)?;
             next = qwen3::argmax_on(&logits, threads::active_team());
         } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.

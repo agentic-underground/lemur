@@ -29,6 +29,7 @@ saying why, when the model file or the GPU is absent.
 | put the output head in VRAM beside some of the layers (`--vram-head`) | `head.rs` |
 | give a long prompt and get the same answer sooner: the prompt is read in chunks, on the CPU and with the model wholly in VRAM | `prefill.rs` |
 | hand lemur a prompt too long for a command line as a file (`--prompt-file`), and be told in one line when a context is more than the model holds (`--ctx`) | `long_context.rs` |
+| give Qwen3 a document past its 40 960-token context, up to 131 072, and get a fact from its first line: YaRN rope scaling, factor 4 over 32 768, as Qwen publishes for Qwen3-30B-A3B, on only when a run needs it. The story runs the 0.6B, whose card documents no YaRN: its answers match llama.cpp's YaRN token for token at 49k and 65k, but Qwen does not vouch for the 0.6B that long | `long_context.rs` |
 
 ## Being built
 

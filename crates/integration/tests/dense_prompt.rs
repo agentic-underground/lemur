@@ -72,7 +72,6 @@ fn a_person_sends_the_small_model_a_page_and_it_is_read_at_8k_tokens_a_second() 
 }
 
 #[test]
-#[ignore = "PENDING: llama.cpp reads 264 tokens at 20,125 tok/s on this card; the tiled GEMM is short of it"]
 fn a_person_sends_the_small_model_a_short_prompt_and_it_is_read_faster_than_llama_cpp() {
     let Some(_file) = on_a_card() else { return };
     let (prompt, rate, rates) = page_read(12, 255..=280);
@@ -80,7 +79,6 @@ fn a_person_sends_the_small_model_a_short_prompt_and_it_is_read_faster_than_llam
 }
 
 #[test]
-#[ignore = "PENDING: llama.cpp reads 528 tokens at 25,369 tok/s on this card; the tiled GEMM is short of it"]
 fn a_person_sends_the_small_model_a_page_and_it_is_read_faster_than_llama_cpp() {
     let Some(_file) = on_a_card() else { return };
     let (prompt, rate, rates) = page_read(24, 520..=545);
