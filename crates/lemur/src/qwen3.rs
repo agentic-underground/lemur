@@ -101,12 +101,13 @@ pub struct Qwen3 {
     pub(crate) lm_head: Mat,
 }
 
-/// What the CPU layers' KV cache stores: f32, the default and the reference, or f16 — half the
-/// bytes a token of context reads, and output that may differ from f32's.
+/// What the KV cache stores, on the CPU and on the card: f16, the default — half the bytes a token
+/// of context reads, its output held to the same text on a fixed prompt and to finding every
+/// needle, not to f32's bits — or f32, the reference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvType {
-    #[default]
     F32,
+    #[default]
     F16,
 }
 
@@ -1180,6 +1181,46 @@ mod tests {
             for li in 0..kc.len() {
                 assert!(bits(&k2[li]) == bits(&kc[li]), "chunks of {chunk}: layer {li}'s keys differ from one token at a time");
                 assert!(bits(&v2[li]) == bits(&vc[li]), "chunks of {chunk}: layer {li}'s values differ from one token at a time");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_with_an_f16_cache_holds_the_f32_values_rounded_and_reads_chunks_as_one_token_at_a_time() {
+        let mut rnd = xorshift(0x0f16_ca5e_d00d_b10b);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let tokens: Vec<u32> = (0..1100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let run = |kv16: bool, chunk: usize| {
+            gpu.begin_kv(1152, kv16).unwrap();
+            let mut s = net.session(1152, KvType::F32);
+            let next = if chunk == 0 {
+                tokens.iter().fold(0, |_, &t| net.next_token(&file, Some(&gpu), &mut s, t).unwrap())
+            } else {
+                net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap()
+            };
+            (next, gpu.on_card(tokens.len()).unwrap())
+        };
+        // The first layer's K and V come from the embeddings alone, so the f16 cache holds exactly
+        // the f32 cache's values rounded to nearest even: an f32 cache in disguise fails here.
+        let (_, (_, k32, v32)) = run(false, 0);
+        let (want, (logits, k16, v16)) = run(true, 0);
+        let round = |a: &[f32]| a.iter().map(|&x| half::f16::from_f32(x).to_f32().to_bits()).collect::<Vec<u32>>();
+        assert!(bits(&k16[0]) == round(&k32[0]), "layer 0's f16 keys are not the f32 keys rounded");
+        assert!(bits(&v16[0]) == round(&v32[0]), "layer 0's f16 values are not the f32 values rounded");
+        assert!(bits(&k16[0]) != bits(&k32[0]), "the f16 cache holds the f32 keys unrounded");
+        // A chunk reads the f16 cache as a token at a time does, to the bit.
+        for chunk in [5, 64] {
+            let (got, (l2, k2, v2)) = run(true, chunk);
+            assert_eq!(got, want, "f16, chunks of {chunk}: the next token");
+            assert!(bits(&l2) == bits(&logits), "f16, chunks of {chunk}: the last logits differ from one token at a time");
+            for li in 0..k16.len() {
+                assert!(bits(&k2[li]) == bits(&k16[li]), "f16, chunks of {chunk}: layer {li}'s keys differ");
+                assert!(bits(&v2[li]) == bits(&v16[li]), "f16, chunks of {chunk}: layer {li}'s values differ");
             }
         }
     }

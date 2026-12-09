@@ -107,17 +107,20 @@ struct RunArgs {
     /// Keep generating through end-of-turn tokens: exactly --max-tokens come out. For measuring long runs.
     #[arg(long)]
     ignore_eos: bool,
-    /// Store the CPU layers' attention cache in f16 instead of f32: half the memory per token of
-    /// context, and slightly faster long answers (measured 1.01-1.03x at 2048 tokens, 1.05x at
-    /// 8192). The output may differ from the default f32 cache's: on one story prompt it first
-    /// differed at the 133rd token.
+    /// Store the attention cache in f32, the reference, instead of the default f16, on the CPU and
+    /// on the card: twice the memory per token of context, and slower long answers. The default's
+    /// output may differ from f32's (on one story prompt it first differed at the 133rd token);
+    /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
+    kv_f32: bool,
+    /// The attention cache in f16 — the default now; accepted so older command lines still run.
+    #[arg(long, hide = true)]
     kv_f16: bool,
     /// How many prompt tokens a run reads at once, each layer's weights read once per chunk: on the
-    /// CPU, or with every layer and the head in VRAM; 1 reads them one at a time. A MoE model in VRAM
-    /// reads at least 1024 at once. The answer is the same at every size, but for a MoE model's: a
-    /// chunk runs every chosen expert on the card, where a token at a time runs those the card does
-    /// not hold on the CPU, so its numbers can differ in their last bits.
+    /// CPU, or with every layer and the head in VRAM; 1 reads them one at a time. A model in VRAM
+    /// reads at least 512 at once, a MoE model 1024. The text is the same at every size; on the
+    /// card the numbers can differ in their last bits, since a chunk tiles its attention and runs
+    /// every chosen expert on the card.
     #[arg(long, default_value_t = lemur::DEFAULT_PROMPT_CHUNK, value_parser = clap::value_parser!(u32).range(1..))]
     prompt_chunk: u32,
     /// Witness the run with lemur-trace and print its report on stderr.
@@ -170,7 +173,7 @@ fn main() -> ExitCode {
             }
             if args.trace {
                 // A flag that changes what runs makes it another placement than the file's row.
-                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f16);
+                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32);
                 traced(&args, place, learns.as_deref())
             } else {
                 run(&args, place)
@@ -457,8 +460,8 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         eprintln!("lemur: {e}");
         return ExitCode::from(EXIT_NO_VRAM);
     }
-    if a.kv_f16 {
-        model.set_kv(lemur::qwen3::KvType::F16);
+    if a.kv_f32 {
+        model.set_kv(lemur::qwen3::KvType::F32);
     }
     model.set_prompt_chunk(a.prompt_chunk as usize);
     match a.experts_file.as_deref() {
@@ -574,8 +577,8 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
     if a.vram_head {
         cmd.arg("--vram-head");
     }
-    if a.kv_f16 {
-        cmd.arg("--kv-f16");
+    if a.kv_f32 {
+        cmd.arg("--kv-f32");
     }
     cmd.args(["--prompt-chunk", &a.prompt_chunk.to_string()]);
     if let Some(c) = a.ctx {

@@ -43,6 +43,10 @@ pub const DEFAULT_PROMPT_CHUNK: u32 = 64;
 /// cache does not hold to the card once, so a chunk must be long enough to pay for the copies.
 pub const MOE_PROMPT_CHUNK: usize = 1024;
 
+/// The fewest prompt tokens a dense model in VRAM reads at once: the tiled attention needs that
+/// many rows to fill the card, and each chunk reads every weight once.
+pub const DENSE_PROMPT_CHUNK: usize = 512;
+
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
     pub fn open(path: &Path) -> Result<Model, String> {
@@ -66,7 +70,7 @@ impl Model {
             expert_budget: 0,
             experts_file: Some(path.with_extension("experts.json")),
             ssd_ranges: Vec::new(),
-            kv: qwen3::KvType::F32,
+            kv: qwen3::KvType::default(),
             prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
         })
     }
@@ -203,8 +207,9 @@ impl Model {
         }
     }
 
-    /// What the CPU layers' KV cache stores from the next generation on. f32 is the default and the
-    /// reference; f16 reads half the bytes per token of context and its output may differ.
+    /// What the KV cache stores, on the CPU and on the card, from the next generation on. f16 is the
+    /// default, reading half the bytes per token of context; f32 is the reference, and the
+    /// default's output may differ from it.
     pub fn set_kv(&mut self, kv: qwen3::KvType) {
         self.kv = kv;
     }
@@ -222,7 +227,7 @@ impl Model {
         let mut s = self.net.session(prompt_ids.len() + max_new, self.kv);
         threads::use_team(self.gpu.is_none());
         if let Some(g) = &self.gpu {
-            g.begin(prompt_ids.len() + max_new)?;
+            g.begin_kv(prompt_ids.len() + max_new, self.kv == qwen3::KvType::F16)?;
         }
         let mut next = 0;
         if self.gpu.is_none() && self.ssd_ranges.is_empty() && !prompt_ids.is_empty() {
@@ -231,7 +236,7 @@ impl Model {
             next = qwen3::argmax_on(&logits, threads::active_team());
         } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
-            let chunk = if self.net.moe_layers().is_empty() { self.prompt_chunk } else { self.prompt_chunk.max(MOE_PROMPT_CHUNK) };
+            let chunk = self.prompt_chunk.max(if self.net.moe_layers().is_empty() { DENSE_PROMPT_CHUNK } else { MOE_PROMPT_CHUNK });
             next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, chunk)?;
         } else {
             for &t in prompt_ids {
