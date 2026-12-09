@@ -103,18 +103,27 @@ fn short_run(tokens: u32, counts: &std::path::Path, extra: &[&str]) -> (f64, f64
 
 #[test]
 fn a_first_short_answer_from_a_plain_run_decodes_as_fast_as_from_a_small_fixed_expert_budget() {
-    short_answers(false);
+    short_answers(&[64, 256], false);
 }
 
 #[test]
-#[ignore = "PENDING: the plain run's preload is priced, so its wall before the first token matches 8 GiB's (3090: 1.03x at 64 tokens, 1.05x at 256)"]
-fn a_short_answer_from_a_plain_run_is_no_slower_than_from_a_small_fixed_expert_budget() {
-    short_answers(true);
+fn a_256_token_answer_from_a_plain_run_is_no_slower_than_from_a_small_fixed_expert_budget() {
+    short_answers(&[256], true);
 }
 
-/// The short-answer runs at 64 and 256 tokens: always the first plain run's decode rate against
-/// the first 8 GiB run's; with `check_walls`, also the wall a person waits over three warm pairs.
-fn short_answers(check_walls: bool) {
+#[test]
+#[ignore = "PENDING: a plain run's wall before a 64-token answer matches 8 GiB's (3090: 1.03x and 1.04x with one model open)"]
+fn a_64_token_answer_from_a_plain_run_is_no_slower_than_from_a_small_fixed_expert_budget() {
+    short_answers(&[64], true);
+}
+
+/// First runs per arm and length, from no counts file; their median is the arm's cold rate.
+const COLD_RUNS: usize = 3;
+
+/// The short-answer runs at each of `lengths`: always a first plain run's decode rate against a
+/// first 8 GiB run's, each the median of [`COLD_RUNS`]; with `check_walls`, also the wall a person
+/// waits over three warm pairs.
+fn short_answers(lengths: &[u32], check_walls: bool) {
     let _file = model_lock(MODEL_FILE);
     let path = match model(MODEL_FILE) {
         Ok(p) => p,
@@ -138,14 +147,32 @@ fn short_answers(check_walls: bool) {
     // 3060 desktop: plain 5.3 tok/s cold against 8 GiB's 24.9, with both fitted to the same 8 GiB).
     short_run(16, &dir.join("warm.experts.json"), &fixed);
     let mut failed = Vec::new();
-    for tokens in [64, 256] {
+    for &tokens in lengths {
         let plain_counts = dir.join(format!("plain-{tokens}.experts.json"));
         let small_counts = dir.join(format!("small-{tokens}.experts.json"));
-        let _ = std::fs::remove_file(&plain_counts);
-        let _ = std::fs::remove_file(&small_counts);
-        let (_, plain_cold, plain_fit) = short_run(tokens, &plain_counts, &[]);
-        let (_, small_cold, _) = short_run(tokens, &small_counts, &fixed);
-        println!("{tokens} tokens, cold: plain {plain_cold:.1} tok/s, 8 GiB {small_cold:.1} tok/s");
+        // A first run's rate is the median of COLD_RUNS, each from no counts file, the order
+        // alternating: one cold sample spreads ~±7% on its own (3090, 64 tokens: plain 39.2–43.4,
+        // 8 GiB 37.6–42.0 tok/s over six each), wider than the bar it is judged against.
+        let mut cold: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut plain_fit = None;
+        for i in 0..COLD_RUNS {
+            for arm in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let counts = if arm == 0 { &plain_counts } else { &small_counts };
+                let _ = std::fs::remove_file(counts);
+                let (_, rate, fit) = short_run(tokens, counts, if arm == 0 { &[] } else { &fixed });
+                if arm == 0 {
+                    plain_fit = fit;
+                }
+                cold[arm].push(rate);
+            }
+        }
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let [mut plain_runs, mut small_runs] = cold;
+        let (plain_cold, small_cold) = (median(&mut plain_runs), median(&mut small_runs));
+        println!("{tokens} tokens, cold: plain {plain_cold:.1} tok/s of {plain_runs:.1?}, 8 GiB {small_cold:.1} tok/s of {small_runs:.1?}");
         let mut walls: Vec<f64> = (0..if check_walls { 3 } else { 0 })
             .map(|pair| {
                 let (plain, small) = if pair % 2 == 0 {

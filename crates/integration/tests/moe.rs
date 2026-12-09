@@ -408,3 +408,28 @@ fn a_person_gives_the_30b_a_long_document_and_it_is_read_in_chunks() {
     // llama.cpp reads a 16k prompt at ~650 tok/s on this card; a minute to the first token is 270.
     assert!(rate >= 270.0, "a {tokens}-token prompt read at {rate:.1} tok/s, its first token at {first:.1} s");
 }
+
+/// INTEGRATION — a person runs the 30B with the experts it uses on the card (20 GiB, about what a
+/// plain run fits on a 24 GiB card) and a long answer decodes at 70 tok/s or more: each layer's
+/// chosen experts that the card holds run in one launch. The answer is the one the CPU gives.
+#[test]
+fn a_person_runs_the_30b_with_its_experts_on_the_card_and_a_long_answer_decodes_at_70() {
+    let _file = exclusive();
+    let _fresh = Fresh::new();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let (_, cpu_text) = warm(&["--vram", "0"], 1024, "fused-cpu");
+    let (card, card_text, card_err) = warm_err(&["--vram", "48", "--vram-experts", "20", "--experts-file", "none"], 1024, "fused-card");
+    let rate = card.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("no decode rate in {card}"));
+    let c = cache_line(&card_err);
+    println!("30B, 20 GiB of experts, 1024 tokens — {rate:.1} tok/s · chosen {} in VRAM {} on the CPU {}", c.chosen, c.in_vram, c.on_cpu);
+    assert_eq!(card_text, cpu_text, "the answer with the experts on the card differs from the CPU's");
+    // On an empty card the same placement reads 73.6-78.2 tok/s run to run, clocks pinned and the
+    // card under 50 C, so the spread is not the card's state. 70 sits under the slowest run; one
+    // launch per expert, the way this decoded before, reads ~60.
+    assert!(rate >= 70.0, "decoded at {rate:.1} tok/s with 20 GiB of experts on the card");
+}

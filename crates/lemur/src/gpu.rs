@@ -698,6 +698,52 @@ extern "C" __global__ void axpy_rows(float* y, const float* x, const int* rows, 
     int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (i < n) y[(size_t)rows[r] * n + i] += a[r] * x[(size_t)r * n + i];
 }
+
+// A layer's chosen experts in VRAM, MOE_MAX at most, for one token. moe_gate_up: blockIdx.y is
+// expert k; one warp per row of its gate and up, the same sums q8_0_row makes, and act[k * rows +
+// row] = silu(gate) * up as swiglu computes it. moe_down: one warp per output row, expert k's down
+// row times act's k-th row as q8_0_row sums it, and out[row] plus a[k] times it for each k in
+// order: the same sum axpy makes adding one expert at a time.
+#define MOE_MAX 8
+__device__ float q8_0_dot(const unsigned char* w, const float* x, int rows, int cols, int row, int lane) {
+    const signed char* q = (const signed char*)w + (size_t)row * cols;
+    const unsigned short* d = (const unsigned short*)(w + (size_t)rows * cols) + (size_t)row * (cols / 32);
+    float acc = 0.0f;
+    #pragma unroll 4
+    for (int c = 4 * lane; c < cols; c += 128) {
+        int v = *(const int*)(q + c);
+        float4 a = *(const float4*)(x + c);
+        float s = (float)(signed char)v * a.x + (float)(signed char)(v >> 8) * a.y
+                + (float)(signed char)(v >> 16) * a.z + (float)(signed char)(v >> 24) * a.w;
+        float sc;
+        asm("cvt.f32.f16 %0, %1;" : "=f"(sc) : "h"(d[c >> 5]));
+        acc += sc * s;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    return acc;
+}
+struct MoePtrs { const unsigned char* w[MOE_MAX]; };
+struct MoePairs { const unsigned char* g[MOE_MAX]; const unsigned char* u[MOE_MAX]; };
+struct MoeWeights { float a[MOE_MAX]; };
+extern "C" __global__ void moe_gate_up(const float* x, float* act, int rows, int cols, MoePairs p) {
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int lane = threadIdx.x & 31, k = blockIdx.y;
+    if (row >= rows) return;
+    float g = q8_0_dot(p.g[k], x, rows, cols, row, lane);
+    float u = q8_0_dot(p.u[k], x, rows, cols, row, lane);
+    if (lane == 0) act[(size_t)k * rows + row] = g / (1.0f + expf(-g)) * u;
+}
+extern "C" __global__ void moe_down(const float* act, float* out, int rows, int cols, int K, MoePtrs p, MoeWeights a) {
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float sum = out[row];
+    for (int k = 0; k < K; k++) {
+        float y = q8_0_dot(p.w[k], act + (size_t)k * cols, rows, cols, row, lane);
+        sum += a.a[k] * y;
+    }
+    if (lane == 0) out[row] = sum;
+}
 "#;
 
 fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, String> {
@@ -731,6 +777,31 @@ fn split_q8_0(raw: &[u8], cols: usize) -> Vec<u8> {
 fn e(what: &'static str) -> impl Fn(cudarc::driver::DriverError) -> String {
     move |err| format!("GPU: {what}: {err}")
 }
+
+/// How many chosen experts one fused launch runs: MOE_MAX in the kernel source.
+const MOE_MAX: usize = 8;
+
+/// The fused kernels' arguments, laid out as the kernel source's structs of the same names.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoePairs {
+    g: [u64; MOE_MAX],
+    u: [u64; MOE_MAX],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoePtrs {
+    w: [u64; MOE_MAX],
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeWeights {
+    a: [f32; MOE_MAX],
+}
+// SAFETY: plain C structs of device addresses and floats, as the kernels declare them.
+unsafe impl cudarc::driver::DeviceRepr for MoePairs {}
+unsafe impl cudarc::driver::DeviceRepr for MoePtrs {}
+unsafe impl cudarc::driver::DeviceRepr for MoeWeights {}
 
 struct DevMat {
     w: CudaSlice<u8>,
@@ -781,6 +852,8 @@ struct Kernels {
     add: CudaFunction,
     axpy: CudaFunction,
     axpy_rows: CudaFunction,
+    moe_gate_up: CudaFunction,
+    moe_down: CudaFunction,
     gather_rows: CudaFunction,
     /// The cache kernels over an f16 cache, the default; those above read an f32 one (`--kv-f32`).
     qk_rope_store_h: CudaFunction,
@@ -1045,6 +1118,13 @@ fn att_runs(n: usize) -> usize {
     n.min(ATT_SHORT).div_ceil(ATT_RUN_SHORT).max(n.div_ceil(ATT_RUN_LONG))
 }
 
+/// Floats of the decode attention partials a card holds for a cache of `cap` positions, apart from
+/// the cache itself: per query head and run, the run's max, its sum and `head_dim` values.
+/// `begin_kv` reserves exactly this, so a fit can count it without restating the layout.
+pub fn decode_part_floats(cfg: &Config, cap: usize) -> usize {
+    cfg.n_head * att_runs(cap) * (cfg.head_dim + 2)
+}
+
 /// Rows of a chunk attended at once by `attn_rows`: a slice's runs share one part buffer, which
 /// grows with the slice times the cache.
 const ATT_SLICE: usize = 128;
@@ -1108,6 +1188,8 @@ impl Gpu {
             add: k("add")?,
             axpy: k("axpy")?,
             axpy_rows: k("axpy_rows")?,
+            moe_gate_up: k("moe_gate_up")?,
+            moe_down: k("moe_down")?,
             gather_rows: k("gather_rows")?,
             qk_rope_store_h: k("qk_rope_store_h")?,
             attn_partial_h: k("attn_partial_h")?,
@@ -1290,9 +1372,9 @@ impl Gpu {
             u: z(c.d_ff)?,
             logits: z(if self.head.is_some() { c.vocab } else { 1 })?,
             scores: z(self.experts)?,
-            ey: z(c.d_model)?,
+            ey: z(if self.experts > 0 { c.d_model.max(MOE_MAX * c.d_ff) } else { c.d_model })?,
             moe: z(c.d_model)?,
-            part: z(c.n_head * att_runs(cap) * (c.head_dim + 2))?,
+            part: z(decode_part_floats(c, cap))?,
             kc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
             kv16,
@@ -1638,6 +1720,36 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("f32_matvec")).map(|_| ())
     }
 
+/// Up to MOE_MAX of layer `li`'s resident Q8_0 experts, each with its routing weight, run on `x`
+    /// and added into `out` in order: gate and up in one launch into `act`, down and the sum in one.
+    fn moe_fused(&self, mats: &HashMap<(usize, usize), ([DevMat; 3], u64)>, li: usize, grp: &[(usize, f32)], x: &CudaSlice<f32>, act: &mut CudaSlice<f32>, out: &mut CudaSlice<f32>) -> Result<(), String> {
+        use cudarc::driver::DevicePtr;
+        let ms: Vec<&[DevMat; 3]> = grp.iter().map(|(ex, _)| &mats[&(li, *ex)].0).collect();
+        let (dff, d, n) = (ms[0][0].rows, ms[0][0].cols, grp.len() as i32);
+        let (mut pairs, mut downs, mut a) = (MoePairs { g: [0; MOE_MAX], u: [0; MOE_MAX] }, MoePtrs { w: [0; MOE_MAX] }, MoeWeights { a: [0.0; MOE_MAX] });
+        let mut held = Vec::with_capacity(3 * ms.len());
+        for (k, m) in ms.iter().enumerate() {
+            let (pg, sg) = m[0].w.device_ptr(&self.stream);
+            let (pu, su) = m[1].w.device_ptr(&self.stream);
+            let (pd, sd) = m[2].w.device_ptr(&self.stream);
+            (pairs.g[k], pairs.u[k], downs.w[k], a.a[k]) = (pg, pu, pd, grp[k].1);
+            held.extend([sg, su, sd]);
+        }
+        let wpb = 4u32;
+        let cfg = LaunchConfig { grid_dim: ((dff as u32).div_ceil(wpb), n as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.moe_gate_up);
+        l.arg(x).arg(&mut *act).arg(&dff).arg(&d).arg(&pairs);
+        // SAFETY: each gate and up holds dff rows of d as Q8_0; x has d floats; act holds MOE_MAX*dff.
+        unsafe { l.launch(cfg) }.map_err(e("moe_gate_up"))?;
+        let cfg = LaunchConfig { grid_dim: ((d as u32).div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.moe_down);
+        l.arg(&*act).arg(&mut *out).arg(&d).arg(&dff).arg(&n).arg(&downs).arg(&a);
+        // SAFETY: each down holds d rows of dff as Q8_0; act holds n rows of dff; out has d floats.
+        unsafe { l.launch(cfg) }.map_err(e("moe_down"))?;
+        drop(held);
+        Ok(())
+    }
+
     fn elementwise(&self, f: &CudaFunction, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>, n: i32) -> Result<(), String> {
         let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(f);
@@ -1743,12 +1855,20 @@ impl Gpu {
                     self.stream.synchronize().map_err(e("sync"))?;
                     // The VRAM experts are queued first, so the CPU's run while the GPU works.
                     self.stream.memset_zeros(&mut *moe).map_err(e("zero experts"))?;
+                    // The card's experts run in groups of up to MOE_MAX, two launches a group. A choice
+                    // of an expert the card does not hold may copy one in and evict another, so the
+                    // group so far is launched first: each expert runs where a choice made alone puts it.
                     let mut on_cpu = Vec::new();
+                    let mut grp: Vec<(usize, f32)> = Vec::new();
                     for (ex, w) in crate::qwen3::route(&mut sv, m.used) {
+                        if !cache.mats.contains_key(&(li, ex)) && !grp.is_empty() {
+                            self.moe_fused(&cache.mats, li, &grp, h, ey, moe)?;
+                            grp.clear();
+                        }
                         let left = Some(cache.left);
                         cache.chosen(&self.stream, file, li, ex, m, left)?;
                         match cache.mats.get(&(li, ex)) {
-                            Some(([gm, um, dm], _)) => {
+                            Some(([gm, um, dm], _)) if gm.f32 || um.f32 || dm.f32 => {
                                 self.matvec(gm, h, g)?;
                                 self.matvec(um, h, u)?;
                                 self.elementwise(&self.f.swiglu, g, u, dff)?;
@@ -1759,8 +1879,18 @@ impl Gpu {
                                 // SAFETY: moe and ey each hold d floats.
                                 unsafe { b.launch(cfg) }.map_err(e("axpy"))?;
                             }
+                            Some(_) => {
+                                grp.push((ex, w));
+                                if grp.len() == MOE_MAX {
+                                    self.moe_fused(&cache.mats, li, &grp, h, ey, moe)?;
+                                    grp.clear();
+                                }
+                            }
                             None => on_cpu.push((ex, w)),
                         }
+                    }
+                    if !grp.is_empty() {
+                        self.moe_fused(&cache.mats, li, &grp, h, ey, moe)?;
                     }
                     let t = std::time::Instant::now();
                     crate::qwen3::experts_ffn(file, m, c.d_ff, &hv, &on_cpu, &mut ev);
@@ -1787,7 +1917,18 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+    use super::{decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+    use crate::qwen3::Config;
+
+    #[test]
+    fn a_30b_cache_of_32k_holds_8_mib_of_decode_attention_partials() {
+        // 32 query heads, 32 768 / 64 = 512 runs each, 128 values + max + sum a run.
+        let c = Config { n_layer: 48, d_model: 2048, d_ff: 768, n_head: 32, n_kv: 4, head_dim: 128,
+                         rope_theta: 1e6, eps: 1e-6, vocab: 151_936, ctx_max: 40_960 };
+        assert_eq!(decode_part_floats(&c, 32_768), 32 * 512 * 130);
+        // Below ATT_SHORT the runs are 16 long: 1 000 positions take 63 of them.
+        assert_eq!(decode_part_floats(&c, 1_000), 32 * 63 * 130);
+    }
 
     #[test]
     fn a_short_prompt_leaves_the_counts_decode_swaps_on_as_they_were() {

@@ -154,12 +154,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            // Before anything runs, and before the witness: a refusal is one line on either path.
-            if let Err(e) = fits_context(&args) {
-                eprintln!("lemur: {e}");
-                return ExitCode::from(EXIT_TOO_LONG);
-            }
-            let (place, from) = match placement(&args) {
+            let chosen = match chosen_placement(&args) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("lemur: {e}");
@@ -167,15 +162,28 @@ fn main() -> ExitCode {
                 }
             };
             // A placement measured at its own pool size runs at it, unless the person set one. Set
-            // before the model opens, which is when the pool is sized; nothing else runs yet.
-            if place.threads > 0 && std::env::var_os("RAYON_NUM_THREADS").is_none() {
-                std::env::set_var("RAYON_NUM_THREADS", place.threads.to_string());
+            // before the model first opens, which is when the pool is sized; nothing else runs yet.
+            if let Some((p, _)) = &chosen {
+                if p.threads > 0 && std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                    std::env::set_var("RAYON_NUM_THREADS", p.threads.to_string());
+                }
             }
+            // Opened once for everything the run decides before it starts: the context check, the
+            // fit and the witness each read it, and each open costs ~0.1 s on a 30B.
+            let opened = resolve(&args.model).ok().and_then(|p| lemur::Model::open(&p).ok());
+            // Before anything runs, and before the witness: a refusal is one line on either path.
+            if let Err(e) = fits_context(&args, opened.as_ref()) {
+                eprintln!("lemur: {e}");
+                return ExitCode::from(EXIT_TOO_LONG);
+            }
+            // Neither flags nor a placement file: what fits the card now, else CPU only.
+            let (place, from) = chosen.unwrap_or_else(|| (opened.as_ref().and_then(|m| fitted(&args, m)).unwrap_or(CPU_ONLY), None));
             if args.trace {
                 // A flag that changes what runs makes it another placement than the file's row.
                 let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32);
-                traced(&args, place, learns.as_deref())
+                traced(&args, place, learns.as_deref(), opened.as_ref())
             } else {
+                drop(opened);
                 run(&args, place)
             }
         }
@@ -183,28 +191,26 @@ fn main() -> ExitCode {
     }
 }
 
-/// The placement a run uses, and the placement file it came from: its flags; else the placement file
-/// named, or the one beside the model; else what fits the card's free memory now; else CPU only.
-fn placement(a: &RunArgs) -> Result<(tune::Placement, Option<PathBuf>), String> {
-    let cpu = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
+const CPU_ONLY: tune::Placement = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
+
+/// The placement a person chose, and the placement file it came from: the run's flags; else the
+/// placement file named, or the one beside the model. None when neither says, and the run fits the
+/// card. Needs no open model, so a file's thread count is known before the pool is sized.
+fn chosen_placement(a: &RunArgs) -> Result<Option<(tune::Placement, Option<PathBuf>)>, String> {
     if a.vram.is_some() || a.ssd.is_some() {
-        return Ok((tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), ..cpu }, None));
+        return Ok(Some((tune::Placement { vram: a.vram.unwrap_or(0), ssd: a.ssd.unwrap_or(0), ..CPU_ONLY }, None)));
     }
     let file = match &a.placement {
         Some(p) => Some(p.clone()),
         None => resolve(&a.model).map(|m| tune::default_path(&m)).ok().filter(|p| p.is_file()),
     };
-    match file {
-        Some(p) => Ok((tune::read_winner(&p)?, Some(p))),
-        None => Ok((fitted(a).unwrap_or(cpu), None)),
-    }
+    file.map(|p| Ok((tune::read_winner(&p)?, Some(p)))).transpose()
 }
 
 /// What fits the run's card now ([`tune::fit_to_card`]): its layers, head and experts beside the KV
 /// cache its prompt and `--max-tokens` grow; None without a card or a model to measure.
-fn fitted(a: &RunArgs) -> Option<tune::Placement> {
+fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
     let (device, free_mib) = tune::card_free_mib()?;
-    let m = lemur::Model::open(&resolve(&a.model).ok()?).ok()?;
     let mib = |b: usize| b as f64 / f64::from(1u32 << 20);
     let (layers, head) = m.net.vram_bytes();
     let experts: u64 = m.expert_ranges().map_or(0, |(_, l)| l.iter().flatten().flatten().map(|(a, b)| b - a).sum());
@@ -215,7 +221,7 @@ fn fitted(a: &RunArgs) -> Option<tune::Placement> {
         experts_mib: experts as f64 / f64::from(1u32 << 20),
         kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim),
     };
-    let positions = prompt_ids(&m, a).len() + a.max_tokens;
+    let positions = prompt_ids(m, a).len() + a.max_tokens;
     let p = tune::fit_to_card(free_mib, &demand, positions);
     eprintln!(
         "lemur: fitted {} of {} layers + {} GiB experts to {free_mib:.0} MiB free on card {device}, for {positions} positions of context — no placement file; `lemur tune` measures the fastest",
@@ -415,12 +421,12 @@ fn prompt_ids(m: &lemur::Model, a: &RunArgs) -> Vec<u32> {
 /// Err with the refusal when the prompt and --max-tokens do not fit --ctx, or --ctx (or, without
 /// it, the prompt and answer) is past the model's context. A model that cannot be opened is not
 /// refused here: the run reports it with its own exit code.
-fn fits_context(a: &RunArgs) -> Result<(), String> {
-    let Ok(m) = resolve(&a.model).and_then(|p| lemur::Model::open(&p).map_err(|e| e.to_string())) else {
+fn fits_context(a: &RunArgs, m: Option<&lemur::Model>) -> Result<(), String> {
+    let Some(m) = m else {
         return Ok(());
     };
     let cap = m.net.cfg.ctx_max;
-    let n = prompt_ids(&m, a).len();
+    let n = prompt_ids(m, a).len();
     let need = n + a.max_tokens;
     match a.ctx {
         Some(c) if c > cap => Err(format!(
@@ -535,7 +541,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
 }
 
 /// Re-run this binary, framed, under the witness.
-fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>) -> ExitCode {
+fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>, opened: Option<&lemur::Model>) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -587,8 +593,7 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>)
     // The expert map comes from the file's tensor table — a fact about the file, not about the run.
     // The prompt's length in tokens, as the child will see it: what the placement file compares
     // with the prompt tune measured before it learns from this run.
-    let opened = lemur::Model::open(&model).ok();
-    let prompt_tokens = opened.as_ref().map(|m| prompt_ids(m, a).len());
+    let prompt_tokens = opened.map(|m| prompt_ids(m, a).len());
     let experts = opened.and_then(|m| m.expert_ranges()).map(|(used_per_token, layers)| {
         lemur_trace::ExpertMap { used_per_token, layers }
     });
