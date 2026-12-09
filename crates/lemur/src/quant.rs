@@ -600,6 +600,123 @@ fn dot_q8_0_scalar(row: &[u8], x: &[f32]) -> f32 {
     acc
 }
 
+/// The card's `q8_0_matmul` on the CPU, bit for bit: `y[b * rows + row]` is Q8_0 row `row` of `w`
+/// (`rows` stored rows of `cols`) times column `b` of `x`, for `n` columns, below the card's GEMM
+/// threshold of 32. Each value is summed as the card's warp sums it, so a text that depends on the
+/// card's last bits stays the same when an expert runs here instead.
+pub fn matmul_card_order(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) {
+    use rayon::prelude::*;
+    debug_assert!(n < 32 && cols.is_multiple_of(128) && w.len() >= rows * cols / 32 * 34);
+    let stride = cols / 32 * 34;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    // Each column's values in lane order, so a lane group's 8 values are one load: see dot_card_order_avx2.
+    let xt: Vec<f32> = if avx2 { (0..n).flat_map(|b| lane_major(&x[b * cols..(b + 1) * cols])).collect() } else { Vec::new() };
+    let mut by_row = vec![0.0f32; rows * n];
+    by_row.par_chunks_mut(n * 16).enumerate().for_each(|(t, out)| {
+        for (k, o) in out.chunks_mut(n).enumerate() {
+            let q = &w[(t * 16 + k) * stride..(t * 16 + k + 1) * stride];
+            for (b, v) in o.iter_mut().enumerate() {
+                #[cfg(target_arch = "x86_64")]
+                if avx2 {
+                    // SAFETY: the features this function is compiled for were just detected.
+                    *v = unsafe { dot_card_order_avx2(q, &xt[b * cols..(b + 1) * cols]) };
+                    continue;
+                }
+                *v = dot_card_order(q, &x[b * cols..(b + 1) * cols]);
+            }
+        }
+    });
+    for (row, o) in by_row.chunks_exact(n).enumerate() {
+        for (b, &v) in o.iter().enumerate() {
+            y[b * rows + row] = v;
+        }
+    }
+}
+
+/// x reordered so that, in each 128-value window, lane group g's j-th values (x[128i + 32g + 4l + j]
+/// for lanes l = 0..8) sit together: index ((i * 4 + g) * 4 + j) * 8 + l.
+fn lane_major(x: &[f32]) -> Vec<f32> {
+    let mut t = vec![0.0f32; x.len()];
+    for (c, &v) in x.iter().enumerate() {
+        let (i, g, l, j) = (c / 128, c % 128 / 32, c % 32 / 4, c % 4);
+        t[((i * 4 + g) * 4 + j) * 8 + l] = v;
+    }
+    t
+}
+
+/// `dot_card_order` eight lanes at a time. In a 128-value window lanes 8g..8g+8 cover exactly Q8_0
+/// block 4i + g, so they share its scale, and lane l's four weights are one little-endian i32, split
+/// by the same shifts the card uses. The shuffle-down folds become vector adds in the same pairs.
+/// `xt` is the column in `lane_major` order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_card_order_avx2(row: &[u8], xt: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let windows = xt.len() / 128;
+    assert!(row.len() >= windows * 4 * 34);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for i in 0..windows {
+        for (g, a) in acc.iter_mut().enumerate() {
+            // SAFETY: block 4i + g spans row[(4i+g)*34 .. +34] and its lane group xt[(4i+g)*32 .. +32].
+            unsafe {
+                let blk = row.as_ptr().add((i * 4 + g) * 34);
+                let h = (blk as *const u16).read_unaligned();
+                let d = _mm256_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32))));
+                let v = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+                let q0 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<24>(v)));
+                let q1 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<16>(v)));
+                let q2 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<8>(v)));
+                let q3 = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(v));
+                let xs = xt.as_ptr().add((i * 4 + g) * 32);
+                let s = _mm256_mul_ps(q1, _mm256_loadu_ps(xs.add(8)));
+                let s = _mm256_fmadd_ps(q0, _mm256_loadu_ps(xs), s);
+                let s = _mm256_fmadd_ps(q2, _mm256_loadu_ps(xs.add(16)), s);
+                let s = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xs.add(24)), s);
+                *a = _mm256_fmadd_ps(d, s, *a);
+            }
+        }
+    }
+    // Folds 16 and 8: lane l + lane l+16, then + l+8; then 4, 2, 1 inside the first eight lanes.
+    let v = _mm256_add_ps(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
+    let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+    let v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps::<1>(v, v)))
+}
+
+/// One Q8_0 row times x as a warp of the card sums it: lane l takes the 4 values at 4l + 128i, sums
+/// their products as one fused chain, adds that times the block's scale fused into its total, and
+/// the 32 totals are folded by shuffle-down, 16 then 8, 4, 2, 1. Changing any step's order or
+/// fusion changes the last bits.
+fn dot_card_order(row: &[u8], x: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 32];
+    for (l, acc) in lanes.iter_mut().enumerate() {
+        let mut a = 0.0f32;
+        for c in (4 * l..x.len()).step_by(128) {
+            let blk = &row[c / 32 * 34..c / 32 * 34 + 34];
+            let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+            let q = |i: usize| (blk[2 + c % 32 + i] as i8) as f32;
+            // The card's compiler multiplies value 1 first and fuses value 0 into it.
+            let s = q(1) * x[c + 1];
+            let s = q(0).mul_add(x[c], s);
+            let s = q(2).mul_add(x[c + 2], s);
+            let s = q(3).mul_add(x[c + 3], s);
+            a = d.mul_add(s, a);
+        }
+        *acc = a;
+    }
+    let mut o = 16;
+    while o > 0 {
+        for l in 0..o {
+            lanes[l] += lanes[l + o];
+        }
+        o >>= 1;
+    }
+    lanes[0]
+}
+
 /// Dequantise one stored row into `out`.
 pub fn dequant(dtype: DType, row: &[u8], out: &mut [f32]) {
     match dtype {
@@ -632,6 +749,70 @@ pub fn dequant(dtype: DType, row: &[u8], out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A random Q8_0 matrix (GGUF blocks) and `n` columns, for the card-order checks.
+    fn card_order_case(rows: usize, cols: usize, n: usize, mut seed: u64) -> (Vec<u8>, Vec<f32>) {
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut w = Vec::with_capacity(rows * cols / 32 * 34);
+        for _ in 0..rows * cols / 32 {
+            w.extend(f16::from_f32(0.0005 + (rnd() % 1000) as f32 * 2e-5).to_le_bytes());
+            w.extend((0..32).map(|_| (rnd() % 255) as u8));
+        }
+        let x = (0..n * cols).map(|_| ((rnd() % 2_000_001) as f32 / 1e6 - 1.0) * 3.0).collect();
+        (w, x)
+    }
+
+    /// The vectorised card-order matmul gives the scalar one's bits: the card test proves one of them
+    /// against the card, on whichever this CPU dispatches to, so the two must agree.
+    #[test]
+    fn the_vector_card_order_matmul_gives_the_scalar_ones_bits() {
+        for (rows, cols, n) in [(768usize, 2048usize, 1usize), (2048, 768, 8), (40, 768, 31)] {
+            let (w, x) = card_order_case(rows, cols, n, 0x1357_9bdf_2468_ace0 ^ (rows * n) as u64);
+            let mut got = vec![f32::NAN; n * rows];
+            matmul_card_order(&w, rows, cols, &x, n, &mut got);
+            let stride = cols / 32 * 34;
+            for row in 0..rows {
+                for b in 0..n {
+                    let want = dot_card_order(&w[row * stride..(row + 1) * stride], &x[b * cols..(b + 1) * cols]);
+                    assert_eq!(got[b * rows + row].to_bits(), want.to_bits(), "{rows}x{cols}, row {row} column {b}");
+                }
+            }
+        }
+    }
+
+    /// What one 30B expert (gate and up 768 x 2048, down 2048 x 768) costs in card order on lemur's
+    /// own CPU pool, at 1 to 8 rows. `cargo test --release -p lemur --lib card_order_price -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn card_order_price() {
+        crate::threads::init();
+        let experts = 16;
+        let mats: Vec<_> = (0..experts)
+            .map(|e| [card_order_case(768, 2048, 8, 11 + e).0, card_order_case(768, 2048, 8, 23 + e).0, card_order_case(2048, 768, 8, 37 + e).0])
+            .collect();
+        println!("pool: {} threads", rayon::current_num_threads());
+        for n in [1usize, 2, 4, 8] {
+            let x = card_order_case(1, 2048, n, 5).1;
+            let act = card_order_case(1, 768, n, 7).1;
+            let (mut g, mut u, mut d) = (vec![0.0; n * 768], vec![0.0; n * 768], vec![0.0; n * 2048]);
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for [gm, um, dm] in &mats {
+                    matmul_card_order(gm, 768, 2048, &x, n, &mut g);
+                    matmul_card_order(um, 768, 2048, &x, n, &mut u);
+                    matmul_card_order(dm, 2048, 768, &act, n, &mut d);
+                }
+                best = best.min(t.elapsed().as_secs_f64() / experts as f64);
+            }
+            println!("n={n}: {:.3} ms per expert, {:.4} ms per expert-row", best * 1e3, best * 1e3 / n as f64);
+        }
+    }
 
     fn block(d: f32, qs: impl Fn(usize) -> i8) -> Vec<u8> {
         let mut b = f16::from_f32(d).to_le_bytes().to_vec();

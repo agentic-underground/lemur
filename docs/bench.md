@@ -582,6 +582,46 @@ text was the same.
 just remote prompt-ab b17ed0a 4006594 --runs 7
 ```
 
+## A short prompt's rarely chosen experts run on the CPU — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `fe0c759` against `1897f92`, 2026-12-10
+
+From `1897f92`, a prompt of 512 tokens or fewer runs on the CPU every expert that at most four of
+its tokens choose, and at most one token in 32, when the card does not already hold it. The CPU
+repeats the card's own 8-bit matrix product in the card's order, so the numbers are the card's to
+the bit. Those experts are never copied to the card, and decode copies one only if it later earns
+its room. Before, every expert a prompt chose was copied to the card first.
+
+Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`) on one RTX 3090 (24 GB) of the server, the other
+card hidden, lemur's default placement with `--experts-file none` unless the row says otherwise.
+The race prompts repeat one sentence, "On day N the lemur read page N of the manual and wrote down
+what it learned.", for N from 1 to 2, 11 (236 tokens) and 42. "Colours" is "The three primary
+colours are". The held-out prompt asks for a review of a short Python function, and was not used
+to choose either threshold. "Counts file" means each build first learned its own counts file from
+160 other sentences. Each run is a fresh process with the end of text ignored, and the file's pages
+were already in the page cache. The first token is [`lemur-trace`](trace.md)'s, from process start.
+The last token is the first token plus the rest at the run's decode rate. Peak card memory is
+`nvidia-smi`'s highest sample, every 50 ms. The builds alternated, the order swapped every pair, and
+every run of a prompt generated the same text.
+
+| prompt | pairs | first token, `fe0c759` → `1897f92` (medians) | last token (medians) | peak card memory |
+|---|---|---|---|---|
+| 2 sentences | 4 | 2.57 → **2.24 s** (0.87×) | 32nd: 3.01 → **2.82 s** (0.94×) | 17,327 → **13,679 MiB** |
+| 11 sentences, 236 tokens | 6 | 3.46 → **3.01 s** (0.87×) | 32nd: 3.87 → **3.44 s** (0.89×) | 21,775 → **16,239 MiB** |
+| 11 sentences, 128 tokens out | 4 | 3.43 → **3.04 s** (0.89×) | 128th: 4.91 → **4.49 s** (0.92×) | 21,775 → **16,271 MiB** |
+| 11 sentences, counts file | 4 | 3.59 → **3.18 s** (0.89×) | 32nd: 4.03 → **3.65 s** (0.91×) | 22,287 → **17,775 MiB** |
+| held-out code review | 4 | 4.00 → **3.51 s** (0.88×) | 32nd: 4.41 → **3.94 s** (0.89×) | 23,375 → **19,791 MiB** |
+| colours, 6 tokens | 4 | 1.40 → 1.38 s (0.98×) | 32nd: 2.23 → 2.20 s (0.99×) | 8,335 both |
+| 42 sentences, 949 tokens | 4 | 4.47 → 4.51 s (1.01×) | 32nd: 4.90 → 4.94 s (1.01×) | 23,311 both |
+
+**On a short prompt the whole answer arrives 6–11% sooner, and the card's peak memory falls by
+3.6–5.5 GB.** A six-token prompt keeps the old path, because every expert it chooses is chosen by
+a large share of it. A 949-token prompt is past the gate and runs as before; it read 1.01× in three
+separate runs.
+
+```sh
+lemur run --model qwen3-30b-a3b --raw --ignore-eos --max-tokens 32 --experts-file none \
+    --prompt-file prompt.txt --trace --trace-out trace.json
+```
+
 ## A first-ever prompt with the experts' pages mapped ahead — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `5c49cfd` against `cf84cb2`, 2026-12-10
 
 A run with no counts file copies every expert its prompt chooses from the mapped file to the card,

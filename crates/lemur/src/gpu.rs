@@ -1349,7 +1349,39 @@ struct ExpertCache {
     stats: ExpertStats,
     /// `stats` when the prompt ended; None until then.
     at_decode: Option<ExpertStats>,
+    /// Rows of the prompt being read, all its chunks together; None outside a prompt, or when the
+    /// caller did not say.
+    prompt_rows: Option<usize>,
 }
+
+/// A prompt of at most this many tokens runs an expert few of its rows choose on the CPU instead of
+/// copying it to the card. Timed on the 30B on a 3090, first token against copying every expert:
+/// 236 tokens 13% sooner, 470 3% sooner, 710 2% (within the spread), 949 12% later.
+const CPU_PROMPT_ROWS: usize = 512;
+
+/// The most rows of a prompt that may choose an expert the CPU runs. The CPU repeats the card's
+/// q8_0_matmul, which the card runs below GEMM_MIN rows; an expert costs the CPU 0.12 ms at one
+/// row and 0.29 at four, against a 0.42 ms copy.
+const CPU_EXPERT_ROWS: usize = 4;
+
+/// An expert the CPU runs is chosen by at most one row in this many of the prompt. Decode leaves
+/// it off the card until it earns a copy, so the prompt's own common experts stay on the card: in a
+/// six-token prompt every expert is common, and running them on the CPU only moved their copies
+/// into decode (the colours prompt, token 32 13% later on a 3090).
+const CPU_EXPERT_SHARE: usize = 32;
+
+/// Which of a layer's experts a prompt of `prompt_rows` rows runs on the CPU, given how many of its
+/// rows chose each (`rows_of`) and which the card holds (`resident`).
+fn cpu_runs(rows_of: &[usize], resident: impl Fn(usize) -> bool, prompt_rows: Option<usize>) -> Vec<bool> {
+    let short = prompt_rows.is_some_and(|n| n <= CPU_PROMPT_ROWS);
+    let rows = prompt_rows.unwrap_or(0);
+    (0..rows_of.len())
+        .map(|ex| short && (1..=CPU_EXPERT_ROWS).contains(&rows_of[ex]) && rows_of[ex] * CPU_EXPERT_SHARE <= rows && !resident(ex))
+        .collect()
+}
+
+/// The CPU's experts' outputs on the card, one block of rows an expert, and where each block starts.
+type CpuExpertsOut = (CudaSlice<f32>, HashMap<usize, usize>);
 
 /// What the expert cache did with this run's choices. Every choice is exactly one of `in_vram`,
 /// `copied_in` or `on_cpu`; `preloaded` experts were copied before the run, from earlier counts;
@@ -1896,11 +1928,18 @@ impl Gpu {
         (self.experts, self.cache.lock().unwrap().uses.clone())
     }
 
+    /// A prompt of `prompt_tokens` tokens is about to be read in chunks: how short it is decides
+    /// whether its rarely chosen experts run on the CPU ([`CPU_PROMPT_ROWS`]).
+    pub fn prompt_begins(&self, prompt_tokens: usize) {
+        self.cache.lock().unwrap().prompt_rows = Some(prompt_tokens);
+    }
+
     /// A prompt of `prompt_tokens` tokens has been read and decode begins: from here the prompt's
     /// expert counts weigh no more than PROMPT_WEIGHT_TOKENS tokens' worth, so its routing cannot
     /// freeze the cache against decode.
     pub fn prompt_done(&self, prompt_tokens: usize) {
         let mut c = self.cache.lock().unwrap();
+        c.prompt_rows = None;
         c.rebase(prompt_tokens);
         c.at_decode = Some(c.stats);
     }
@@ -2391,27 +2430,49 @@ impl Gpu {
                     self.stream.synchronize().map_err(e("sync"))?;
                     // Each row's choices, counted and placed in token order; then each expert's rows.
                     let mut cache = self.cache.lock().unwrap();
+                    let routes: Vec<Vec<(usize, f32)>> = sv.chunks_exact_mut(ne).map(|row| crate::qwen3::route(row, m.used)).collect();
+                    // In a short prompt, an expert few rows choose and the card does not hold runs on
+                    // the CPU, in the card's order, instead of being copied for those few rows.
+                    let mut rows_of = vec![0usize; ne];
+                    for &(ex, _) in routes.iter().flatten() {
+                        rows_of[ex] += 1;
+                    }
+                    let cpu = cpu_runs(&rows_of, |ex| cache.mats.contains_key(&(li, ex)), cache.prompt_rows);
                     let mut by: BTreeMap<usize, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
-                    for (r, row) in sv.chunks_exact_mut(ne).enumerate() {
-                        for (ex, w) in crate::qwen3::route(row, m.used) {
-                            cache.chosen(&self.stream, file, li, ex, m, None)?;
+                    for (r, row) in routes.iter().enumerate() {
+                        for &(ex, w) in row {
+                            if cpu[ex] {
+                                // Counted, and left off the card: decode decides whether it earns a copy.
+                                cache.count(li, ex);
+                            } else {
+                                cache.chosen(&self.stream, file, li, ex, m, None)?;
+                            }
                             let (rs, ws) = by.entry(ex).or_default();
                             rs.push(r as i32);
                             ws.push(w);
                         }
                     }
+                    let cpu_ey = self.cpu_experts(&by, &cpu, &h, b, m, file)?;
                     self.stream.memset_zeros(&mut moe).map_err(e("zero experts"))?;
                     for (ex, (rs, ws)) in by {
                         let n = rs.len();
                         let ri = self.stream.clone_htod(&rs).map_err(e("upload rows"))?;
                         let wi = self.stream.clone_htod(&ws).map_err(e("upload weights"))?;
+                        let grid = (c.d_model as u32).div_ceil(256);
+                        let cfg = LaunchConfig { grid_dim: (grid, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                        if let Some((ev, at)) = cpu_ey.as_ref().and_then(|(ev, at)| at.get(&ex).map(|&a| (ev, a))) {
+                            let view = ev.slice(at * c.d_model..(at + n) * c.d_model);
+                            let mut l2 = self.stream.launch_builder(&self.f.axpy_rows);
+                            l2.arg(&mut moe).arg(&view).arg(&ri).arg(&wi).arg(&d);
+                            // SAFETY: view holds n rows of d, moe b rows of d; ri and wi hold n entries, rows below b.
+                            unsafe { l2.launch(cfg) }.map_err(e("axpy_rows"))?;
+                            continue;
+                        }
                         let copied = if cache.mats.contains_key(&(li, ex)) { None } else { Some(cache.upload_spare(&self.stream, file, ex, m)?) };
                         let [gm, um, dm] = match &copied {
                             Some(mats) => mats,
                             None => &cache.mats[&(li, ex)].0,
                         };
-                        let grid = (c.d_model as u32).div_ceil(256);
-                        let cfg = LaunchConfig { grid_dim: (grid, n as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                         let mut l2 = self.stream.launch_builder(&self.f.gather_rows);
                         l2.arg(&mut hg).arg(&h).arg(&ri).arg(&d);
                         // SAFETY: ri holds n row indices below b; h holds b rows of d, hg at least n.
@@ -2485,6 +2546,46 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("moe_down"))?;
         drop(held);
         Ok(())
+    }
+
+    /// The experts `cpu` marks, over their rows of `h` (`b` rows), in the card's arithmetic: gate and
+    /// up on the CPU in q8_0_matmul's order, swiglu on the card (its exp is the card's own), down on
+    /// the CPU. Their outputs on the card, one block of rows an expert, and where each expert's
+    /// block starts; None when `cpu` marks none of `by`'s experts.
+    fn cpu_experts(&self, by: &BTreeMap<usize, (Vec<i32>, Vec<f32>)>, cpu: &[bool], h: &CudaSlice<f32>, b: usize, m: &crate::qwen3::Moe, file: &[u8]) -> Result<Option<CpuExpertsOut>, String> {
+        let experts: Vec<usize> = by.keys().copied().filter(|&ex| cpu[ex]).collect();
+        let Some(&first) = experts.first() else { return Ok(None) };
+        let d = self.cfg.d_model;
+        let ff = m.expert(first)[0].rows;
+        let mut hv = vec![0.0f32; b * d];
+        self.stream.memcpy_dtoh(&h.slice(0..b * d), &mut hv).map_err(e("download rows"))?;
+        self.stream.synchronize().map_err(e("sync"))?;
+        let total: usize = experts.iter().map(|ex| by[ex].0.len()).sum();
+        let (mut gv, mut uv) = (vec![0.0f32; total * ff], vec![0.0f32; total * ff]);
+        let mut at = HashMap::new();
+        let mut next = 0;
+        for &ex in &experts {
+            let rs = &by[&ex].0;
+            let n = rs.len();
+            let x: Vec<f32> = rs.iter().flat_map(|&r| hv[r as usize * d..(r as usize + 1) * d].iter().copied()).collect();
+            let [gm, um, _] = m.expert(ex);
+            crate::quant::matmul_card_order(&file[gm.offset..gm.offset + gm.bytes()], gm.rows, gm.cols, &x, n, &mut gv[next * ff..(next + n) * ff]);
+            crate::quant::matmul_card_order(&file[um.offset..um.offset + um.bytes()], um.rows, um.cols, &x, n, &mut uv[next * ff..(next + n) * ff]);
+            at.insert(ex, next);
+            next += n;
+        }
+        let mut gd = self.stream.clone_htod(&gv).map_err(e("upload gate"))?;
+        let ud = self.stream.clone_htod(&uv).map_err(e("upload up"))?;
+        self.elementwise(&self.f.swiglu, &mut gd, &ud, (total * ff) as i32)?;
+        self.stream.memcpy_dtoh(&gd, &mut gv).map_err(e("download act"))?;
+        self.stream.synchronize().map_err(e("sync"))?;
+        let mut ev = vec![0.0f32; total * d];
+        for &ex in &experts {
+            let (n, s) = (by[&ex].0.len(), at[&ex]);
+            let dm = m.expert(ex)[2];
+            crate::quant::matmul_card_order(&file[dm.offset..dm.offset + dm.bytes()], dm.rows, dm.cols, &gv[s * ff..(s + n) * ff], n, &mut ev[s * d..(s + n) * d]);
+        }
+        Ok(Some((self.stream.clone_htod(&ev).map_err(e("upload expert out"))?, at)))
     }
 
     fn elementwise(&self, f: &CudaFunction, a: &mut CudaSlice<f32>, b: &CudaSlice<f32>, n: i32) -> Result<(), String> {
@@ -2671,7 +2772,28 @@ pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+    use super::{cpu_runs, decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+
+    /// A prompt runs on the CPU only the experts few of its rows choose, and few means a small share
+    /// as well as a small count: in a six-token prompt every expert is chosen by a large share of it,
+    /// and decode would copy them all.
+    #[test]
+    fn a_prompt_runs_on_the_cpu_only_experts_a_small_share_of_its_rows_choose() {
+        let on = |rows_of: &[usize], prompt: Option<usize>| -> Vec<usize> {
+            cpu_runs(rows_of, |ex| ex == 3, prompt).iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect()
+        };
+        // Experts 0..6 chosen by 0, 1, 2, 4 (resident), 4, 5 and 1 rows.
+        let rows = [0, 1, 2, 4, 4, 5, 1];
+        assert_eq!(on(&rows, Some(6)), Vec::<usize>::new(), "a six-token prompt keeps main's path");
+        assert_eq!(on(&rows, Some(236)), vec![1, 2, 4, 6], "a 236-token prompt: 1 to 4 rows, not resident");
+        assert_eq!(on(&rows, Some(513)), Vec::<usize>::new(), "past CPU_PROMPT_ROWS, none");
+        assert_eq!(on(&rows, None), Vec::<usize>::new(), "no prompt length said, none");
+        // The share's edge: one row in 32 is few, one in 31 is not; four in 128, not four in 127.
+        assert_eq!(on(&[1], Some(32)), vec![0]);
+        assert_eq!(on(&[1], Some(31)), Vec::<usize>::new());
+        assert_eq!(on(&[4], Some(128)), vec![0]);
+        assert_eq!(on(&[4], Some(127)), Vec::<usize>::new());
+    }
     use crate::qwen3::Config;
 
     /// The int8 GEMM's arithmetic, done on the CPU: x rounded per 32 to amax / 127 and nearest
@@ -2701,6 +2823,53 @@ mod tests {
             }
         }
         (xq, xd, y)
+    }
+
+    /// An expert run on the CPU must give the card's bits, or the 30B's text can move at a near-tie:
+    /// the card's q8_0_matmul against `quant::matmul_card_order`, for both of an expert's shapes,
+    /// at 1, 8 and 31 columns (31 is the last below the GEMM).
+    #[test]
+    fn the_cpu_multiplies_a_q8_0_matrix_by_a_few_columns_to_the_cards_exact_bits() {
+        use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let matmul = module.load_function("q8_0_matmul").unwrap();
+        let mut seed = 0x5eed_c0de_1234_9876u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // The 30B's expert shapes: gate and up are 768 x 2048, down 2048 x 768.
+        for (rows, cols) in [(768usize, 2048usize), (2048, 768)] {
+            let nblk = cols / 32;
+            let mut raw = Vec::with_capacity(rows * nblk * 34);
+            for _ in 0..rows * nblk {
+                raw.extend(half::f16::from_f32(0.0005 + (rnd() % 1000) as f32 * 2e-5).to_le_bytes());
+                raw.extend((0..32).map(|_| (rnd() % 255) as u8));
+            }
+            let w = stream.clone_htod(&split_q8_0(&raw, cols)).unwrap();
+            for n in [1usize, 8, 31] {
+                let x: Vec<f32> = (0..n * cols).map(|_| ((rnd() % 2_000_001) as f32 / 1e6 - 1.0) * 3.0).collect();
+                let xs = stream.clone_htod(&x).unwrap();
+                let mut y = stream.alloc_zeros::<f32>(n * rows).unwrap();
+                let (ri, ci, bi) = (rows as i32, cols as i32, n as i32);
+                let cfg = LaunchConfig { grid_dim: ((rows as u32).div_ceil(4), (n as u32).div_ceil(super::MM_COLS), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                let mut l = stream.launch_builder(&matmul);
+                l.arg(&w).arg(&xs).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
+                // SAFETY: w holds rows*cols/32 Q8_0 blocks; xs n*cols floats; y n*rows floats.
+                unsafe { l.launch(cfg) }.unwrap();
+                let card = stream.clone_dtoh(&y).unwrap();
+                let mut cpu = vec![f32::NAN; n * rows];
+                crate::quant::matmul_card_order(&raw, rows, cols, &x, n, &mut cpu);
+                let bad = card.iter().zip(&cpu).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                let first = card.iter().zip(&cpu).position(|(a, b)| a.to_bits() != b.to_bits()).unwrap_or(0);
+                assert_eq!(bad, 0, "{rows}x{cols}, {n} columns: {bad} of {} differ; y[{first}] card {} cpu {}", n * rows, card[first], cpu[first]);
+            }
+        }
     }
 
     #[test]

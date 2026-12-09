@@ -310,6 +310,7 @@ impl Model {
             next = qwen3::argmax_on(&logits, threads::active_team());
         } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
+            g.prompt_begins(prompt_ids.len());
             next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk())?;
         } else {
             for &t in prompt_ids {
