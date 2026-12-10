@@ -106,7 +106,10 @@ The default changes speed. It never changes the text.
 
 A change ships in STRICT only if 29 test prompts come out word for word the same. Zero may differ. A shortcut that changes one token is not in the default.
 
-**Known issue:** on Qwen3-30B-A3B with its experts split between the card and the CPU, a long document read in chunks can answer slightly differently from reading it token by token. A fix is in progress.
+**Known issues:**
+
+- On Qwen3-30B-A3B with its experts split between the card and the CPU, a long document read in chunks can answer slightly differently from reading it token by token. A fix is in progress.
+- On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk can run out of card memory, and the run stops with `CUDA_ERROR_OUT_OF_MEMORY`. Workaround: a smaller `--vram-experts`, or the default fit. A fix is coming.
 
 ### WARP_SPEED: the gearbox
 
