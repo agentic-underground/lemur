@@ -28,29 +28,32 @@ struct Cli {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WarpSpeed(u8);
 
+#[cfg(test)]
 impl WarpSpeed {
     /// The prompt's matrices in int8, one scale per weight row and per token.
     const INT8: WarpSpeed = WarpSpeed(1);
 }
 
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
-use lemur::WARP_BUILT;
+use lemur::{warp_is_built, WARP_BUILT};
 
-/// Whether a run drafts tokens and verifies them in one pass: only under --warp-speed, because the
-/// verify's multi-row pass can pick a different token than decoding that position alone (on
-/// Qwen3-30B one fixed prompt first differed at byte 317), and the default's text is exact.
+/// Whether a run drafts tokens and verifies them in one pass: unless --no-speculate. A verify of k
+/// rows sums each row's experts in the router's order, column by column below GEMM_MIN, so it leaves
+/// the bits k one-row steps leave and the default's text stays exact
+/// (`a_speculated_strict_decode_leaves_the_bits_of_one_token_at_a_time`).
 fn speculates(a: &RunArgs) -> bool {
-    a.warp_speed.is_some() && !a.no_speculate
+    !a.no_speculate
 }
 
+/// Each warp level's name, level 1 first (docs/WARP_GEARBOX.md §5): `--warp-speed=int4` is level 5.
+const WARP_NAMES: [&str; 10] = ["int8", "int8-cpu", "int8-attn", "route6", "int4", "intexp", "prune", "route4", "int8-pv", "max"];
+
 fn warp_level(s: &str) -> Result<WarpSpeed, String> {
-    if s == "int8" {
-        return Ok(WarpSpeed::INT8);
-    }
-    match s.parse::<i64>() {
-        Ok(n @ 1..=10) if n as u8 <= WARP_BUILT => Ok(WarpSpeed(n as u8)),
+    let named = WARP_NAMES.iter().position(|n| *n == s).map(|i| i as i64 + 1);
+    match named.map_or_else(|| s.parse::<i64>(), Ok) {
+        Ok(n @ 1..=10) if warp_is_built(n as u8) => Ok(WarpSpeed(n as u8)),
         Ok(n @ 1..=10) => Err(format!("warp level {n} is not built yet; the highest built is {WARP_BUILT}")),
-        _ => Err(format!("{s} is not a warp level: a level is 1 to 10, or int8 for level 1")),
+        _ => Err(format!("{s} is not a warp level: a level is 1 to 10, or its name: {}", WARP_NAMES.join(", "))),
     }
 }
 
@@ -203,16 +206,15 @@ struct RunArgs {
     /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
     kv_f32: bool,
-    /// Under --warp-speed, decode one token at a time: no drafts. Under warp speed, with the whole
-    /// model on the card, each step drafts the tokens that followed the answer's last few where they
-    /// occurred before and verifies them in one pass, keeping what that pass picks; its picks can
-    /// differ from one token at a time, so the default (no warp) never drafts.
+    /// Decode one token at a time: no drafts. Otherwise, with the whole model on the card, each step
+    /// drafts the tokens that followed the answer's last few where they occurred before and verifies
+    /// them in one pass, keeping what that pass picks, which is what one token at a time picks: the
+    /// text is the same either way, and only the speed differs.
     #[arg(long)]
     no_speculate: bool,
-    /// Under --warp-speed, draft with a smaller model of the same family, held wholly in VRAM,
-    /// instead of by lookup: it proposes what it would say and this model keeps what its verify pass
-    /// would say too. Without --warp-speed nothing drafts. For example --draft-model qwen3-0.6b
-    /// beside a Qwen3-30B.
+    /// Draft with a smaller model of the same family, held wholly in VRAM, instead of by lookup: it
+    /// proposes what it would say and this model keeps what its verify pass would say too. For
+    /// example --draft-model qwen3-0.6b beside a Qwen3-30B.
     #[arg(long, value_name = "MODEL")]
     draft_model: Option<String>,
     /// Read the prompt faster on the card, AND CHANGE THE TEXT: a model wholly in VRAM, on a card
@@ -220,7 +222,10 @@ struct RunArgs {
     /// and one per token, instead of the exact default's scale per 32 values. The answer can differ
     /// from the default's and from the CPU's; decode is unchanged. Off by default. Elsewhere it says
     /// so and does nothing. About 0.45 GB more VRAM on Qwen3-0.6B.
-    /// LEVEL is 1 to 10, after = or a space; bare, or =int8, is level 1, the only one built so far.
+    /// LEVEL is 1 to 10, after = or a space, or its name: int8 int8-cpu int8-attn route6 int4 intexp
+    /// prune route4 int8-pv max. Bare is level 1. Built so far: 1 to 5. Level 3 adds int8 attention
+    /// scores; level 4 runs each MoE token through 3/4 of its experts (6 of 8); level 5 runs the card's
+    /// experts in 4 bits from the model's .warp sidecar, which it builds once if missing.
     /// --warp and --fast-prompt are the same switch.
     #[arg(long = "warp-speed", value_name = "LEVEL", aliases = ["warp", "fast-prompt"], num_args = 0..=1, require_equals = true, default_missing_value = "int8", value_parser = warp_level)]
     warp_speed: Option<WarpSpeed>,
@@ -229,9 +234,8 @@ struct RunArgs {
     kv_f16: bool,
     /// How many prompt tokens a run reads at once, each layer's weights read once per chunk: on the
     /// CPU, or with every layer and the head in VRAM; 1 reads them one at a time. A model in VRAM
-    /// reads at least 512 at once, a MoE model 1024. The text is the same at every size; on the
-    /// card the numbers can differ in their last bits, since a chunk tiles its attention and runs
-    /// every chosen expert on the card.
+    /// reads at least 512 at once, a MoE model 1024. Chunks of 32 rows or more sum in a different
+    /// order, so the text can differ from one-token-at-a-time at a near-tie.
     #[arg(long, default_value_t = lemur::DEFAULT_PROMPT_CHUNK, value_parser = clap::value_parser!(u32).range(1..))]
     prompt_chunk: u32,
     /// Witness the run with lemur-trace and print its report on stderr.
@@ -759,6 +763,40 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     }
     // Past the native context, YaRN: on before placement, so the card computes the same rope.
     model.reach(a.ctx.unwrap_or_else(|| prompt_ids(&model, a).len() + a.max_tokens));
+    // From level 4 a MoE token runs fewer experts (G09): before placement, which sizes the card's
+    // buffers by the count.
+    if let Some(WarpSpeed(level)) = a.warp_speed {
+        match model.warp_route(level) {
+            Ok(Some((k, 0))) => eprintln!("lemur: --warp-speed={level}: each token runs {k} of its experts a MoE layer, uncorrected (no LDA in a .warp sidecar: warp-pack --calib FILE fits one)"),
+            Ok(Some((k, n))) => eprintln!("lemur: --warp-speed={level}: each token runs {k} of its experts a MoE layer, {n} layers corrected by the sidecar's LDA"),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
+        }
+    }
+    // From level 7 (G24) a MoE model routes among its REAP keep-lists' experts, before placement, and
+    // a dense model's CPU decode takes TEAL's thresholds; both from the sidecar's calibrated sections.
+    if let Some(WarpSpeed(level)) = a.warp_speed {
+        match model.warp_prune(level) {
+            Ok(p) => {
+                if p.layers > 0 {
+                    eprintln!("lemur: --warp-speed={level}: pruned — {} MoE layers route among the {} of {} experts their keep-lists keep (REAP)", p.layers, p.kept, p.experts);
+                }
+                if p.teal {
+                    eprintln!("lemur: --warp-speed={level}: TEAL — CPU decode zeroes each matrix input under its 25% threshold and reads the columns left");
+                }
+                for s in &p.missing {
+                    eprintln!("lemur: --warp-speed={level}: no {s} section in the model's .warp sidecar: `lemur warp-pack --calib FILE` writes it");
+                }
+            }
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
+        }
+    }
     if let Err(e) = model.place_in_vram(place.vram, a.vram_head) {
         eprintln!("lemur: {e}");
         return Err(ExitCode::from(EXIT_NO_VRAM));
@@ -768,7 +806,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     }
     model.set_speculate(speculates(a));
     if a.draft_model.is_some() && !speculates(a) {
-        eprintln!("lemur: --draft-model drafts only under --warp-speed (and not with --no-speculate): decoding one token at a time");
+        eprintln!("lemur: --draft-model does not draft with --no-speculate: decoding one token at a time");
     }
     if let Some(name) = a.draft_model.as_ref().filter(|_| speculates(a)) {
         let draft = resolve(name).and_then(|p| lemur::Model::open(&p)).and_then(|d| model.set_draft(d));
@@ -779,16 +817,32 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     }
     if let Some(WarpSpeed(level)) = a.warp_speed {
         match model.warp(level) {
-            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt takes cheaper arithmetic (on a card, int8 per row and per token, and from level 3 int8 attention scores over an f16 cache; on the CPU, a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default's"),
+            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: cheaper arithmetic (on a card, the prompt multiplies int8 per row and per token, from level 3 with int8 attention scores over an f16 cache, and prompt and decode take the card's fast exp, reciprocal root and divide in the norms, swiglu and attention; on the CPU, the prompt takes a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default's"),
             Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
             Err(e) => {
                 eprintln!("lemur: {e}");
                 return Err(ExitCode::from(EXIT_NO_VRAM));
             }
         }
+        match model.warp_clip(level) {
+            Ok(None) => {}
+            Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: each prompt token keeps its own int8 scale (no act.clip in a .warp sidecar: warp-pack --calib FILE writes one)"),
+            Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} norms round the prompt's tokens at the sidecar's static act.clip scales, in the same pass"),
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
+        }
+        match model.warp_rotated(level) {
+            Ok(None) => {}
+            Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: the projections stay int8 (no proj.q4h in a .warp sidecar: warp-pack writes one)"),
+            Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} projections read the prompt and decode as rotated 4-bit rows (the prompt on int4 tensor cores); each down stays int8"),
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
+        }
     }
-    // The level in force, as one field a script reads whatever the sentence above it says.
-    eprintln!("lemur: warp_level={}", model.warp_level());
     model.set_prompt_chunk(a.prompt_chunk as usize);
     match a.experts_file.as_deref() {
         Some("none") => model.set_experts_file(None),
@@ -800,13 +854,29 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         eprintln!("lemur: {e}");
         return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
     }
+    // From level 5 the card's experts run in 4 bits from the .warp sidecar (G05), built here once if
+    // it is missing; a sidecar that cannot serve them leaves the experts as they were, and says why.
+    if let Some(WarpSpeed(level)) = a.warp_speed {
+        let building = |p: &std::path::Path| eprintln!("lemur: --warp-speed={level}: no .warp sidecar beside the model: building {} once, which reads every expert (minutes on a 30B; `lemur warp-pack` builds it ahead of time)", p.display());
+        match model.warp_experts(level, building) {
+            Ok(Some((side, bytes))) => eprintln!("lemur: --warp-speed={level}: the 4-bit experts ({:.1} GiB) stream from {} onto the card as they are chosen, and stay", bytes as f64 / f64::from(1u32 << 30), side.display()),
+            Ok(None) => {}
+            Err(e) => eprintln!("lemur: --warp-speed={level}: no 4-bit experts: {e}"),
+        }
+    }
+    // The level in force, as one field a script reads whatever the sentences above it say.
+    eprintln!("lemur: warp_level={}", model.warp_level());
     // Packed while loading, before READY: a prompt read on the CPU is timed without the packing.
     model.pack_for_cpu();
     Ok(model)
 }
 
-/// What the experts did over the run, on stderr, and their use counts saved for the next.
+/// What the experts did over the run, on stderr, and their use counts saved for the next; and what
+/// TEAL zeroed in decode (G24).
 fn expert_report(model: &lemur::Model) {
+    if let Some((z, n)) = model.teal_stats().filter(|s| s.1 > 0) {
+        eprintln!("lemur: TEAL — decode zeroed {z} of {n} matrix inputs ({:.1}%)", 100.0 * z as f64 / n as f64);
+    }
     if let Some(s) = model.expert_stats() {
         eprintln!(
             "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), copied for one chunk {}, on the CPU {}; evicted {}, holding {} ({} MiB)",
@@ -967,12 +1037,13 @@ mod tests {
     }
 
     #[test]
-    fn a_run_drafts_and_verifies_only_under_warp_speed_so_the_default_text_is_one_token_at_a_time() {
-        assert!(!speculates(&run_args(&[])), "the default decodes one token at a time");
+    fn a_run_drafts_and_verifies_by_default_because_the_verify_keeps_the_bits_of_one_token_at_a_time() {
+        assert!(speculates(&run_args(&[])), "the default (strict) drafts");
         assert!(speculates(&run_args(&["--warp-speed"])), "warp speed drafts");
         assert!(speculates(&run_args(&["--warp-speed=3"])), "at any level");
-        assert!(!speculates(&run_args(&["--warp-speed", "--no-speculate"])), "--no-speculate still turns it off");
-        assert!(!speculates(&run_args(&["--draft-model", "qwen3-0.6b"])), "a draft model alone does not draft");
+        assert!(!speculates(&run_args(&["--no-speculate"])), "--no-speculate turns it off");
+        assert!(!speculates(&run_args(&["--warp-speed", "--no-speculate"])), "under warp speed too");
+        assert!(speculates(&run_args(&["--draft-model", "qwen3-0.6b"])), "a draft model drafts without warp speed");
     }
 
     fn warp_of(args: &[&str]) -> Result<Option<WarpSpeed>, String> {
@@ -991,8 +1062,17 @@ mod tests {
             assert_eq!(warp_of(&[spelling]), Ok(Some(WarpSpeed::INT8)), "{spelling} alone");
         }
         assert_eq!(warp_of(&["--warp-speed=int8"]), Ok(Some(WarpSpeed::INT8)), "a level named");
-        assert!(warp_of(&["--warp-speed=int4"]).is_err(), "a level that does not exist is refused");
+        assert!(warp_of(&["--warp-speed=int5"]).is_err(), "a level that does not exist is refused");
         assert_eq!(warp_of(&["--warp-speed", "--raw"]).map(|w| w.is_some()), Ok(true), "a bare switch does not eat the next flag");
+    }
+
+    /// Level 6 (`intexp`, G15 W-L6a: the integer exp2 on the card and the CPU) is built: asked for by
+    /// number or name it is level 6, not refused.
+    #[test]
+    fn warp_speed_six_is_the_integer_exp2_and_is_built() {
+        for args in [&["--warp-speed=6"][..], &["--warp-speed", "6"], &["--warp-speed=intexp"]] {
+            assert_eq!(warp_of(args), Ok(Some(WarpSpeed(6))), "{args:?}");
+        }
     }
 
     #[test]
@@ -1001,14 +1081,31 @@ mod tests {
         for args in [&["--warp-speed=1"][..], &["--warp-speed", "1"], &["--warp", "1"], &["--fast-prompt=1"]] {
             assert_eq!(warp_of(args), Ok(Some(WarpSpeed(1))), "{args:?}");
         }
-        for level in 1..=WARP_BUILT {
+        for level in (1..=10).filter(|&l| warp_is_built(l)) {
             assert_eq!(warp_of(&["--warp-speed", &level.to_string()]), Ok(Some(WarpSpeed(level))), "level {level} is built");
         }
-        for level in WARP_BUILT + 1..=10 {
+        for level in (1..=10).filter(|&l| !warp_is_built(l)) {
             let e = warp_of(&["--warp-speed", &level.to_string()]).expect_err("a level not built yet");
             assert!(e.contains(&format!("warp level {level} is not built yet")), "{level}: {e}");
             assert!(warp_of(&[&format!("--warp-speed={level}")]).is_err(), "={level} is refused too");
         }
+        // Every level has a name (docs/WARP_GEARBOX.md §5); a named level not built is refused by name.
+        let names = ["int8", "int8-cpu", "int8-attn", "route6", "int4", "intexp", "prune", "route4", "int8-pv", "max"];
+        for (n, name) in (1..=10u8).zip(names) {
+            match warp_of(&[&format!("--warp-speed={name}")]) {
+                Ok(got) if warp_is_built(n) => assert_eq!(got, Some(WarpSpeed(n)), "{name} is level {n}"),
+                Err(e) if !warp_is_built(n) => assert!(e.contains(&format!("warp level {n} is not built yet")), "{name}: {e}"),
+                other => panic!("{name} (level {n}, built to {WARP_BUILT}): {other:?}"),
+            }
+        }
+        assert_eq!(warp_of(&["--warp-speed=int4"]), Ok(Some(WarpSpeed(5))), "int4 is level 5, the 4-bit experts");
+        // Level 7 (prune: REAP and TEAL) is built, on top of level 6.
+        assert_eq!(warp_of(&["--warp-speed=prune"]), Ok(Some(WarpSpeed(7))), "prune is level 7");
+        assert_eq!(warp_of(&["--warp-speed", "7"]), Ok(Some(WarpSpeed(7))));
+        assert_eq!(warp_of(&["--warp-speed=intexp"]), Ok(Some(WarpSpeed(6))), "intexp, below it, is built");
+        // Level 8 (route4: top-k 4 with LDA, and the projections as rotated 4-bit rows) is built.
+        assert_eq!(warp_of(&["--warp-speed=route4"]), Ok(Some(WarpSpeed(8))), "route4 is level 8");
+        assert_eq!(warp_of(&["--warp-speed", "8"]), Ok(Some(WarpSpeed(8))));
         for bad in ["0", "11", "-1"] {
             let e = warp_of(&[&format!("--warp-speed={bad}")]).expect_err(bad);
             assert!(e.contains("1 to 10"), "{bad}: {e}");

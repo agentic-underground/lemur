@@ -28,6 +28,7 @@ fn warp_pack_writes_a_dense_models_rotated_4_bit_body_and_names_every_section_it
     assert!(err.contains("moe.keep skipped: a dense model has no experts"), "it names why the expert keep-list is skipped:\n{err}");
     assert!(err.contains("act.teal skipped: no calibration text (--calib FILE)"), "it names why the sparsity thresholds are skipped:\n{err}");
     assert!(err.contains("layer.drop skipped: no calibration text (--calib FILE)"), "it names why the layer to drop is skipped:\n{err}");
+    assert!(err.contains("act.clip skipped: no calibration text (--calib FILE)"), "it names why the activation clips are skipped:\n{err}");
 }
 
 #[test]

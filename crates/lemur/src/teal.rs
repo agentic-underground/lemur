@@ -105,6 +105,7 @@ pub fn fill(net: &Qwen3, file: &[u8], tokens: &[u32], s: &mut Section) -> Result
 }
 
 /// The thresholds a sidecar holds, by (layer, site).
+#[derive(Clone)]
 pub struct Teal {
     pub levels: Vec<f64>,
     pub tokens: usize,
@@ -195,6 +196,59 @@ mod tests {
             // Interpolating within the bin lands well inside it: a bin is 1.1% wide.
             assert!((got / want - 1.0).abs() < 0.004, "p {p}: {got} against sorted {want}");
         }
+    }
+
+    /// --warp level 7 (G24, TEAL 25%) in CPU decode. A packing with TEAL's 25% thresholds zeroes the
+    /// inputs under them at every site and multiplies by the matrices held a column at a time, reading
+    /// only the columns left. The control: with every threshold zero it zeroes nothing and gives the
+    /// plain packing's logits to f32 rounding. With the calibrated thresholds it zeroes about a quarter
+    /// of decode's inputs, and the logits move.
+    #[test]
+    fn teal_decode_zeroes_a_quarter_of_its_inputs_and_reads_the_rest_column_by_column() {
+        if !crate::quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the packing");
+        }
+        let mut rnd = xorshift(0x0024_7ea1_ca1b_0007);
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 64, 96);
+        let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let dir = std::env::temp_dir().join(format!("lemur-teal-dec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.warp");
+        let fp = crate::warp_pack::Fingerprint { bytes: file.len() as u64, hash: 27 };
+        let mut w = crate::warp_pack::Writer::create(&path, fp).unwrap();
+        w.section(SECTION, |s| fill(&net, &file, &tokens, s)).unwrap();
+        w.finish().unwrap();
+        let teal = Teal::read(&Sidecar::open(&path, fp).unwrap()).unwrap().expect("the section is there");
+        let _ = std::fs::remove_dir_all(&dir);
+        let zero = Teal { levels: teal.levels.clone(), tokens: 0, thresholds: teal.thresholds.keys().map(|k| (*k, vec![0.0; teal.levels.len()])).collect() };
+        let limit = crate::qwen3::PACK_LIMIT;
+        let plain = net.pack_for_cpu_within(&file, limit).expect("a dense model packs");
+        let none = net.pack_for_cpu_with_teal(&file, limit, zero, 0).expect("a dense model packs");
+        let sparse = net.pack_for_cpu_with_teal(&file, limit, teal, 0).expect("a dense model packs");
+        let mut sessions: Vec<_> = (0..3).map(|_| net.session(64, crate::qwen3::KvType::F32)).collect();
+        let (mut t, mut moved) = (3u32, 0);
+        for step in 0..16 {
+            let mut l: Vec<Vec<f32>> = vec![Vec::new(); 3];
+            let mut next = 0;
+            for (i, p) in [&plain, &none, &sparse].into_iter().enumerate() {
+                let n = net.next_token_logits(&file, None, &mut sessions[i], t, Some(p), Some(&mut l[i])).unwrap();
+                if i == 0 {
+                    next = n;
+                }
+            }
+            let err = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(err(&l[1], &l[0]) < 1e-4, "step {step}: zero thresholds move the logits by {}", err(&l[1], &l[0]));
+            moved += usize::from(err(&l[2], &l[0]) > 1e-3);
+            t = next;
+        }
+        let (z, n) = none.teal_stats().expect("TEAL in the packing");
+        assert_eq!(z, 0, "zero thresholds zero nothing");
+        assert!(n > 0, "decode read its inputs through TEAL");
+        let (z, n) = sparse.teal_stats().expect("TEAL in the packing");
+        let share = z as f64 / n as f64;
+        assert!((0.15..0.40).contains(&share), "decode zeroed {z} of {n} inputs ({share:.3}); want about a quarter");
+        assert!(moved > 0, "the calibrated thresholds never moved the logits");
+        assert!(plain.teal_stats().is_none(), "no TEAL below level 7");
     }
 
     /// A tiny dense model: `warp-pack` writes thresholds for all four sites of every layer, they read

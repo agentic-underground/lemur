@@ -132,7 +132,16 @@ pub const PRODUCERS: &[Producer] = &[
     Producer { name: crate::reap::SECTION, skip: reap_skip, fill: reap_fill },
     Producer { name: crate::teal::SECTION, skip: teal_skip, fill: teal_fill },
     Producer { name: crate::layer_drop::SECTION, skip: drop_skip, fill: drop_fill },
+    Producer { name: crate::clip::SECTION, skip: clip_skip, fill: clip_fill },
 ];
+
+fn clip_skip(m: &crate::Model, i: &Inputs) -> Option<String> {
+    crate::clip::skip(&m.net, i)
+}
+
+fn clip_fill(m: &crate::Model, i: &Inputs, s: &mut Section) -> Result<serde_json::Value, String> {
+    crate::clip::fill(&m.net, &m.map, i.calib.unwrap_or_default(), s)
+}
 
 fn q4h_skip(m: &crate::Model, _: &Inputs) -> Option<String> {
     crate::q4h::skip(&m.net)

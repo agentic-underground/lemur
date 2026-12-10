@@ -154,6 +154,137 @@ mod tests {
     /// are scaled far above the rest: `warp-pack` keeps 6 of 8 in each MoE layer, the silent one never
     /// and the loud one always among them; the list reads back; routing with it never picks a pruned
     /// expert, and its weights still sum to one.
+    /// The silent expert and the loud one of `silent_and_loud`.
+    const SILENT: usize = 2;
+    const LOUD: usize = 5;
+
+    /// A tiny 8-expert MoE (a dense layer, then two MoE layers) whose routers spread the softmax over
+    /// every expert, expert `SILENT`'s down rows zero and expert `LOUD`'s scaled far above the rest;
+    /// and 48 calibration tokens.
+    fn silent_and_loud(rnd: &mut impl FnMut() -> u64) -> (Qwen3, Vec<u8>, Vec<u32>) {
+        let (net, mut file) = crate::qwen3::tests::tiny_qwen3_shaped(rnd, &[false, true, true], 8, 64, 96);
+        for l in &net.layers {
+            if let Ffn::Moe(m) = &l.ffn {
+                // A small scale on every router block spreads the softmax over the experts.
+                for blk in 0..m.router.rows * m.router.cols / 32 {
+                    let at = m.router.offset + blk * 34;
+                    file[at..at + 2].copy_from_slice(&half::f16::from_f32(2e-4).to_le_bytes());
+                }
+                let [_, _, down] = m.expert(SILENT);
+                file[down.offset..down.offset + down.rows * down.cols / 32 * 34].fill(0);
+                let [_, _, down] = m.expert(LOUD);
+                for blk in 0..down.rows * down.cols / 32 {
+                    let at = down.offset + blk * 34;
+                    file[at..at + 2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+                }
+            }
+        }
+        let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        (net, file, tokens)
+    }
+
+    /// `warp-pack`'s keep-lists for `net` over `tokens`, written to a sidecar and read back.
+    fn keep_of(net: &Qwen3, file: &[u8], tokens: &[u32], tag: u64) -> Keep {
+        let dir = std::env::temp_dir().join(format!("lemur-reap-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.warp");
+        let fp = crate::warp_pack::Fingerprint { bytes: file.len() as u64, hash: tag };
+        let mut w = crate::warp_pack::Writer::create(&path, fp).unwrap();
+        w.section(SECTION, |s| fill(net, file, tokens, s)).unwrap();
+        w.finish().unwrap();
+        let keep = Keep::read(&Sidecar::open(&path, fp).unwrap()).unwrap().expect("the section is there");
+        let _ = std::fs::remove_dir_all(&dir);
+        keep
+    }
+
+    /// --warp level 7 (G24, REAP) on the CPU: a model pruned by its keep-lists routes every MoE token
+    /// among the kept experts alone, as `Keep::route` does, to the bit; a score that favours a dropped
+    /// expert moves the output from the unpruned model's. A dense layer is untouched, and a layer
+    /// count is returned.
+    #[test]
+    fn a_pruned_model_routes_every_token_among_its_kept_experts_alone() {
+        let mut rnd = xorshift(0x0024_0eef_ca1b_0007);
+        let (mut net, file, tokens) = silent_and_loud(&mut rnd);
+        let keep = keep_of(&net, &file, &tokens, 27);
+        let d_ff = net.cfg.d_ff;
+        let h: Vec<f32> = (0..net.cfg.d_model).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+        // Every expert's score low but the first dropped one's: unpruned, it is chosen.
+        let favour = |dropped: usize| -> Vec<f32> { (0..8).map(|e| if e == dropped { 9.0 } else { e as f32 * 0.1 }).collect() };
+        let mut before = Vec::new();
+        for (li, l) in net.layers.iter().enumerate() {
+            if let Ffn::Moe(m) = &l.ffn {
+                let dropped = (0..8).find(|e| !keep.kept(li).unwrap().contains(e)).unwrap();
+                let mut out = vec![0.0f32; net.cfg.d_model];
+                crate::qwen3::moe_ffn(&file, m, d_ff, &h, &mut favour(dropped), &mut out);
+                before.push(out);
+            }
+        }
+        assert_eq!(net.prune(&keep), 2, "both MoE layers are pruned");
+        let mut i = 0;
+        for (li, l) in net.layers.iter().enumerate() {
+            let Ffn::Moe(m) = &l.ffn else { continue };
+            let kept = keep.kept(li).unwrap();
+            let dropped = (0..8).find(|e| !kept.contains(e)).unwrap();
+            for t in 0..6 {
+                let mut score: Vec<f32> = if t == 0 { favour(dropped) } else { (0..8).map(|_| (rnd() % 2001) as f32 * 1e-3).collect() };
+                let mut want = vec![0.0f32; net.cfg.d_model];
+                experts_ffn(&file, m, d_ff, &h, &keep.route(li, &mut score.clone(), m.used), &mut want);
+                let mut got = vec![0.0f32; net.cfg.d_model];
+                crate::qwen3::moe_ffn(&file, m, d_ff, &h, &mut score, &mut got);
+                assert_eq!(got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), want.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "layer {li}, score {t}");
+                if t == 0 {
+                    assert_ne!(got, before[i], "layer {li}: the pruned layer still ran its dropped expert {dropped}");
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// --warp level 7 (G24, REAP) on the card: over a prompt and a decode, the unpruned model chooses
+    /// some expert its keep-lists drop (the control); pruned, the card chooses none of them, in the
+    /// prompt's routing or decode's.
+    #[test]
+    fn on_the_card_a_pruned_model_never_chooses_a_dropped_expert() {
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0024_0eef_ca1b_0008);
+        let (mut net, file, tokens) = silent_and_loud(&mut rnd);
+        let keep = keep_of(&net, &file, &tokens, 28);
+        let moe: Vec<usize> = (0..net.layers.len()).filter(|&li| matches!(net.layers[li].ffn, Ffn::Moe(_))).collect();
+        // Each MoE layer's dropped experts' use counts, in the card's order of its layers.
+        let dropped_uses = |net: &Qwen3| -> Option<(u32, u32)> {
+            let g = crate::gpu::Gpu::place(&file, net, net.cfg.n_layer, true).ok()?;
+            g.cache_experts(0, None).unwrap();
+            g.begin(64).unwrap();
+            let mut s = net.session(64, crate::qwen3::KvType::F32);
+            let mut t = net.prefill_gpu(&file, &g, &mut s, &tokens[..24], 8).unwrap();
+            for _ in 0..12 {
+                t = net.next_token_packed(&file, Some(&g), &mut s, t, None).unwrap();
+            }
+            let (per, uses) = g.expert_uses();
+            let layers: Vec<&[u32]> = uses.chunks(per).collect();
+            let of = |li: usize| if layers.len() == net.cfg.n_layer { layers[li] } else { layers[moe.iter().position(|&m| m == li).unwrap()] };
+            let (mut dropped, mut all) = (0, 0);
+            for &li in &moe {
+                let kept = keep.kept(li).unwrap();
+                for (e, &n) in of(li).iter().enumerate() {
+                    all += n;
+                    if !kept.contains(&e) {
+                        dropped += n;
+                    }
+                }
+            }
+            Some((dropped, all))
+        };
+        let Some((control, _)) = dropped_uses(&net) else {
+            return println!("SKIPPED — no GPU to place the model on");
+        };
+        assert!(control > 0, "the control: unpruned, the card never chose a dropped expert, so the test cannot see pruning");
+        net.prune(&keep);
+        let (dropped, all) = dropped_uses(&net).unwrap();
+        assert!(all > 0, "the pruned model chose no expert at all");
+        assert_eq!(dropped, 0, "pruned, the card chose a dropped expert {dropped} times of {all}");
+    }
+
     #[test]
     fn the_keep_list_drops_an_expert_with_no_output_and_keeps_the_loudest() {
         let mut rnd = xorshift(0x0024_0eef_ca1b_0002);

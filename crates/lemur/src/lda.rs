@@ -151,10 +151,15 @@ impl Lda {
     /// there is none.
     pub fn apply(&self, layer: usize, k: usize, y: &mut [f32]) -> bool {
         let Some((a, b)) = self.get(layer, k) else { return false };
-        for ((y, a), b) in y.iter_mut().zip(a).zip(b) {
-            *y = a * *y + b;
-        }
+        affine(a, b, y);
         true
+    }
+}
+
+/// `y = a ⊙ y + b`, dimension by dimension: the correction's one definition.
+pub fn affine(a: &[f32], b: &[f32], y: &mut [f32]) {
+    for ((y, a), b) in y.iter_mut().zip(a).zip(b) {
+        *y = a * *y + b;
     }
 }
 
@@ -198,8 +203,9 @@ mod tests {
     /// A tiny MoE whose layers run all 8 experts: `warp-pack` writes a correction for 6 and for 4 in
     /// every MoE layer, it reads back to the bit, and on the calibration rows it brings the fewer
     /// experts' output nearer the full output in every layer and k.
-    #[test]
-    fn the_correction_brings_fewer_experts_nearer_the_full_output_on_the_calibration_rows() {
+    /// A tiny MoE (layer 0 dense, 1 and 2 MoE, 8 experts each, all 8 run) fitted on 48 random tokens:
+    /// the model, its file, its sidecar's LDA read back, and the tokens.
+    fn calibrated() -> (Qwen3, Vec<u8>, Lda, Vec<u32>) {
         let mut rnd = xorshift(0x0009_1da0_ca1b_0001);
         let (mut net, mut file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, true, true], 8, 64, 96);
         for l in &mut net.layers {
@@ -216,7 +222,10 @@ mod tests {
         let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         assert_eq!(skip(&net, &Inputs { calib: None }).as_deref(), Some("no calibration text (--calib FILE)"));
         assert_eq!(skip(&net, &Inputs { calib: Some(&tokens) }), None);
-        let dir = std::env::temp_dir().join(format!("lemur-lda-{}", std::process::id()));
+        // Its own directory per call: tests run in parallel in one process, and each removes its own.
+        static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("lemur-lda-{}-{call}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.warp");
         let fp = crate::warp_pack::Fingerprint { bytes: file.len() as u64, hash: 9 };
@@ -226,6 +235,12 @@ mod tests {
         let side = Sidecar::open(&path, fp).unwrap();
         let lda = Lda::read(&side).unwrap().expect("the section is there");
         let _ = std::fs::remove_dir_all(&dir);
+        (net, file, lda, tokens)
+    }
+
+    #[test]
+    fn the_correction_brings_fewer_experts_nearer_the_full_output_on_the_calibration_rows() {
+        let (net, file, lda, tokens) = calibrated();
         assert_eq!((lda.d_model, lda.tokens), (64, tokens.len()));
         assert!(lda.get(0, 6).is_none(), "layer 0 is dense");
         // The squared error of the fewer experts' output against the full one over the same rows,
@@ -248,5 +263,74 @@ mod tests {
         for ((li, k), (plain, fixed)) in err {
             assert!(fixed < plain, "layer {li} k {k}: corrected {fixed} not under plain {plain}");
         }
+    }
+
+    /// A model routed to fewer experts and given its sidecar's LDA runs each MoE layer's experts and
+    /// then that layer's correction for the k it runs; routed to fewer still, no correction fitted
+    /// for the old k is left.
+    #[test]
+    fn a_model_routed_to_fewer_experts_applies_its_layers_correction_after_their_sum() {
+        let (mut net, file, lda, _) = calibrated();
+        net.route_k(6).unwrap();
+        assert_eq!(net.correct(&lda), 2, "both MoE layers take their k=6 correction");
+        let mut rnd = xorshift(0x0009_1da0_ca1b_0002);
+        let h: Vec<f32> = (0..64).map(|_| (rnd() % 2000) as f32 * 1e-3 - 1.0).collect();
+        for li in [1, 2] {
+            let Ffn::Moe(m) = &net.layers[li].ffn else { unreachable!() };
+            let score: Vec<f32> = (0..m.experts).map(|_| (rnd() % 1000) as f32 * 1e-3).collect();
+            let mut want = moe_out(&net, &file, m, &h, &route(&mut score.clone(), 6));
+            assert!(lda.apply(li, 6, &mut want));
+            let mut got = vec![f32::NAN; 64];
+            crate::qwen3::moe_ffn(&file, m, net.cfg.d_ff, &h, &mut score.clone(), &mut got);
+            let differ = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differ, 0, "layer {li}: {differ} of 64 outputs are not the corrected sum's");
+        }
+        net.route_k(4).unwrap();
+        for li in [1, 2] {
+            let Ffn::Moe(m) = &net.layers[li].ffn else { unreachable!() };
+            assert!(m.fix.is_none(), "layer {li} keeps a k=6 correction at k=4");
+        }
+    }
+
+    /// The card applies a corrected layer's LDA as the CPU does: a model routed to 6 of its 8 experts
+    /// and corrected is placed on the card, its prompt read in chunks of 64 lands within the experts'
+    /// chunk tolerance of the same tokens decoded one at a time, and both stand clearly apart from
+    /// the uncorrected model's, so both paths apply it.
+    #[test]
+    fn the_card_applies_a_layers_correction_in_decode_and_in_the_prompt_alike() {
+        use crate::gpu::Gpu;
+        use crate::qwen3::tests::{rel_err, CHUNK_TOL_EXPERTS};
+        use crate::qwen3::KvType;
+        let _card = crate::gpu::card_shared();
+        let run = |fix: bool| -> Option<(Vec<f32>, Vec<f32>)> {
+            let (mut net, file, lda, _) = calibrated();
+            net.route_k(6).unwrap();
+            if fix {
+                assert_eq!(net.correct(&lda), 2);
+            }
+            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) if why.contains("no CUDA") || why.contains("no GPU") => return None,
+                Err(why) => panic!("fix {fix}: the corrected model was not placed on the card: {why}"),
+            };
+            let mut rnd = xorshift(0x0009_1da0_ca1b_0003);
+            let tokens: Vec<u32> = (0..96).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            gpu.begin(128).unwrap();
+            let mut one = net.session(128, KvType::F32);
+            for &t in &tokens {
+                net.next_token(&file, Some(&gpu), &mut one, t).unwrap();
+            }
+            let by_decode = gpu.on_card(tokens.len()).unwrap().0;
+            gpu.begin(128).unwrap();
+            let mut s = net.session(128, KvType::F32);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some((by_decode, gpu.on_card(tokens.len()).unwrap().0))
+        };
+        let Some((dec, pre)) = run(true) else { return println!("SKIPPED — no GPU to place the model on") };
+        let (plain_dec, plain_pre) = run(false).unwrap();
+        let (apart, chunked) = (rel_err(&dec, &plain_dec), rel_err(&pre, &dec));
+        println!("corrected against plain, decode: {apart:.3e}; corrected prompt against decode: {chunked:.3e}; plain prompt against decode: {:.3e}", rel_err(&plain_pre, &plain_dec));
+        assert!(apart > 100.0 * CHUNK_TOL_EXPERTS, "decode: the correction moved the logits by {apart:.3e}, so the card did not apply it");
+        assert!(chunked <= CHUNK_TOL_EXPERTS, "the prompt's chunks land {chunked:.3e} from decode: one path applies the correction and the other does not");
     }
 }

@@ -111,9 +111,27 @@ pub struct Moe {
     pub down: Mat,
     pub experts: usize,
     pub used: usize,
+    /// G09's LDA for running `used` experts, `(a, b)`: the experts' weighted sum `y` becomes
+    /// `a ⊙ y + b`. Written only by [`Qwen3::correct`], cleared by [`Qwen3::route_k`].
+    pub fix: Option<(Vec<f32>, Vec<f32>)>,
+    /// G24's pruning (REAP, --warp level 7): the experts this layer's keep-list drops, ascending. The
+    /// router never chooses them: their scores are -inf before the softmax, on the CPU and the card.
+    /// Written only by [`Qwen3::prune`].
+    pub dropped: Option<Vec<usize>>,
 }
 
 impl Moe {
+    /// Mask this layer's dropped experts out of `score` (their scores -inf), rows of `experts` each.
+    pub fn mask(&self, score: &mut [f32]) {
+        if let Some(d) = &self.dropped {
+            for row in score.chunks_exact_mut(self.experts) {
+                for &e in d {
+                    row[e] = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
+
     /// Expert `e`'s gate, up and down matrices.
     pub fn expert(&self, e: usize) -> [Mat; 3] {
         let (f, d) = (self.gate.rows / self.experts, self.down.rows / self.experts);
@@ -410,6 +428,8 @@ impl Qwen3 {
                         down: l("ffn_down_exps")?,
                         experts: u("expert_count")?,
                         used: u("expert_used_count")?,
+                        fix: None,
+                        dropped: None,
                     })
                 } else {
                     Ffn::Dense { gate: l("ffn_gate")?, up: l("ffn_up")?, down: l("ffn_down")? }
@@ -479,9 +499,54 @@ impl Qwen3 {
         for l in &mut self.layers {
             if let Ffn::Moe(m) = &mut l.ffn {
                 m.used = k;
+                // A correction is fitted for one k: none survives a change of it.
+                m.fix = None;
             }
         }
         Ok(())
+    }
+
+    /// G24's pruning (REAP, --warp level 7), which CHANGES THE TEXT: every MoE layer with a keep-list
+    /// in `keep` routes among its kept experts alone, on the CPU and the card. Call before placing the
+    /// model. How many layers were pruned; a layer whose list is for another expert count, or keeps
+    /// fewer experts than a token runs, is left whole.
+    pub fn prune(&mut self, keep: &crate::reap::Keep) -> usize {
+        let mut pruned = 0;
+        for (li, l) in self.layers.iter_mut().enumerate() {
+            let Ffn::Moe(m) = &mut l.ffn else { continue };
+            let Some(kept) = keep.kept(li).filter(|k| k.len() >= m.used && k.iter().all(|&e| e < m.experts)) else { continue };
+            let dropped: Vec<usize> = (0..m.experts).filter(|e| !kept.contains(e)).collect();
+            if !dropped.is_empty() {
+                m.dropped = Some(dropped);
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Give every MoE layer `lda`'s correction for the experts it now runs (G09); how many took one.
+    pub fn correct(&mut self, lda: &crate::lda::Lda) -> usize {
+        let mut took = 0;
+        for (li, l) in self.layers.iter_mut().enumerate() {
+            if let Ffn::Moe(m) = &mut l.ffn {
+                m.fix = lda.get(li, m.used).map(|(a, b)| (a.to_vec(), b.to_vec()));
+                took += usize::from(m.fix.is_some());
+            }
+        }
+        took
+    }
+
+    /// The experts a token runs at warp `level` (G09) in a layer trained with `used`: its own below
+    /// level 4, three quarters of them from 4 and half from 8 (the 30B's 8: 6, then 4), the counts
+    /// the sidecar's LDA is fitted for (`lda::ks`); its own where a layer has too few to run fewer.
+    pub fn warp_k(level: u8, used: usize) -> usize {
+        let ks = crate::lda::ks(used);
+        let pick = match level {
+            0..=3 => None,
+            4..=7 => ks.first(),
+            _ => ks.last(),
+        };
+        pick.copied().unwrap_or(used)
     }
 
     /// [`Self::moe_layers`] with each one's index among all the layers.
@@ -504,11 +569,17 @@ impl Qwen3 {
     /// `next_token_packed`, and with `want`, the logits its argmax read written into it: downloaded
     /// from the card when the head runs there, else the CPU's own.
     pub fn next_token_logits(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32, packs: Option<&CpuPacks>, want: Option<&mut Vec<f32>>) -> Result<u32, String> {
-        let mvg = |jobs: &mut [(Mat, &[f32], &mut [f32])]| matvec_group_packed_on(file, jobs, packs, crate::threads::active_team());
+        // --warp level 7 (G24, TEAL): every site's input sparsified, and multiplied a column at a time.
+        let tp = packs.and_then(CpuPacks::teal);
+        let mvg = |jobs: &mut [(Mat, &[f32], &mut [f32])]| match tp {
+            Some(t) => matvec_group_teal_on(file, jobs, t, packs, crate::threads::active_team()),
+            None => matvec_group_packed_on(file, jobs, packs, crate::threads::active_team()),
+        };
         let mv = |m: Mat, x: &[f32], out: &mut [f32]| -> Result<(), String> {
             mvg(&mut [(m, x, out)]);
             Ok(())
         };
+        let sparse = |li: usize, site: Site, x: &[f32]| tp.map(|t| t.sparsify(li, site, x));
         let c = &self.cfg;
         if s.pos >= s.cap {
             return Err(format!("context full at {} tokens", s.cap));
@@ -541,7 +612,9 @@ impl Qwen3 {
         let rope = rope_table_scaled(hd, pos, c.rope_theta, c.yarn.as_ref());
         for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
             rmsnorm(&mut h, &x, &norm_of(file, l.attn_norm), c.eps);
-            mvg(&mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
+            let hs = sparse(li, Site::Qkv, &h);
+            let hq = hs.as_deref().unwrap_or(&h);
+            mvg(&mut [(l.q, hq, &mut q[..]), (l.k, hq, &mut k[..]), (l.v, hq, &mut v[..])]);
             let (qn, kn) = (norm_of(file, l.q_norm), norm_of(file, l.k_norm));
             let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: c.eps };
             let (heads, team) = (Heads { hd, nh, nkv }, crate::threads::active_team());
@@ -550,16 +623,20 @@ impl Qwen3 {
                 Cache::F32 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
                 Cache::F16 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
             }
-            mv(l.o, &att, &mut h)?;
+            let atts = sparse(li, Site::O, &att);
+            mv(l.o, atts.as_deref().unwrap_or(&att), &mut h)?;
             for (a, b) in x.iter_mut().zip(&h) {
                 *a += b;
             }
 
             rmsnorm(&mut h, &x, &norm_of(file, l.ffn_norm), c.eps);
             let swiglu = |[gm, um, dm]: [Mat; 3], h: &[f32], g: &mut [f32], up: &mut [f32], out: &mut [f32]| {
+                let hs = sparse(li, Site::GateUp, h);
+                let h = hs.as_deref().unwrap_or(h);
                 mvg(&mut [(gm, h, &mut *g), (um, h, &mut *up)]);
                 silu_mul_on(g, up, crate::threads::active_team());
-                mvg(&mut [(dm, g, out)]);
+                let gs = sparse(li, Site::Down, g);
+                mvg(&mut [(dm, gs.as_deref().unwrap_or(g), out)]);
             };
             match &l.ffn {
                 Ffn::Dense { gate, up: u, down } => {
@@ -680,13 +757,20 @@ impl Qwen3 {
     /// `pack_for_cpu`, calling `packed(offset, length)` with each matrix's bytes in the file as soon
     /// as it is packed, so the caller can let those pages go one matrix at a time.
     /// At --warp level 2 or more (`set_cpu_warp`, read here once) the packing holds G10's rows too.
-    pub fn pack_for_cpu_releasing(&self, file: &[u8], packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), cpu_warp_level() >= 2, packed)
+    /// With `teal` (the sidecar's thresholds, given at --warp level 7) it holds TEAL's columns too.
+    pub fn pack_for_cpu_releasing(&self, file: &[u8], teal: Option<crate::teal::Teal>, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), cpu_warp_level() >= 2, teal.map(|t| (t, 0)), packed)
     }
 
     /// `pack_for_cpu_within` with --warp level 2's rows (G10) as well, whatever the process's level.
     pub fn pack_for_cpu_with_rows(&self, file: &[u8], limit: usize) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, limit, quant::Packed8::available(), true, &mut |_, _| {})
+        self.pack_where_releasing(file, limit, quant::Packed8::available(), true, None, &mut |_, _| {})
+    }
+
+    /// `pack_for_cpu_within` with TEAL (G24) at `teal`'s level `level` (0: 25%), whatever the
+    /// process's level, and without G10's rows.
+    pub fn pack_for_cpu_with_teal(&self, file: &[u8], limit: usize, teal: crate::teal::Teal, level: usize) -> Option<CpuPacks> {
+        self.pack_where_releasing(file, limit, quant::Packed8::available(), false, Some((teal, level)), &mut |_, _| {})
     }
 
     /// `pack_for_cpu`, packing nothing where the packing would hold more than `limit` bytes.
@@ -696,7 +780,7 @@ impl Qwen3 {
 
     /// `pack_for_cpu_within` on a CPU with AVX-VNNI or without it, as `vnni` says.
     fn pack_where(&self, file: &[u8], limit: usize, vnni: bool) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, limit, vnni, false, &mut |_, _| {})
+        self.pack_where_releasing(file, limit, vnni, false, None, &mut |_, _| {})
     }
 
     /// What `pack_where_releasing` would make within `limit`, decided without making it: the
@@ -733,19 +817,26 @@ impl Qwen3 {
     /// With `rows`, each matrix rounded to one scale a row as well (G10), made from the file before
     /// `packed` lets its pages go; none where every matrix's rows do not come in eights, or where
     /// the packing and the rows together would pass `limit` (the prompt then takes the packing).
-    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, rows: bool, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+    /// With `teal` (G24, --warp level 7), each matrix a column at a time as well, for decode's
+    /// sparsified inputs; none where that would take the packing past `limit`.
+    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, rows: bool, teal: Option<(crate::teal::Teal, usize)>, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
         let (mats, packs, rows_fit) = self.packing_plan(limit, vnni);
         if !packs {
             return None;
         }
         let rows = rows && rows_fit;
+        let teal = teal.filter(|_| self.teal_fits(limit, vnni, rows));
         let mut by_offset = std::collections::HashMap::new();
         let mut by_rows = std::collections::HashMap::new();
+        let mut cols = std::collections::HashMap::new();
         for m in &mats {
             let bytes = &file[m.offset..m.offset + m.bytes()];
             by_offset.insert(m.offset, quant::Packed8::of(bytes, m.rows, m.cols));
             if rows {
                 by_rows.insert(m.offset, quant::RowQ8x8::of(bytes, m.rows, m.cols));
+            }
+            if teal.is_some() {
+                cols.insert(m.offset, quant::ColQ8::of(bytes, m.rows, m.cols));
             }
             packed(m.offset, m.bytes());
         }
@@ -753,7 +844,24 @@ impl Qwen3 {
         // G18 rides with G10's rows: level 2, and the head is never among the packed matrices, so
         // its rows stay in the file for the exact rescoring.
         let sketch = if rows { crate::head_sketch::HeadSketch::of(file, self.lm_head) } else { None };
-        Some(CpuPacks { by_offset, rows: by_rows, sketch, ranges })
+        let teal = teal.map(|(teal, level)| TealPacks { teal, level, cols, zeroed: 0.into(), seen: 0.into() });
+        Some(CpuPacks { by_offset, rows: by_rows, sketch, teal, ranges })
+    }
+
+    /// Whether TEAL's columns (G24) fit beside the packing, with G10's rows and the head sketch where
+    /// `rows`, within `limit`.
+    fn teal_fits(&self, limit: usize, vnni: bool, rows: bool) -> bool {
+        let (mats, packs, rows_fit) = self.packing_plan(limit, vnni);
+        let sum = |f: fn(usize, usize) -> usize| mats.iter().map(|m| f(m.rows, m.cols)).sum::<usize>();
+        let row_bytes = if rows && rows_fit { sum(quant::RowQ8x8::bytes_for) + crate::head_sketch::HeadSketch::bytes_for(self.lm_head) } else { 0 };
+        packs && sum(quant::Packed8::bytes_for) + row_bytes + sum(quant::ColQ8::bytes_for) <= limit
+    }
+
+    /// Whether `pack_for_cpu_releasing` at --warp level 7 makes TEAL's columns for this model on this
+    /// CPU, given the sidecar's thresholds.
+    pub fn cpu_teal_engages(&self) -> bool {
+        let vnni = quant::Packed8::available();
+        self.teal_fits(PACK_LIMIT, vnni, true)
     }
 
     /// Feed `tokens` from `s.pos` on with the whole model in VRAM, `chunk` at a time; return the
@@ -855,6 +963,17 @@ impl Qwen3 {
     }
 
     /// `tokens` at positions `s.pos..`, through every layer: the hidden state of the last.
+    /// The first of a `b`-row chunk's rows layer `li` runs past its K and V store (G11): the last
+    /// row alone in the last layer, the only one whose hidden state leaves the chunk, unless a
+    /// calibration pass is `tapped` and sees every row; every row in any other layer.
+    fn rows_from(&self, li: usize, b: usize, tapped: bool) -> usize {
+        if !tapped && li + 1 == self.layers.len() {
+            b - 1
+        } else {
+            0
+        }
+    }
+
     fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32], packs: Option<&CpuPacks>, team: Option<&Team>, mut tap: Option<&mut Tap>) -> Vec<f32> {
         let c = &self.cfg;
         let (hd, nh, nkv, d, b) = (c.head_dim, c.n_head, c.n_kv, c.d_model, tokens.len());
@@ -898,29 +1017,38 @@ impl Qwen3 {
                 Cache::F32 { k: kc, v: vc } => prep_and_put_chunk(&mut q, &mut k, &v, &qn, &kn, &ropes, c.eps, &mut kc[li], &mut vc[li], pos0, heads, team),
                 Cache::F16 { k: kc, v: vc } => prep_and_put_chunk(&mut q, &mut k, &v, &qn, &kn, &ropes, c.eps, &mut kc[li], &mut vc[li], pos0, heads, team),
             }
+            // G11 (STRICT): only the last row's hidden state leaves the chunk, and the cache already
+            // holds every row's K and V, so past this point the last layer runs the last row alone.
+            // Each row's arithmetic is its own (attention per query, matmuls per column, norms and
+            // SwiGLU per row, experts per row) and q8 stays the whole chunk's choice, so that row
+            // keeps its bits. A calibration pass (`tap`) sees every row, so it keeps them all.
+            let r = self.rows_from(li, b, tap.is_some());
+            let n = b - r;
+            let (q, att, x) = (&q[r * qd..], &mut att[r * qd..], &mut x[r * d..]);
+            let (h, out, g, up) = (&mut h[r * d..], &mut out[r * d..], &mut g[r * c.d_ff..], &mut up[r * c.d_ff..]);
             // Every position of the chunk is in the cache now: attend for all of them in one dispatch.
             match &s.cache {
-                Cache::F32 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
-                Cache::F16 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
+                Cache::F32 { k: kc, v: vc } => attention_chunk(q, &kc[li], &vc[li], pos0 + r, n, heads, att, team),
+                Cache::F16 { k: kc, v: vc } => attention_chunk(q, &kc[li], &vc[li], pos0 + r, n, heads, att, team),
             }
             if let Some(t) = tap.as_deref_mut() {
-                t(li, Seen::Act(Site::O, &att));
+                t(li, Seen::Act(Site::O, att));
             }
-            matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], b, q8, packs, team);
-            add_all(&mut x, &h);
+            matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], n, q8, packs, team);
+            add_all(x, h);
 
-            norm_all(&mut h, &x, &norm_of(file, l.ffn_norm));
+            norm_all(h, x, &norm_of(file, l.ffn_norm));
             if let Some(t) = tap.as_deref_mut() {
-                t(li, Seen::Act(Site::GateUp, &h));
+                t(li, Seen::Act(Site::GateUp, h));
             }
             match &l.ffn {
                 Ffn::Dense { gate, up: u, down } => {
-                    matmul_group_on(file, &mut [(*gate, &h[..], &mut g[..]), (*u, &h[..], &mut up[..])], b, q8, packs, team);
-                    silu_mul_on(&mut g, &up, team);
+                    matmul_group_on(file, &mut [(*gate, &h[..], &mut g[..]), (*u, &h[..], &mut up[..])], n, q8, packs, team);
+                    silu_mul_on(g, up, team);
                     if let Some(t) = tap.as_deref_mut() {
-                        t(li, Seen::Act(Site::Down, &g));
+                        t(li, Seen::Act(Site::Down, g));
                     }
-                    matmul_group_on(file, &mut [(*down, &g[..], &mut out[..])], b, q8, packs, team);
+                    matmul_group_on(file, &mut [(*down, &g[..], &mut out[..])], n, q8, packs, team);
                 }
                 Ffn::Moe(m) => {
                     for (hi, oi) in h.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
@@ -933,9 +1061,9 @@ impl Qwen3 {
                     }
                 }
             }
-            add_all(&mut x, &out);
+            add_all(x, out);
             if let Some(t) = tap.as_deref_mut() {
-                t(li, Seen::Output(&x));
+                t(li, Seen::Output(x));
             }
         }
         s.pos += b;
@@ -944,9 +1072,14 @@ impl Qwen3 {
 }
 
 /// The experts' part of a MoE layer: route on `score` (the router's output for `h`), run the chosen
-/// experts' SwiGLU on `h`, and write their weighted sum to `out`.
+/// experts' SwiGLU on `h`, and write their weighted sum to `out`, corrected by the layer's LDA where
+/// it runs fewer experts than it was trained with (G09).
 pub(crate) fn moe_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], score: &mut [f32], out: &mut [f32]) {
+    m.mask(score);
     experts_ffn(file, m, d_ff, h, &route(score, m.used), out);
+    if let Some((a, b)) = &m.fix {
+        crate::lda::affine(a, b, out);
+    }
 }
 
 /// The `chosen` experts' SwiGLU on `h`, each weighted by its `f32`, summed into `out` in the order
@@ -1035,6 +1168,47 @@ struct Rows<'a> {
 // SAFETY: every task's `out` is a disjoint slice of a `&mut [f32]` borrowed for the whole dispatch.
 unsafe impl Sync for Rows<'_> {}
 
+/// One task's share of TEAL's matvec: rows `r0..r0 + len` of `c` times the input `nz` was made of.
+struct ColTask<'a> {
+    c: &'a quant::ColQ8,
+    nz: &'a quant::Nonzero,
+    r0: usize,
+    out: *mut f32,
+    len: usize,
+}
+
+// SAFETY: each task's `out` rows are its own, written by that task alone.
+unsafe impl Sync for ColTask<'_> {}
+
+/// `matvec_group_packed_on` for decode under TEAL (G24, --warp level 7): every matrix TEAL holds a
+/// column at a time is multiplied so, reading only the columns of its input's nonzero entries (the
+/// caller has sparsified them); any other goes as `matvec_group_packed_on` would take it. 64 rows
+/// a task.
+fn matvec_group_teal_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])], teal: &TealPacks, packs: Option<&CpuPacks>, team: Option<&Team>) {
+    let nzs: Vec<Option<quant::Nonzero>> = jobs.iter().map(|(m, x, _)| teal.cols.get(&m.offset).map(|_| quant::ColQ8::nonzero(x))).collect();
+    let mut tasks: Vec<ColTask> = Vec::new();
+    for ((m, x, out), nz) in jobs.iter_mut().zip(&nzs) {
+        debug_assert_eq!((x.len(), out.len()), (m.cols, m.rows));
+        match (teal.cols.get(&m.offset), nz) {
+            (Some(c), Some(nz)) => {
+                for (ci, o) in out.chunks_mut(64).enumerate() {
+                    tasks.push(ColTask { c, nz, r0: ci * 64, out: o.as_mut_ptr(), len: o.len() });
+                }
+            }
+            _ => matvec_group_packed_on(file, &mut [(*m, *x, &mut **out)], packs, team),
+        }
+    }
+    let run = |t: &ColTask| {
+        // SAFETY: task `t` alone writes these rows, and `jobs` outlives the dispatch.
+        let o = unsafe { std::slice::from_raw_parts_mut(t.out, t.len) };
+        t.c.matvec(t.nz, t.r0, o);
+    };
+    match team {
+        Some(team) => team.run(tasks.len(), &|i| run(&tasks[i])),
+        None => tasks.par_iter().for_each(run),
+    }
+}
+
 /// Several matvecs, each `(matrix, input, output)`, in one parallel region: one dispatch where
 /// `matvec` would pay one per matrix. Sixteen rows a task, every row one `quant::dot`.
 pub fn matvec_group(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])]) {
@@ -1110,8 +1284,34 @@ pub struct CpuPacks {
     /// Under --warp level 2 (G18), with the rows: a 4-bit sketch of the head, through which decode
     /// picks its token when nobody wants the logits. None below level 2.
     sketch: Option<crate::head_sketch::HeadSketch>,
+    /// Under --warp level 7 (G24, TEAL 25%): the sidecar's thresholds and every packed matrix again,
+    /// a column at a time, which decode multiplies its sparsified inputs by. None below level 7.
+    teal: Option<TealPacks>,
     /// Each packed matrix's bytes in the file, `(offset, length)`.
     ranges: Vec<(usize, usize)>,
+}
+
+/// TEAL's share of a packing (see `CpuPacks::teal`).
+pub struct TealPacks {
+    teal: crate::teal::Teal,
+    /// The index into `teal.levels` decode zeroes at: 0 for 25%.
+    level: usize,
+    cols: std::collections::HashMap<usize, quant::ColQ8>,
+    /// Decode's input entries zeroed, and seen, at every site.
+    zeroed: std::sync::atomic::AtomicU64,
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl TealPacks {
+    /// `x`, the input layer `li` reads at `site`, with the entries under the site's threshold zeroed.
+    fn sparsify(&self, li: usize, site: Site, x: &[f32]) -> Vec<f32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = x.to_vec();
+        let z = self.teal.sparsify(li, site, self.level, &mut v);
+        self.zeroed.fetch_add(z as u64, Relaxed);
+        self.seen.fetch_add(x.len() as u64, Relaxed);
+        v
+    }
 }
 
 impl CpuPacks {
@@ -1133,6 +1333,18 @@ impl CpuPacks {
         self.by_offset.values().map(quant::Packed8::bytes).sum::<usize>()
             + self.rows.values().map(quant::RowQ8x8::bytes).sum::<usize>()
             + self.sketch.as_ref().map_or(0, crate::head_sketch::HeadSketch::bytes)
+            + self.teal.as_ref().map_or(0, |t| t.cols.values().map(quant::ColQ8::bytes).sum())
+    }
+
+    /// --warp level 7's TEAL (G24), when the packing holds it.
+    pub fn teal(&self) -> Option<&TealPacks> {
+        self.teal.as_ref()
+    }
+
+    /// TEAL's count so far: decode's input entries zeroed, and seen. None without TEAL.
+    pub fn teal_stats(&self) -> Option<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.teal.as_ref().map(|t| (t.zeroed.load(Relaxed), t.seen.load(Relaxed)))
     }
 
     /// Whether it holds --warp level 2's rows (G10).
@@ -1570,7 +1782,11 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
 /// `attention_chunk` at --warp's CPU level `level`: from 1 the warp softmax, and, where the CPU has
 /// FMA, every score and weighted sum a chain of fused multiply-adds (G20: one rounding a step, not
 /// two); from 3, where the CPU has AVX-VNNI, int8 scores (`attn8`, G15): the queries rounded to one scale a row, the keys
-/// centred by their mean and rounded to one scale a position a head. Level 0 is the default's bits.
+/// centred by their mean and rounded to one scale a position a head; from 6 the softmax
+/// `softmax_q`, the integer base-2 exponential the card shares (`attn8::exp_q`, G15 W-L6a); from 9, where the CPU has
+/// AVX-VNNI and the head is a multiple of 8 wide, u8 P x i8 V weighted sums (`attn8::ValsQ8`, G15
+/// W-L9a): each softmax row rounded to u8 with a dither by position, the values to i8 at one scale a
+/// dimension. Level 0 is the default's bits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
     let Heads { hd, nh, nkv } = s;
@@ -1605,10 +1821,14 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     // is the one it was, without a widened copy of the cache per chunk. Otherwise the chunk's keys
     // and values are widened to f32 once for all its queries (an f32 cache is used as it is).
     // Level 3's int8 keys are made from the widened keys, so it never reads the cache in place.
-    let int8 = level >= 3 && quant::Packed8::available();
+    // The queries round a head at a time (`TokQ8`), which takes 32 at once: another head size keeps
+    // level 1's f32 scores rather than stopping.
+    let int8 = level >= 3 && hd % 32 == 0 && quant::Packed8::available();
+    // Level 9's i8 values are made from the widened values, so it never reads the cache in place either.
+    let pv8 = level >= 9 && hd % 8 == 0 && quant::Packed8::available();
     let fma = fma_on(level);
     let in_place = match (E::as_f16(kc), E::as_f16(vc)) {
-        (Some(kh), Some(vh)) if f16_in_place() && !int8 => Some((kh, vh)),
+        (Some(kh), Some(vh)) if f16_in_place() && !int8 && !pv8 => Some((kh, vh)),
         _ => None,
     };
     let (kf, vf): (&[f32], Vec<&[f32]>) = match in_place {
@@ -1631,6 +1851,8 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     let k = ScoreArgs { kf, kvd, hd, grp, scale };
     // Level 3: the chunk's keys and queries rounded once, for every score task.
     let int8 = int8.then(|| (crate::attn8::KeysQ8::of(kf, total, hd, nkv), quant::TokQ8::of_on(&q[..b * qd], hd, team)));
+    // Level 9: the chunk's values rounded once, for every sum task.
+    let vals = pv8.then(|| crate::attn8::ValsQ8::of(&vf, total, hd));
     // Queries qa..qb's scores for key/value head kvh's heads at span `span`, into their rows.
     let score = |qa: usize, qb: usize, kvh: usize, span: usize| {
         let sc = &scs;
@@ -1702,13 +1924,19 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     // same row, so the same bits as a region of its own, without that region's wait and its pass
     // over every score.
     let rows = Shared(sc.as_mut_ptr());
-    let warp = level >= 1;
+    let (warp, softq) = (level >= 1, level >= 6);
     // Query i's head h's row of n(i) scores, its softmax taken; this task's alone (see above).
     let row = |i: usize, h: usize| -> &[f32] {
         // SAFETY: row (i, h) lies inside `sc`, and only the task holding query i and head h's
         // key/value head touches it, here, once.
         let r = unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) };
-        if warp { softmax_warp(r) } else { softmax(r) }
+        if softq {
+            softmax_q(r)
+        } else if warp {
+            softmax_warp(r)
+        } else {
+            softmax(r)
+        }
         r
     };
     let out = Shared(att.as_mut_ptr());
@@ -1737,6 +1965,17 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
                 }
             }
             sum_rows_f16(vh, hd, tile, fma);
+            return;
+        }
+        if let Some(vals) = &vals {
+            let mut bytes = Vec::new();
+            for i in run {
+                for h in kvh * grp..(kvh + 1) * grp {
+                    // SAFETY: query i's head h is this task's alone, inside `att`.
+                    let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + h * hd), hd) };
+                    vals.sums(kvh, row(i, h), o, &mut bytes);
+                }
+            }
             return;
         }
         for i in run {
@@ -2343,6 +2582,24 @@ pub(crate) fn cpu_warp_level() -> u8 {
     CPU_WARP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Softmax for --warp level 6 (G15 W-L6a): the row maximum taken on the f32 scores (level 3's carry
+/// a scale a key position, so their integer dots are not comparable), each `score - max` turned
+/// into `attn8::exp_q`'s fixed-point exponent (`exp_q_in`) and raised by the integer base-2
+/// exponential the card's kernel shares bit for bit, summed in f32 in order, then one multiply by
+/// 1/sum. The maximum's weight before the multiply is exactly 1. Each weight is within 0.27% of
+/// e^(score - max) (`attn8`'s bound), so within about twice that of `softmax`'s after the sum.
+pub fn softmax_q(x: &mut [f32]) {
+    let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for v in x.iter_mut() {
+        *v = crate::attn8::exp_q(crate::attn8::exp_q_in(*v - m));
+        sum += *v;
+    }
+    let inv = 1.0 / sum;
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+}
 
 /// Softmax for --warp, not to `softmax`'s bits: exp as a degree-5 polynomial on 2^k (Cephes'
 /// expf, about an ulp or two, ggml's kind), eight lanes at a time with the sum kept in eight lanes,
@@ -2963,7 +3220,7 @@ pub(crate) mod tests {
             let ffn = if moe {
                 let router = q8(&mut file, experts, d);
                 let (gate, up, down) = (q8(&mut file, experts * d_ff, d), q8(&mut file, experts * d_ff, d), q8(&mut file, experts * d, d_ff));
-                Ffn::Moe(Moe { router, gate, up, down, experts, used: 2 })
+                Ffn::Moe(Moe { router, gate, up, down, experts, used: 2, fix: None, dropped: None })
             } else {
                 Ffn::Dense { gate: q8(&mut file, d_ff, d), up: q8(&mut file, d_ff, d), down: q8(&mut file, d, d_ff) }
             };
@@ -3051,7 +3308,7 @@ pub(crate) mod tests {
     }
 
     /// The largest |a - b| over the largest |b|: how far a chunked read lands from a token at a time.
-    fn rel_err(a: &[f32], b: &[f32]) -> f32 {
+    pub(crate) fn rel_err(a: &[f32], b: &[f32]) -> f32 {
         assert_eq!(a.len(), b.len());
         let top = b.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let diff = a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
@@ -3070,7 +3327,7 @@ pub(crate) mod tests {
     const CHUNK_TOL_INT8: f32 = 0.072;
     /// A model with experts in f32 chunks: its experts sum in another order again, measured 3.2e-5,
     /// held to 1.5 times that. Int8 there measured 0.56.
-    const CHUNK_TOL_EXPERTS: f32 = 4.8e-5;
+    pub(crate) const CHUNK_TOL_EXPERTS: f32 = 4.8e-5;
     const CHUNK_TOL_INT8_F16: f32 = 0.11;
 
     fn xorshift(mut seed: u64) -> impl FnMut() -> u64 {
@@ -3159,6 +3416,44 @@ pub(crate) mod tests {
         }
         println!("experts, chunks of 64: largest difference from one token at a time {worst:.3e} of the largest value");
         assert!(worst <= CHUNK_TOL_EXPERTS, "experts, chunks of 64: logits or cache {worst:.3e} away from one token at a time");
+    }
+
+    #[test]
+    fn a_model_with_experts_reads_a_prompt_in_small_chunks_to_the_bits_of_one_token_at_a_time() {
+        let _card = crate::gpu::card_shared();
+        // Below GEMM_MIN rows every matrix runs column by column, as decode's do: a chunked prompt and
+        // one read a token at a time (decode's path) then differ only if a row's experts are summed in
+        // another order. Each sums its experts in the router's order. Decode here runs every expert
+        // on the CPU (nothing is cached for it) and the prompt on the card; the CPU repeats the card's
+        // arithmetic only for columns in 128s, as a real model's are, so the matrices are 128 and 256
+        // wide: at 64 and 96 the CPU's own arithmetic differs from the card's by ~3e-7.
+        let mut rnd = xorshift(0x5107_0de5_c0de_cafe);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 4, 128, 256);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        assert!(gpu.can_prefill(), "a Q8_0 model whose prompt runs on the card");
+        let tokens: Vec<u32> = (0..40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        gpu.begin(64).unwrap();
+        let mut one = net.session(64, KvType::F32);
+        let mut want = 0;
+        for &t in &tokens {
+            want = net.next_token(&file, Some(&gpu), &mut one, t).unwrap();
+        }
+        let (logits, kc, vc) = gpu.on_card(tokens.len()).unwrap();
+        gpu.begin(64).unwrap();
+        let mut s = net.session(64, KvType::F32);
+        let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, 5).unwrap();
+        let (l2, k2, v2) = gpu.on_card(tokens.len()).unwrap();
+        assert_eq!((got, s.pos), (want, one.pos), "the next token and position");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for li in 0..kc.len() {
+            let at = kc[li].iter().zip(&k2[li]).position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(at.is_none(), "chunks of 5: layer {li}'s keys differ from one token at a time from value {at:?} (position {:?}), by {:.3e}", at.map(|i| i / (net.cfg.n_kv * net.cfg.head_dim)), rel_err(&k2[li], &kc[li]));
+            assert!(bits(&v2[li]) == bits(&vc[li]), "chunks of 5: layer {li}'s values differ from one token at a time, by {:.3e}", rel_err(&v2[li], &vc[li]));
+        }
+        assert!(bits(&l2) == bits(&logits), "chunks of 5: the logits differ from one token at a time, by {:.3e}", rel_err(&l2, &logits));
     }
 
     #[test]
@@ -3271,6 +3566,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_prompt_that_copies_the_next_layers_guessed_experts_ahead_reads_to_the_same_bits() {
+        let _card = crate::gpu::card_shared();
+        // Three MoE layers in a row, so each of the first two guesses the next one's experts and
+        // copies them ahead on the copy stream (G13); the only test where a MoE layer is followed by
+        // another. With room for every expert the guesses are copied, with room for three some are
+        // and residents are evicted under them, and with none nothing is: each reads the prompt and
+        // decodes 16 tokens to the bits of copying every expert for its chunk (no budget, no
+        // prefetch), in chunks of 64 and of 256. Told the prompt's length and not.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0013);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let expert_bytes: u64 = net.moe_layers()[0].expert(0).iter().map(|m| m.bytes() as u64).sum();
+        for told in [false, true] {
+            for chunk in [64, 256] {
+                let mut runs = Vec::new();
+                for budget in [0, u64::MAX / 2, 3 * expert_bytes] {
+                    let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                        Ok(g) => g,
+                        Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                    };
+                    gpu.cache_experts(budget, None).unwrap();
+                    if told {
+                        gpu.prompt_begins(tokens.len());
+                    }
+                    gpu.begin(384).unwrap();
+                    let mut s = net.session(384, KvType::F32);
+                    let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap();
+                    let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+                    let st = gpu.expert_stats();
+                    gpu.prompt_done(tokens.len());
+                    let mut said = vec![got];
+                    for _ in 0..16 {
+                        let t = *said.last().unwrap();
+                        said.push(net.next_token_logits(&file, Some(&gpu), &mut s, t, None, None).unwrap());
+                    }
+                    println!("told {told}, chunks of {chunk}, budget {budget}: {} prefetched, {} copied in, {} evicted", st.prefetched, st.copied_in, st.evicted);
+                    match budget {
+                        0 => assert_eq!(st.prefetched, 0, "no room, no prefetch"),
+                        b if b > 3 * expert_bytes => assert!(st.prefetched > 0, "told {told}, chunks of {chunk}: room for every expert and nothing was prefetched"),
+                        _ => {}
+                    }
+                    let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                    runs.push((budget, said, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>()));
+                }
+                let (_, said0, l0, k0, v0) = &runs[0];
+                for (budget, said, l, k, v) in &runs[1..] {
+                    assert_eq!(said, said0, "told {told}, chunks of {chunk}, budget {budget}: the tokens");
+                    assert!(l == l0, "told {told}, chunks of {chunk}, budget {budget}: the prompt's last logits");
+                    assert!(k == k0 && v == v0, "told {told}, chunks of {chunk}, budget {budget}: the KV cache");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn experts_copied_from_the_pinned_arena_read_the_prompt_to_the_same_bits_as_experts_repacked_as_they_go() {
         let _card = crate::gpu::card_shared();
         // With no budget every expert is copied for its chunk, with room for three residents are
@@ -3326,6 +3676,157 @@ pub(crate) mod tests {
                 assert!(runs[1].1 == runs[0].1, "chunks of {chunk}, budget {budget}: the last logits differ from repacking as they go");
                 assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "chunks of {chunk}, budget {budget}: the cache differs from repacking as they go");
             }
+        }
+    }
+
+    /// A record's bytes, and its gate, up and down within them.
+    type Q4Record = (Vec<u8>, [std::ops::Range<usize>; 3]);
+
+    /// 4-bit expert records for `net`'s MoE layers, as a `.warp` sidecar holds them, kept in memory.
+    struct Q4Records(std::collections::HashMap<(usize, usize), Q4Record>);
+    impl crate::gpu::Q4Source for Q4Records {
+        fn expert_q4(&self, layer: usize, expert: usize) -> Option<(&[u8], [std::ops::Range<usize>; 3])> {
+            self.0.get(&(layer, expert)).map(|(b, r)| (b.as_slice(), r.clone()))
+        }
+    }
+
+    #[test]
+    fn four_bit_experts_streamed_from_their_records_give_the_bits_of_the_same_weights_widened_to_q8_0() {
+        let _card = crate::gpu::card_shared();
+        // Every expert of the tiny model gets random Q4_0 weights in a record. A second file holds the
+        // same weights widened to Q8_0 (q - 8, the same scale) where the GGUF keeps its experts. The
+        // 4-bit gear on the ORIGINAL file — whose experts are other weights entirely — must read the
+        // prompt, fill the cache and decode to the bits of the widened file run the default way: so it
+        // multiplies the records, not the GGUF, and every 4-bit kernel matches its twin. In chunks of
+        // 64 and of 256, exact and under warp's int8 prompt where the card has it.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0005);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut q4_blocks = |n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|_| {
+                    let d = f16::from_f32((rnd() % 100) as f32 * 2e-3 + 1e-3).to_le_bytes();
+                    d.into_iter().chain((0..16).map(|_| rnd() as u8)).collect::<Vec<u8>>()
+                })
+                .collect()
+        };
+        let widen = |raw: &[u8]| -> Vec<u8> {
+            raw.chunks_exact(18)
+                .flat_map(|blk| {
+                    let q = &blk[2..];
+                    let w = (0..32).map(|i| ((if i < 16 { q[i] & 15 } else { q[i - 16] >> 4 }) as i8 - 8) as u8);
+                    blk[..2].iter().copied().chain(w).collect::<Vec<u8>>()
+                })
+                .collect()
+        };
+        let mut recs = std::collections::HashMap::new();
+        let mut widened = file.clone();
+        for (li, l) in net.layers.iter().enumerate() {
+            let Ffn::Moe(m) = &l.ffn else { continue };
+            for ex in 0..m.experts {
+                let mut rec = Vec::new();
+                let mut ranges = Vec::new();
+                for mat in m.expert(ex) {
+                    let blocks = q4_blocks(mat.rows * mat.cols / 32);
+                    let w8 = widen(&blocks);
+                    assert_eq!(w8.len(), mat.bytes(), "a widened matrix is its Q8_0 tensor's size");
+                    widened[mat.offset..mat.offset + mat.bytes()].copy_from_slice(&w8);
+                    ranges.push(rec.len()..rec.len() + blocks.len());
+                    rec.extend(blocks);
+                }
+                recs.insert((li, ex), (rec, ranges.try_into().unwrap()));
+            }
+        }
+        let src: std::sync::Arc<dyn crate::gpu::Q4Source> = std::sync::Arc::new(Q4Records(recs));
+        for warp in [false, true] {
+            for chunk in [64, 256] {
+                let mut runs = Vec::new();
+                for q4 in [false, true] {
+                    let f = if q4 { &file } else { &widened };
+                    let mut gpu = match Gpu::place(f, &net, net.cfg.n_layer, true) {
+                        Ok(g) => g,
+                        Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                    };
+                    if warp && !gpu.warp(1).unwrap() {
+                        println!("warp SKIPPED — the card has no int8 prompt");
+                        break;
+                    }
+                    gpu.cache_experts(u64::MAX / 2, None).unwrap();
+                    if q4 {
+                        let want: u64 = net.moe_layers().iter().map(|m| (m.gate.rows * m.gate.cols + m.up.rows * m.up.cols + m.down.rows * m.down.cols) as u64 / 32 * 18).sum();
+                        assert_eq!(gpu.experts_q4(&net, src.clone()).unwrap(), want, "the 4-bit gear counts every record");
+                    }
+                    gpu.begin(384).unwrap();
+                    let mut s = net.session(384, KvType::F32);
+                    let got = net.prefill_gpu(f, &gpu, &mut s, &tokens, chunk).unwrap();
+                    let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+                    gpu.prompt_done(tokens.len());
+                    let mut said = vec![got];
+                    for _ in 0..32 {
+                        let t = *said.last().unwrap();
+                        said.push(net.next_token_logits(f, Some(&gpu), &mut s, t, None, None).unwrap());
+                    }
+                    let st = gpu.expert_stats();
+                    println!("warp {warp}, chunks of {chunk}, 4-bit {q4}: {} chosen, {} copied in, {} for a chunk, {} on the CPU, {} evicted", st.chosen, st.copied_in, st.for_a_chunk, st.on_cpu, st.evicted);
+                    if q4 {
+                        assert!(st.copied_in > 0, "the 4-bit gear streamed no expert");
+                        assert_eq!((st.for_a_chunk, st.on_cpu, st.evicted), (0, 0, 0), "every 4-bit expert is streamed once and kept");
+                        assert_eq!(st.copied_in + st.in_vram, st.chosen, "every choice is a stream-in or a resident");
+                    }
+                    let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                    runs.push((said, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>()));
+                }
+                if runs.len() < 2 {
+                    continue;
+                }
+                assert_eq!(runs[1].0, runs[0].0, "warp {warp}, chunks of {chunk}: the next token and the 32 decoded after it");
+                assert!(runs[1].1 == runs[0].1, "warp {warp}, chunks of {chunk}: the prompt's last logits");
+                assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "warp {warp}, chunks of {chunk}: the KV cache");
+            }
+        }
+    }
+
+    #[test]
+    fn experts_prefetched_before_the_prompt_reaches_their_layer_read_it_to_the_same_bits() {
+        let _card = crate::gpu::card_shared();
+        // Every expert prefetched up front: with room for all, the prompt finds each resident and waits
+        // for its copy rather than making one; with room for three, the rest are refused and copied as
+        // the prompt goes. The same bits as copying every expert for its chunk.
+        let mut rnd = xorshift(0x9ef0_7c40_0de0_0003);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let expert_bytes: u64 = net.moe_layers()[0].expert(0).iter().map(|m| m.bytes() as u64).sum();
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let mut runs = Vec::new();
+        for (budget, prefetch) in [(0, false), (u64::MAX / 2, true), (3 * expert_bytes, true)] {
+            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(budget, None).unwrap();
+            for (li, l) in net.layers.iter().enumerate().filter(|_| prefetch) {
+                if let Ffn::Moe(m) = &l.ffn {
+                    for ex in 0..m.experts {
+                        gpu.prefetch(&file, li, ex, m).unwrap();
+                    }
+                }
+            }
+            gpu.begin(384).unwrap();
+            let mut s = net.session(384, KvType::F32);
+            let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+            let st = gpu.expert_stats();
+            println!("budget {budget}, prefetch {prefetch}: {} in VRAM, {} copied in, {} for a chunk", st.in_vram, st.copied_in, st.for_a_chunk);
+            if budget == u64::MAX / 2 {
+                assert!(st.copied_in == 0 && st.for_a_chunk == 0 && st.in_vram == st.chosen, "every expert prefetched was found resident: {st:?}");
+            }
+            runs.push((budget, got, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>()));
+        }
+        let (_, got0, l0, k0, v0) = &runs[0];
+        for (budget, got, l, k, v) in &runs[1..] {
+            assert_eq!(got, got0, "budget {budget}: the next token");
+            assert!(l == l0, "budget {budget}: the last logits differ from copying every expert for its chunk");
+            assert!(k == k0 && v == v0, "budget {budget}: the cache differs from copying every expert for its chunk");
         }
     }
 
@@ -3465,6 +3966,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_speculated_strict_decode_leaves_the_bits_of_one_token_at_a_time() {
+        let _card = crate::gpu::card_alone();
+        // G21 STRICT: a verify of k rows (below GEMM_MIN) is k one-row steps to the bit, with the
+        // experts on the card and on the CPU, so speculation keeps the default's text exactly. The
+        // tokens are the same AND every key, value and the last logits are the same bits: a verify
+        // that summed in another order would move the cache long before it moved a token.
+        for (shape, budget) in [("experts on the card", u64::MAX / 2), ("experts on the CPU", 0)] {
+            let mut rnd = xorshift(0x5bec_57c7_0000_0021);
+            let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 4, 128, 256);
+            let motif: Vec<u32> = (0..7).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
+            let mut runs = Vec::new();
+            for lookup in [false, true] {
+                let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                    Ok(g) => g,
+                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                };
+                gpu.cache_experts(budget, None).unwrap();
+                if !gpu.can_prefill() {
+                    return println!("SKIPPED — {shape}: the card cannot read a chunk");
+                }
+                gpu.begin(256).unwrap();
+                let mut s = net.session(256, KvType::F32);
+                let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+                let mut history = prompt.clone();
+                let mut got = Vec::new();
+                let mut by_lookup = |h: &[u32], max: usize| Ok(lookup_draft(h, max));
+                let drafter: Option<&mut Drafter> = if lookup { Some(&mut by_lookup) } else { None };
+                let spec = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, drafter, |t| {
+                    got.push(t);
+                    got.len() < 48
+                }).unwrap();
+                if lookup {
+                    assert!(spec.drafts > 0 && spec.accepted > 0, "{shape}: lookup kept no draft: {spec:?}");
+                }
+                let (_, kc, vc) = gpu.on_card(s.pos).unwrap();
+                runs.push((got, s.pos, kc, vc));
+            }
+            let ((t0, p0, k0, v0), (t1, p1, k1, v1)) = (&runs[0], &runs[1]);
+            assert_eq!((t1, p1), (t0, p0), "{shape}: the tokens and position with lookup differ from without");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            for li in 0..k0.len() {
+                let at = k0[li].iter().zip(&k1[li]).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert!(at.is_none(), "{shape}: layer {li}'s keys differ with lookup from value {at:?}, by {:.3e}", rel_err(&k1[li], &k0[li]));
+                assert!(bits(&v1[li]) == bits(&v0[li]), "{shape}: layer {li}'s values differ with lookup, by {:.3e}", rel_err(&v1[li], &v0[li]));
+            }
+        }
+    }
+
+    #[test]
     fn a_verify_runs_the_experts_the_card_does_not_hold_on_the_cpu_as_decode_does() {
         let _card = crate::gpu::card_alone();
         // With no VRAM for experts, decode runs every chosen expert on the CPU and copies none. A
@@ -3542,6 +4093,51 @@ pub(crate) mod tests {
             }
             let first = runs[0].iter().zip(&runs[1]).position(|(a, b)| a != b);
             assert_eq!(first, None, "budget {budget}: step {first:?}'s logits differ between graphs and none");
+        }
+    }
+
+    #[test]
+    fn with_graphs_the_card_runs_the_experts_it_holds_from_its_own_routing_to_the_same_bits() {
+        let _card = crate::gpu::card_alone();
+        // G12: inside a captured span the card reads its own routing and runs every chosen expert it
+        // already holds; the host runs only the rest. Every step's logits are the bits of decoding
+        // with no graphs, where the host launches every expert, and once the experts are resident
+        // the card runs every choice of an expert it held. Under warp too: there the card's experts
+        // round with its intrinsics (G20) whichever launched them.
+        let mut rnd = xorshift(0x9a4f_0c12_dec0_0012);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128);
+        let tokens: Vec<u32> = (0..12).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        for level in [0u8, 1] {
+            let mut runs = Vec::new();
+            for graphs in [false, true] {
+                let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                    Ok(g) => g,
+                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                };
+                if level > 0 && !gpu.warp(level).unwrap() {
+                    return println!("SKIPPED — warp {level} does not take on this card");
+                }
+                gpu.moe_graph(graphs);
+                gpu.cache_experts(u64::MAX / 2, None).unwrap();
+                gpu.begin(4096).unwrap();
+                let mut s = net.session(4096, KvType::F32);
+                let mut steps = Vec::new();
+                for &t in &tokens {
+                    let mut l = Vec::new();
+                    net.next_token_logits(&file, Some(&gpu), &mut s, t, None, Some(&mut l)).unwrap();
+                    steps.push(l.iter().map(|x| x.to_bits()).collect::<Vec<u32>>());
+                }
+                let st = gpu.expert_stats();
+                if graphs {
+                    assert!(st.card_routed > 0, "no choice ran from the card's own routing: {st:?}");
+                    assert_eq!(st.card_routed, st.in_vram, "every choice of an expert the card held ran from its routing: {st:?}");
+                } else {
+                    assert_eq!(st.card_routed, 0, "without graphs the host launches every expert: {st:?}");
+                }
+                runs.push(steps);
+            }
+            let first = runs[0].iter().zip(&runs[1]).position(|(a, b)| a != b);
+            assert_eq!(first, None, "warp {level}: step {first:?}'s logits differ between the card's routing and the host's");
         }
     }
 
@@ -3667,6 +4263,240 @@ pub(crate) mod tests {
         let top = one.iter().map(|x| x.abs()).fold(0f32, f32::max);
         assert!(worst > 0.0, "level 3 reads the prompt to level 1's logits: its scores are not int8");
         assert!(worst < 0.05 * top, "level 3's logits are {worst} from level 1's, whose largest is {top}");
+    }
+
+    /// G19's level-4 half on the card: at warp level 4 with each layer's static clips (the amax a
+    /// calibration over the prompt itself finds, so nothing saturates), every add-and-norm feeding
+    /// Q/K/V or gate/up rounds its tokens at the clip; the logits move from the per-token scales'
+    /// (the static scale is in use) and keep their direction.
+    #[test]
+    fn at_warp_four_a_dense_prompt_rounds_each_norm_at_its_static_clip() {
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0019_c11b_0004_0001);
+        let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false, false], 1, 256, 384, 128);
+        let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut amax: std::collections::BTreeMap<(usize, Site), f32> = Default::default();
+        net.calibrate(&file, &tokens, 64, &mut |li: usize, seen: Seen<'_>| {
+            if let Seen::Act(site, rows) = seen {
+                let m = amax.entry((li, site)).or_insert(0.0);
+                *m = rows.iter().fold(*m, |a, x| a.max(x.abs()));
+            }
+        })
+        .unwrap();
+        let run = |clips: bool| -> Option<(Vec<f32>, usize)> {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(4).unwrap() {
+                return None;
+            }
+            let took = if clips { gpu.static_scales(|li, site| amax.get(&(li, site)).map(|a| a / 127.0)) } else { 0 };
+            gpu.begin(256).unwrap();
+            let mut s = net.session(256, KvType::F32);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some((gpu.on_card(tokens.len()).unwrap().0, took))
+        };
+        let Some((tokenwise, _)) = run(false) else {
+            return println!("SKIPPED — no GPU with mma over s8");
+        };
+        let (fixed, took) = run(true).expect("the same card");
+        let n = net.cfg.n_layer;
+        assert_eq!(took, (n - 1) + n, "every add-and-norm before Q/K/V (layers 1 on) and before gate/up takes its clip");
+        assert!(tokenwise != fixed, "the logits are the per-token scales': the static scale is not in use");
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let cos = dot(&tokenwise, &fixed) / (dot(&tokenwise, &tokenwise) * dot(&fixed, &fixed)).sqrt();
+        println!("static clips: the logits' cosine with the per-token scales' is {cos:.5}");
+        assert!(cos > 0.99, "the static clips' logits point away from the per-token scales': cosine {cos}");
+    }
+
+    /// Level 8's decode: with rotated 4-bit rows on the card, one token at a time multiplies q, k, v,
+    /// o, gate and up as those rows, and so does a chunk below GEMM_MIN (a speculation's verify): each
+    /// one's logits are not its own without the rows, and point the same way.
+    #[test]
+    fn at_level_eight_decode_and_a_small_chunk_read_the_rotated_4_bit_rows() {
+        use crate::q4h::{rotate_and_round, RotatedQ4, MATRICES};
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0023_4ada_dec0_0008);
+        let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 256, 384, 128);
+        let tokens: Vec<u32> = (0..30).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let rot: Vec<Vec<Vec<u8>>> = net
+            .layers
+            .iter()
+            .map(|l| {
+                let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!("a dense model") };
+                [l.q, l.k, l.v, l.o, *gate, *up, *down].iter().map(|m| rotate_and_round(m, &file)).collect()
+            })
+            .collect();
+        let shapes: Vec<Vec<(usize, usize)>> = net
+            .layers
+            .iter()
+            .map(|l| {
+                let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!("a dense model") };
+                [l.q, l.k, l.v, l.o, *gate, *up, *down].iter().map(|m| (m.rows, m.cols)).collect()
+            })
+            .collect();
+        // (rotated rows, chunk): chunk 1 is one token at a time; the cache's keys and the logits.
+        let run = |four: bool, chunk: usize| -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
+                return None;
+            }
+            if four {
+                let took = gpu
+                    .rotated(|li, name| {
+                        let i = MATRICES.iter().position(|n| *n == name)?;
+                        let (rows, cols) = shapes[li][i];
+                        Some(RotatedQ4 { bytes: &rot[li][i], rows, cols })
+                    })
+                    .unwrap();
+                assert_eq!(took, 6 * net.cfg.n_layer);
+            }
+            gpu.begin(64).unwrap();
+            let mut s = net.session(64, KvType::F32);
+            if chunk == 1 {
+                for &t in &tokens {
+                    net.next_token(&file, Some(&gpu), &mut s, t).unwrap();
+                }
+            } else {
+                net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap();
+            }
+            let (logits, kc, _) = gpu.on_card(tokens.len()).unwrap();
+            Some((logits, kc))
+        };
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let cos = |a: &[f32], b: &[f32]| dot(a, b) / (dot(a, a) * dot(b, b)).sqrt();
+        for (what, chunk) in [("decode", 1), ("chunks of 5", 5)] {
+            let Some((plain, _)) = run(false, chunk) else {
+                return println!("SKIPPED — no GPU with mma over s8");
+            };
+            let (four, _) = run(true, chunk).expect("the same card");
+            assert!(four != plain, "{what}: the logits with rotated rows are those without: the 4-bit rows are not in use");
+            let c = cos(&plain, &four);
+            println!("level 8, {what}: cosine {c:.4} with the logits without the 4-bit rows");
+            assert!(c > 0.5, "{what}: the 4-bit logits point away from the 8-bit ones, cosine {c}");
+        }
+    }
+
+    /// Level 8's wiring: the rotated rows `warp-pack` writes to a `.warp` sidecar reach the card as
+    /// packed. A prompt read over the sidecar's six matrices a layer gives the bits of one read over
+    /// the same rows handed straight from `rotate_and_round`, and not level 1's.
+    #[test]
+    fn a_sidecars_rotated_4_bit_rows_reach_the_card_as_the_packer_wrote_them() {
+        use crate::q4h::{rotate_and_round, ProjQ4H, RotatedQ4, MATRICES};
+        use crate::warp_pack::{Fingerprint, Sidecar, Writer};
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0023_4ada_517e_0008);
+        let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 256, 384, 128);
+        let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let dir = std::env::temp_dir().join(format!("lemur-l8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.warp");
+        let fp = Fingerprint { bytes: file.len() as u64, hash: 8 };
+        let mut w = Writer::create(&path, fp).unwrap();
+        w.section(crate::q4h::SECTION, |s| crate::q4h::fill(&net, &file, s)).unwrap();
+        w.finish().unwrap();
+        let side = Sidecar::open(&path, fp).unwrap();
+        let p = ProjQ4H::read(&side).unwrap().expect("the section is there");
+        let direct: Vec<Vec<Vec<u8>>> = net
+            .layers
+            .iter()
+            .map(|l| {
+                let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!("a dense model") };
+                [l.q, l.k, l.v, l.o, *gate, *up, *down].iter().map(|m| rotate_and_round(m, &file)).collect()
+            })
+            .collect();
+        // 0: level 1 alone; 1: the sidecar's rows; 2: rotate_and_round's, handed over by name.
+        let run = |how: u8| -> Option<(Vec<f32>, usize)> {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
+                return None;
+            }
+            let took = match how {
+                1 => gpu.rotated_from(&p).unwrap(),
+                2 => gpu
+                    .rotated(|li, name| {
+                        let i = MATRICES.iter().position(|n| *n == name)?;
+                        let m = p.get(li, name)?;
+                        Some(RotatedQ4 { bytes: &direct[li][i], rows: m.rows, cols: m.cols })
+                    })
+                    .unwrap(),
+                _ => 0,
+            };
+            gpu.begin(256).unwrap();
+            let mut s = net.session(256, KvType::F32);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some((gpu.on_card(tokens.len()).unwrap().0, took))
+        };
+        let Some((one, _)) = run(0) else {
+            std::fs::remove_dir_all(&dir).ok();
+            return println!("SKIPPED — no GPU with mma over s8");
+        };
+        let ((packed, took), (handed, _)) = (run(1).expect("the same card"), run(2).expect("the same card"));
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(took, 6 * net.cfg.n_layer, "q, k, v, o, gate and up of every layer come from the sidecar, and down does not");
+        assert!(packed != one, "the prompt reads to level 1's logits: the sidecar's rows are not in use");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        assert!(bits(&packed) == bits(&handed), "the sidecar's rows give other logits than the same rows handed straight to the card");
+    }
+
+    /// G23 on the card: q, k, v, o, gate and up given as rotated 4-bit rows, one at a time and then
+    /// all together, move a prompt's logits from warp level 1's (the int4 GEMM is in use) and keep
+    /// their direction; down keeps its int8 copy. Direction, not size: this tiny random model's
+    /// logits run to the hundreds and 4-bit tokens move them by tens, while a matmul fed the wrong
+    /// vector, or none (`quant_q4h` zeroing its tokens), takes one matrix alone under 0.9.
+    #[test]
+    fn rotated_4_bit_projections_read_a_prompt_on_int4_tensor_cores_and_down_stays_int8() {
+        use crate::q4h::{rotate_and_round, RotatedQ4, MATRICES};
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0023_4ada_317e_0008);
+        let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 256, 384, 128);
+        let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mats = |li: usize| -> [Mat; 7] {
+            let l = &net.layers[li];
+            let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!("a dense model") };
+            [l.q, l.k, l.v, l.o, *gate, *up, *down]
+        };
+        let rot: Vec<Vec<Vec<u8>>> = (0..net.cfg.n_layer).map(|li| mats(li).iter().map(|m| rotate_and_round(m, &file)).collect()).collect();
+        // Which matrices get rotated rows: None, none; Some(""), all of them; Some(name), that one.
+        let run = |four: Option<&str>| -> Option<(Vec<f32>, usize)> {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
+                return None;
+            }
+            let took = if let Some(only) = four {
+                gpu.rotated(|li, name| {
+                    if !only.is_empty() && only != name {
+                        return None;
+                    }
+                    let i = MATRICES.iter().position(|n| *n == name)?;
+                    let m = mats(li)[i];
+                    Some(RotatedQ4 { bytes: &rot[li][i], rows: m.rows, cols: m.cols })
+                })
+                .unwrap()
+            } else {
+                0
+            };
+            gpu.begin(256).unwrap();
+            let mut s = net.session(256, KvType::F32);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some((gpu.on_card(tokens.len()).unwrap().0, took))
+        };
+        let Some((one, _)) = run(None) else {
+            return println!("SKIPPED — no GPU with mma over s8");
+        };
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let cos = |b: &[f32]| dot(&one, b) / (dot(&one, &one) * dot(b, b)).sqrt();
+        for name in ["q", "k", "v", "o", "gate", "up"] {
+            let (four, took) = run(Some(name)).expect("the same card");
+            assert_eq!(took, net.cfg.n_layer, "{name}: every layer takes its rotated rows");
+            assert!(one != four, "{name}: the prompt reads to level 1's logits, so its int4 GEMM is not in use");
+            let c = cos(&four);
+            println!("rotated 4-bit {name} alone: cosine {c:.4} with level 1's logits");
+            assert!(c > 0.9, "{name} alone: the 4-bit logits point away from level 1's, cosine {c}");
+        }
+        let (four, took) = run(Some("")).expect("the same card");
+        assert_eq!(took, 6 * net.cfg.n_layer, "q, k, v, o, gate and up take rotated rows in every layer, and down does not");
+        let c = cos(&four);
+        println!("rotated 4-bit, all six: cosine {c:.4} with level 1's logits");
+        assert!(c > 0.5, "all six: the 4-bit logits point away from level 1's, cosine {c}");
     }
 
     #[test]
@@ -3864,6 +4694,91 @@ pub(crate) mod tests {
         let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
         check::<f16>(&q, &kh, &vh, pos0, b, s, &team);
     }
+
+    /// --warp level 9 (G15 W-L9a): a prompt chunk's weighted sums are u8 P x i8 V. With either cache
+    /// its attention is the same bits on the pool and on a team; it differs from level 8's (the
+    /// integer sums are in use) by no more than their rounding; and a head size that is no multiple
+    /// of 8 keeps level 8's bits, where the kernel does not run.
+    #[test]
+    fn warp_nine_sums_a_chunk_as_u8_weights_times_i8_values_close_to_level_eight() {
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the int8 sums");
+        }
+        let mut rnd = xorshift(0x0015_9c0a_e5ce_0009);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        #[allow(clippy::too_many_arguments)]
+        fn run<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, t: Option<&crate::threads::Team>) -> Vec<f32> {
+            let mut att = vec![f32::NAN; b * s.nh * s.hd];
+            attention_chunk_at(level, q, kc, vc, pos0, b, s, &mut att, t);
+            att
+        }
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for (hd, nh, nkv) in [(128, 16, 8), (20, 3, 1)] {
+            let s = Heads { hd, nh, nkv };
+            let (kvd, qd, cap, pos0, b) = (s.nkv * s.hd, s.nh * s.hd, 300, 71, 64);
+            let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f() + 2.0).collect();
+            let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+            let q: Vec<f32> = (0..b * qd).map(|_| 6.0 * f()).collect();
+            let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+            let check = |name: &str, eight: Vec<f32>, nine: Vec<f32>, nine_team: Vec<f32>| {
+                assert!(bits(&nine) == bits(&nine_team), "hd {hd}, {name}: level 9 on the pool and on a team differ");
+                if hd % 8 != 0 {
+                    assert!(bits(&nine) == bits(&eight), "hd {hd}, {name}: level 9 left level 8's bits where its kernel cannot run");
+                    return;
+                }
+                assert!(bits(&nine) != bits(&eight), "hd {hd}, {name}: level 9 gave level 8's bits, so its int8 sums are not in use");
+                let worst = eight.iter().zip(&nine).map(|(a, c)| (a - c).abs()).fold(0f32, f32::max);
+                println!("hd {hd}, {name}: level 9 is {worst} off level 8 at worst");
+                assert!(worst < PV_TOL, "hd {hd}, {name}: level 9 is {worst} off level 8 at worst");
+            };
+            check("f32 cache", run(8, &q, &kf, &vf, pos0, b, s, None), run(9, &q, &kf, &vf, pos0, b, s, None), run(9, &q, &kf, &vf, pos0, b, s, Some(&team)));
+            check("f16 cache", run(8, &q, &kh, &vh, pos0, b, s, None), run(9, &q, &kh, &vh, pos0, b, s, None), run(9, &q, &kh, &vh, pos0, b, s, Some(&team)));
+        }
+    }
+
+    /// Level 9's largest deviation from level 8 on `warp_nine_sums…`'s case, values in [-1, 1]:
+    /// measured at 2.04e-2 with an f32 cache and 2.05e-2 with an f16 one, given twice that.
+    const PV_TOL: f32 = 0.04;
+
+    /// --warp level 6 (G15 W-L6a): a prompt chunk's softmax is `softmax_q`, the integer base-2
+    /// exponential. With either cache, on the int8 path (hd 128) and off it (hd 20), its attention is
+    /// the same bits on the pool and on a team, differs from level 5's (the integer exp2 is in use),
+    /// and is within `SOFTQ_TOL` of it.
+    #[test]
+    fn warp_six_takes_a_chunks_softmax_through_the_integer_exp2_close_to_level_five() {
+        let mut rnd = xorshift(0x0015_6e2a_e5ce_0006);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        #[allow(clippy::too_many_arguments)]
+        fn run<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, t: Option<&crate::threads::Team>) -> Vec<f32> {
+            let mut att = vec![f32::NAN; b * s.nh * s.hd];
+            attention_chunk_at(level, q, kc, vc, pos0, b, s, &mut att, t);
+            att
+        }
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for (hd, nh, nkv) in [(128, 16, 8), (20, 3, 1)] {
+            let s = Heads { hd, nh, nkv };
+            let (kvd, qd, cap, pos0, b) = (s.nkv * s.hd, s.nh * s.hd, 300, 71, 64);
+            let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f() + 2.0).collect();
+            let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+            let q: Vec<f32> = (0..b * qd).map(|_| 6.0 * f()).collect();
+            let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+            let check = |name: &str, five: Vec<f32>, six: Vec<f32>, six_team: Vec<f32>| {
+                assert!(bits(&six) == bits(&six_team), "hd {hd}, {name}: level 6 on the pool and on a team differ");
+                assert!(bits(&six) != bits(&five), "hd {hd}, {name}: level 6 gave level 5's bits, so the integer exp2 is not in use");
+                let worst = five.iter().zip(&six).map(|(a, c)| (a - c).abs()).fold(0f32, f32::max);
+                println!("hd {hd}, {name}: level 6 is {worst} off level 5 at worst");
+                assert!(worst < SOFTQ_TOL, "hd {hd}, {name}: level 6 is {worst} off level 5 at worst");
+            };
+            check("f32 cache", run(5, &q, &kf, &vf, pos0, b, s, None), run(6, &q, &kf, &vf, pos0, b, s, None), run(6, &q, &kf, &vf, pos0, b, s, Some(&team)));
+            check("f16 cache", run(5, &q, &kh, &vh, pos0, b, s, None), run(6, &q, &kh, &vh, pos0, b, s, None), run(6, &q, &kh, &vh, pos0, b, s, Some(&team)));
+        }
+    }
+
+    /// Level 6's largest deviation from level 5 on `warp_six_takes…`'s case, values in [-1, 1]:
+    /// measured at 9.7e-4 (hd 128, f32 cache) to 1.00e-3 (hd 128, f16), given twice that.
+    const SOFTQ_TOL: f32 = 0.002;
 
     #[test]
     fn a_chunks_attention_is_each_querys_own_attention_bit_for_bit() {
@@ -4067,6 +4982,50 @@ pub(crate) mod tests {
             };
             let at = bits(&read(64)).iter().zip(bits(&read(35))).position(|(a, b)| *a != b);
             assert!(at.is_none(), "{kv:?}: 70 tokens in chunks of 64 differ from 35 + 35, first at {at:?}");
+        }
+    }
+
+    /// G11 (STRICT): the last layer runs its last row alone past the K/V store, and leaves the bits
+    /// of running every row. The reference is the same chunk read with a tap, which keeps every row:
+    /// a dense model (packed, 8-bit at 40 rows, f32 at 5) and one with experts, over f32 and f16
+    /// caches, on the pool and a team, for a first chunk and a second at pos0 > 0. The last row's
+    /// hidden state and every layer's K and V must hash the same.
+    #[test]
+    fn the_last_layer_runs_its_last_row_alone_and_leaves_every_bit_of_running_them_all() {
+        let mut rnd = xorshift(0x0011_7a11_1a7e_0001);
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        for moe in [&[false, false][..], &[false, true][..]] {
+            let (net, file) = tiny_qwen3(&mut rnd, moe);
+            let last = net.layers.len() - 1;
+            assert_eq!((net.rows_from(last, 40, false), net.rows_from(last, 40, true), net.rows_from(0, 40, false)), (39, 0, 0), "only the untapped last layer trims");
+            let packs = if net.moe_layers().is_empty() { net.pack_for_cpu(&file) } else { None };
+            let tokens: Vec<u32> = (0..80).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            for kv in [KvType::F32, KvType::F16] {
+                for t in [None, Some(&team)] {
+                    for (first, second) in [(40, 40), (5, 5)] {
+                        let read = |tapped: bool| {
+                            let mut s = net.session(96, kv);
+                            let mut noop = |_: usize, _: Seen<'_>| {};
+                            let mut outs = Vec::new();
+                            for part in [&tokens[..first], &tokens[first..first + second]] {
+                                let tap: Option<&mut Tap> = if tapped { Some(&mut noop) } else { None };
+                                outs.push(bits(&net.forward_chunk(&file, &mut s, part, packs.as_ref(), t, tap)));
+                            }
+                            (outs, s)
+                        };
+                        let ((got, s), (want, s1)) = (read(false), read(true));
+                        let what = format!("moe {moe:?}, {kv:?}, team {}, chunks {first}+{second}", t.is_some());
+                        assert_eq!(got, want, "{what}: the last row's hidden state differs from running every row");
+                        let same = match (&s.cache, &s1.cache) {
+                            (Cache::F32 { k, v }, Cache::F32 { k: k1, v: v1 }) => k.iter().zip(k1).chain(v.iter().zip(v1)).all(|(a, b)| bits(a) == bits(b)),
+                            (Cache::F16 { k, v }, Cache::F16 { k: k1, v: v1 }) => k == k1 && v == v1,
+                            _ => false,
+                        };
+                        assert!(same, "{what}: the cache differs from running every row");
+                    }
+                }
+            }
         }
     }
 
@@ -4336,7 +5295,7 @@ pub(crate) mod tests {
                 *b = next() as u8;
             }
         }
-        let m = Moe { router: gate, gate, up, down, experts, used: 8 };
+        let m = Moe { router: gate, gate, up, down, experts, used: 8, fix: None, dropped: None };
         let h: Vec<f32> = (0..d).map(|_| (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
         let chosen: Vec<(usize, f32)> = [11usize, 3, 14, 0, 7, 9, 2, 15].iter().enumerate().map(|(i, &e)| (e, 0.3 / (i + 1) as f32)).collect();
 
@@ -4352,6 +5311,24 @@ pub(crate) mod tests {
         experts_ffn(&file, &m, d_ff, &h, &chosen, &mut got);
         let differ = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         assert_eq!(differ, 0, "{differ} of {d} outputs differ in their bits");
+    }
+
+    #[test]
+    fn warp_runs_three_quarters_of_a_layers_experts_from_level_4_and_half_from_level_8() {
+        for level in 0..=3 {
+            assert_eq!(Qwen3::warp_k(level, 8), 8, "level {level} runs the 30B's own 8");
+        }
+        for level in 4..=7 {
+            assert_eq!(Qwen3::warp_k(level, 8), 6, "level {level}: top-6 of 8");
+        }
+        for level in 8..=10 {
+            assert_eq!(Qwen3::warp_k(level, 8), 4, "level {level}: top-4 of 8");
+        }
+        for level in 4..=10 {
+            assert!(crate::lda::ks(8).contains(&Qwen3::warp_k(level, 8)), "level {level}'s k has an LDA fit");
+        }
+        assert_eq!(Qwen3::warp_k(10, 2), 1, "two experts run one at levels 4 and 8 alike");
+        assert_eq!(Qwen3::warp_k(10, 1), 1, "one expert cannot run fewer");
     }
 
     #[test]
@@ -4566,6 +5543,43 @@ pub(crate) mod tests {
         }
         println!("the warp softmax: worst relative difference {overall} of the bound {WARP_SOFTMAX_TOL}");
     }
+
+    /// Level 6's softmax (`softmax_q`) is `softmax` to within `SOFTQ_WEIGHT_TOL` of each weight, on
+    /// `the_warp_softmax…`'s rows; it keeps the row's largest weight where it was; its weights sum to
+    /// one; and it reads `attn8::exp_q`, not e^x.
+    #[test]
+    fn the_level_six_softmax_is_the_strict_one_within_the_integer_exp2s_bound() {
+        let mut rnd = xorshift(0x5eed_0000_cafe_0006);
+        let mut overall = 0.0f32;
+        for len in 1..=600usize {
+            let spread = [0.5f32, 8.0, 100.0][len % 3];
+            let x: Vec<f32> = (0..len).map(|_| ((rnd() % 2_000_001) as f32 / 1e6 - 1.0) * spread).collect();
+            let (mut want, mut got) = (x.clone(), x.clone());
+            softmax(&mut want);
+            softmax_q(&mut got);
+            let worst = want.iter().zip(&got).filter(|(w, _)| **w > 1e-6).map(|(w, g)| (w - g).abs() / w).fold(0.0f32, f32::max);
+            overall = overall.max(worst);
+            assert!(worst <= SOFTQ_WEIGHT_TOL, "len {len}, spread {spread}: worst relative difference {worst}");
+            let arg = |v: &[f32]| v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &w)| if w > b.1 { (i, w) } else { b }).0;
+            assert_eq!(arg(&got), arg(&want), "len {len}: the largest weight moved");
+            let sum: f32 = got.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "len {len}: the weights sum to {sum}");
+        }
+        println!("the level 6 softmax: worst relative difference {overall} of the bound {SOFTQ_WEIGHT_TOL}");
+        // Two scores 0.35 apart: the lower weighs exactly exp_q of the gap times the top (whose
+        // exponential is exactly 1), where exp_q is 0.053% off e^-0.35 (thousands of f32 roundings),
+        // so the f32 exp would not do.
+        let x = -0.35f32;
+        let e = crate::attn8::exp_q(crate::attn8::exp_q_in(x));
+        assert!((e / x.exp() - 1.0).abs() > 1e-4, "the case tells the integer exp2 from e^x: {e} against {}", x.exp());
+        let mut two = [0.0f32, x];
+        softmax_q(&mut two);
+        assert_eq!(two[1], e * two[0], "the lower weight is exp_q(exp_q_in({x})) times the top: {two:?}");
+    }
+
+    /// `softmax_q`'s bound on a weight's relative difference from `softmax`: each exponential is within
+    /// 0.269% (`attn8`), so a weight over their sum within about twice that.
+    const SOFTQ_WEIGHT_TOL: f32 = 0.0055;
 
     /// What --warp's softmax saves on a prompt's rows, one thread: `softmax` against `softmax_warp`
     /// on rows of 264 and 528 scores, best of 7 passes over 4M scores each.

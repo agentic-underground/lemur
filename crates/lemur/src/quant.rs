@@ -1215,6 +1215,100 @@ unsafe fn row_tile8(grp: &[u8], sc: &[f32], ns: &[i32], xs: &TokQ8, c0: usize, o
     }
 }
 
+/// TEAL's matrix (G24, --warp level 7): a Q8_0 matrix held a column at a time, so a matvec whose
+/// input is mostly zeros reads only the columns of the entries that are not. Column j's bytes for
+/// every row lie together, `rows` apart from column j + 1's; each row's block scales lie together
+/// for each block of 32 columns. The values are the file's, bit for bit; the sums run in another
+/// order, so a product differs from the row's own Q8_0 dot by f32 rounding.
+pub struct ColQ8 {
+    rows: usize,
+    cols: usize,
+    /// Weight (row r, column j) at `j * rows + r`.
+    q: Vec<i8>,
+    /// Row r's scale for columns 32b..32b + 32 at `b * rows + r`.
+    s: Vec<f32>,
+}
+
+/// An input's nonzero entries, by block of 32: `(block, first, end)` into `entries`, each entry its
+/// column within the block and its value. Made once for every matrix an input multiplies.
+pub struct Nonzero {
+    blocks: Vec<(u32, u32, u32)>,
+    entries: Vec<(u8, f32)>,
+}
+
+impl Nonzero {
+    /// How many columns a product with this input reads.
+    pub fn columns(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl ColQ8 {
+    /// `rows` Q8_0 rows of `cols`, from their bytes in the file.
+    pub fn of(bytes: &[u8], rows: usize, cols: usize) -> ColQ8 {
+        let nb = cols / 32;
+        assert!(cols.is_multiple_of(32) && bytes.len() >= rows * nb * 34);
+        let mut q = vec![0i8; rows * cols];
+        let mut s = vec![0f32; rows * nb];
+        for r in 0..rows {
+            for b in 0..nb {
+                let blk = &bytes[(r * nb + b) * 34..(r * nb + b + 1) * 34];
+                s[b * rows + r] = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                for (j, &v) in blk[2..].iter().enumerate() {
+                    q[(b * 32 + j) * rows + r] = v as i8;
+                }
+            }
+        }
+        ColQ8 { rows, cols, q, s }
+    }
+
+    /// The bytes `of` holds for `rows` rows of `cols`.
+    pub fn bytes_for(rows: usize, cols: usize) -> usize {
+        rows * cols + 4 * rows * (cols / 32)
+    }
+
+    /// The bytes it holds.
+    pub fn bytes(&self) -> usize {
+        self.q.len() + 4 * self.s.len()
+    }
+
+    /// `x`'s nonzero entries, for `matvec`.
+    pub fn nonzero(x: &[f32]) -> Nonzero {
+        let (mut blocks, mut entries) = (Vec::new(), Vec::new());
+        for (b, xs) in x.chunks(32).enumerate() {
+            let first = entries.len() as u32;
+            entries.extend(xs.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(j, &v)| (j as u8, v)));
+            if entries.len() as u32 > first {
+                blocks.push((b as u32, first, entries.len() as u32));
+            }
+        }
+        Nonzero { blocks, entries }
+    }
+
+    /// Rows `r0..r0 + out.len()` of the product with the input `nz` was made of, written into `out`.
+    /// Each block's columns are summed for the rows and then scaled by the rows' block scales, as a
+    /// Q8_0 dot sums a block before its scale.
+    pub fn matvec(&self, nz: &Nonzero, r0: usize, out: &mut [f32]) {
+        let n = out.len();
+        assert!(r0 + n <= self.rows && nz.blocks.last().is_none_or(|b| (b.0 as usize + 1) * 32 <= self.cols));
+        out.fill(0.0);
+        let mut acc = vec![0f32; n];
+        for &(b, first, end) in &nz.blocks {
+            acc.fill(0.0);
+            for &(j, v) in &nz.entries[first as usize..end as usize] {
+                let at = (b as usize * 32 + j as usize) * self.rows + r0;
+                for (a, &w) in acc.iter_mut().zip(&self.q[at..at + n]) {
+                    *a += w as f32 * v;
+                }
+            }
+            let sc = &self.s[b as usize * self.rows + r0..][..n];
+            for ((o, a), d) in out.iter_mut().zip(&acc).zip(sc) {
+                *o += d * a;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1362,6 +1456,43 @@ mod tests {
         }
         let x = (0..n * cols).map(|_| ((rnd() % 2_000_001) as f32 / 1e6 - 1.0) * 3.0).collect();
         (w, x)
+    }
+
+    /// TEAL's matvec (G24, --warp level 7): a Q8_0 matrix held a column at a time gives every row's
+    /// product with a sparse input to within f32 rounding of the row's exact Q8_0 dot, reads only the
+    /// columns whose input is not zero, and gives zeros, reading nothing, for an input of zeros. Rows
+    /// are asked for in parts, as decode's tasks ask, at a part that leaves a short last one.
+    #[test]
+    fn a_column_major_q8_0_matvec_reads_only_the_columns_of_nonzero_inputs() {
+        let (rows, cols) = (52usize, 256usize);
+        let (w, x) = card_order_case(rows, cols, 1, 0x7ea1_0024_0c01_0001);
+        let mut x = x;
+        // Every fourth entry zero, and the whole of the third block.
+        for (j, v) in x.iter_mut().enumerate() {
+            if j % 4 == 1 || (64..96).contains(&j) {
+                *v = 0.0;
+            }
+        }
+        let nonzero = x.iter().filter(|v| **v != 0.0).count();
+        let cq = ColQ8::of(&w, rows, cols);
+        assert_eq!(cq.bytes(), ColQ8::bytes_for(rows, cols));
+        assert_eq!(ColQ8::bytes_for(rows, cols), rows * cols + 4 * rows * cols / 32);
+        let nz = ColQ8::nonzero(&x);
+        assert_eq!(nz.columns(), nonzero);
+        let mut got = vec![0.0f32; rows];
+        for (part, o) in got.chunks_mut(16).enumerate() {
+            cq.matvec(&nz, part * 16, o);
+        }
+        for r in 0..rows {
+            let want = dot_q8_0_scalar(&w[r * cols / 32 * 34..(r + 1) * cols / 32 * 34], &x);
+            let mag: f32 = (0..cols).map(|j| (x[j] * f16::from_le_bytes([w[r * cols / 32 * 34 + j / 32 * 34], w[r * cols / 32 * 34 + j / 32 * 34 + 1]]).to_f32() * 127.0).abs()).sum();
+            assert!((got[r] - want).abs() <= 1e-5 * mag, "row {r}: {} against {want} (scale {mag})", got[r]);
+        }
+        let zeros = ColQ8::nonzero(&vec![0.0f32; cols]);
+        assert_eq!(zeros.columns(), 0);
+        let mut z = vec![1.0f32; rows];
+        cq.matvec(&zeros, 0, &mut z);
+        assert!(z.iter().all(|v| *v == 0.0), "an input of zeros gives zeros");
     }
 
     /// The vectorised card-order matmul gives the scalar one's bits: the card test proves one of them

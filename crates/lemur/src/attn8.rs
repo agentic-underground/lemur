@@ -8,6 +8,15 @@
 //! position's centred keys round to one scale a head (amax / 127, ties to even); each query row to one
 //! scale (`quant::TokQ8`, as G10's tokens). A score is the exact integer dot over the head, turned into
 //! f32 once and scaled by the two scales and `1/sqrt(hd)`. NOT the default's numbers: warp only.
+//!
+//! Level 9 (G15, W-L9a) takes the weighted sums the same way: u8 P x i8 V, AVX-VNNI's own signedness
+//! (`vpdpbusd` multiplies unsigned bytes by signed ones). Each key/value head's values round to i8 at
+//! one scale a dimension (amax over the positions / 127, ties to even), made afresh each call like
+//! the keys', so the scale leaves the integer sum over positions. Each query head's softmax row
+//! rounds to u8 in steps of its maximum / 255, and down after adding a fixed dither by position (the
+//! golden-ratio sequence), not by plain rounding: a weight under half a step is not cut to 0 but
+//! kept in expectation, so the row's tail keeps its mass. One lane sums four positions' products in
+//! i32, exactly; the sum moves to f32 every `PV_FLUSH` groups, before i32 could overflow.
 
 use crate::quant::TokQ8;
 
@@ -108,9 +117,204 @@ unsafe fn scores8(w: &[i8], sc: &[f32], ns: &[i32], u: &[u8], f: f32) -> [f32; L
     out
 }
 
+/// Positions one lane of the level-9 sum takes at once: `vpdpbusd` adds four byte products a lane.
+pub const PV_GROUP: usize = 4;
+
+/// Groups summed in i32 before the sum moves to f32: a group adds at most 4 · 255 · 128 = 130,560,
+/// so 8,192 groups stay under 1.07e9, half of i32's range.
+pub const PV_FLUSH: usize = 8192;
+
+/// A chunk's values for level 9: each key/value head's first `total` positions rounded to i8 at one
+/// scale a dimension, four positions of a dimension to a 32-bit lane
+/// (`data[((kvh * groups + g) * hd + d) * PV_GROUP + t % PV_GROUP]` for position `t` of group `g`).
+pub struct ValsQ8 {
+    data: Vec<i8>,
+    scale: Vec<f32>,
+    hd: usize,
+    nkv: usize,
+    groups: usize,
+}
+
+impl ValsQ8 {
+    /// From `vf`, each key/value head's values position after position (`vf[kvh][t * hd + d]`), their
+    /// first `total` positions. `hd` a multiple of 8. Positions past `total` in the last group are 0.
+    pub fn of(vf: &[&[f32]], total: usize, hd: usize) -> ValsQ8 {
+        use rayon::prelude::*;
+        let nkv = vf.len();
+        assert!(hd.is_multiple_of(8) && vf.iter().all(|v| v.len() >= total * hd));
+        let groups = total.div_ceil(PV_GROUP);
+        let scale: Vec<f32> = (0..nkv * hd)
+            .into_par_iter()
+            .map(|e| {
+                let (kvh, d) = (e / hd, e % hd);
+                (0..total).fold(0f32, |m, t| m.max(vf[kvh][t * hd + d].abs())) / 127.0
+            })
+            .collect();
+        let mut data = vec![0i8; nkv * groups * hd * PV_GROUP];
+        data.par_chunks_mut(hd * PV_GROUP).enumerate().for_each(|(kg, out)| {
+            let (kvh, g) = (kg / groups, kg % groups);
+            for j in 0..PV_GROUP {
+                let t = g * PV_GROUP + j;
+                if t >= total {
+                    continue;
+                }
+                for d in 0..hd {
+                    let s = scale[kvh * hd + d];
+                    let id = if s > 0.0 { 1.0 / s } else { 0.0 };
+                    out[d * PV_GROUP + j] = (vf[kvh][t * hd + d] * id).round_ties_even() as i8;
+                }
+            }
+        });
+        ValsQ8 { data, scale, hd, nkv, groups }
+    }
+
+    /// Key/value head `kvh`'s values weighted by `p`, one query head's softmax over its first
+    /// `p.len()` positions, into `o` (`hd`): P rounded by `p_bytes` into `bytes`, then the exact i32
+    /// sum of u8 P x i8 V, scaled once by P's step and each dimension's scale. Needs AVX-VNNI
+    /// (`quant::Packed8::available()`).
+    pub fn sums(&self, kvh: usize, p: &[f32], o: &mut [f32], bytes: &mut Vec<u8>) {
+        assert!(crate::quant::Packed8::available() && kvh < self.nkv && o.len() == self.hd && p.len().div_ceil(PV_GROUP) <= self.groups);
+        let sp = p_bytes(p, bytes);
+        let per = self.hd * PV_GROUP;
+        let w = &self.data[kvh * self.groups * per..(kvh + 1) * self.groups * per];
+        let sv = &self.scale[kvh * self.hd..(kvh + 1) * self.hd];
+        // SAFETY: `available` was just asserted, so the features the kernel is compiled for are here.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            sums8(w, bytes, sv, sp, o)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        unreachable!("AVX-VNNI is x86 only")
+    }
+}
+
+/// The fixed dither position `t`'s weight gets before it rounds down: the fractional part of
+/// t times the golden ratio's inverse, a sequence that spreads evenly over [0, 1) at every length.
+pub fn dither(t: usize) -> f32 {
+    (t as f64 * 0.618_033_988_749_894_9).fract() as f32
+}
+
+/// `p` rounded to u8 steps of its maximum / 255, each down after adding `dither` of its position,
+/// into `bytes`, padded with 0 to a whole number of `PV_GROUP`s; returns the step.
+pub fn p_bytes(p: &[f32], bytes: &mut Vec<u8>) -> f32 {
+    let pmax = p.iter().fold(0f32, |m, &x| m.max(x));
+    let inv = if pmax > 0.0 { 255.0 / pmax } else { 0.0 };
+    bytes.clear();
+    bytes.extend(p.iter().enumerate().map(|(t, &x)| ((x * inv + dither(t)).floor() as i32).clamp(0, 255) as u8));
+    bytes.resize(p.len().div_ceil(PV_GROUP) * PV_GROUP, 0);
+    pmax / 255.0
+}
+
+/// One head's weighted sums: for each 64 dims, eight lanes of eight dims each take one AVX-VNNI step
+/// a group (P's four bytes against the four positions' bytes of each dim), summed in i32 for up to
+/// `PV_FLUSH` groups and then added into f32; at the end each dim times `sp` times its scale.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn sums8(w: &[i8], u: &[u8], sv: &[f32], sp: f32, o: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (hd, groups) = (o.len(), u.len() / PV_GROUP);
+    assert!(hd.is_multiple_of(8) && u.len().is_multiple_of(PV_GROUP) && w.len() >= groups * hd * PV_GROUP && sv.len() >= hd);
+    // SAFETY: group g's bytes for dims d0 + 8j .. d0 + 8j + 8 are w[(g * hd + d0 + 8j) * 4 ..][..32],
+    // P's are u[4g .. 4g + 4], and sv and o hold hd: all inside their slices by the assert.
+    unsafe {
+        for d0 in (0..hd).step_by(64) {
+            let lanes = (hd - d0).min(64) / 8;
+            let mut f = [_mm256_setzero_ps(); 8];
+            for f0 in (0..groups).step_by(PV_FLUSH) {
+                let mut acc = [_mm256_setzero_si256(); 8];
+                for g in f0..(f0 + PV_FLUSH).min(groups) {
+                    let x = _mm256_set1_epi32((u.as_ptr().add(PV_GROUP * g) as *const i32).read_unaligned());
+                    let base = w.as_ptr().add((g * hd + d0) * PV_GROUP);
+                    for (j, a) in acc.iter_mut().enumerate().take(lanes) {
+                        *a = _mm256_dpbusd_avx_epi32(*a, x, _mm256_loadu_si256(base.add(j * 32) as *const __m256i));
+                    }
+                }
+                for j in 0..lanes {
+                    f[j] = _mm256_add_ps(f[j], _mm256_cvtepi32_ps(acc[j]));
+                }
+            }
+            for (j, fj) in f.iter().enumerate().take(lanes) {
+                let s = _mm256_mul_ps(_mm256_set1_ps(sp), _mm256_loadu_ps(sv.as_ptr().add(d0 + 8 * j)));
+                _mm256_storeu_ps(o.as_mut_ptr().add(d0 + 8 * j), _mm256_mul_ps(*fj, s));
+            }
+        }
+    }
+}
+
+/// Fraction bits of [`exp_q`]'s fixed-point exponent: n stands for n / 2^EXP_FRAC.
+pub const EXP_FRAC: u32 = 16;
+
+/// log2(e) * 2^EXP_FRAC: a softmax's `score - row max`, times this and rounded to nearest even
+/// ([`exp_q_in`]), is [`exp_q`]'s input. The card's kernels hold the same f32.
+pub const EXP_SCALE: f32 = std::f32::consts::LOG2_E * 65536.0;
+
+/// The mantissa's linear term in Q16; the square term is 2^16 minus it, so 2^f is exact at f = 0
+/// and f = 1. 43274 minimises the worst relative error over every f: 0.269%
+/// (`scripts/l6_c1.py`'s search in the run's materials).
+pub const EXP_C1: u64 = 43274;
+
+/// [`exp_q`]'s input for `x` = score − row max: `x * EXP_SCALE` to nearest even, saturating, so a
+/// masked score of −3e38 gives i32::MIN.
+#[inline]
+pub fn exp_q_in(x: f32) -> i32 {
+    (x * EXP_SCALE).round_ties_even() as i32
+}
+
+/// W-L6a's integer base-2 exponential (docs/WARP_GEARBOX.md, level 6) as f32 bits: 2^(n / 2^16).
+/// The whole part is the exponent field; the fraction f (Q16) the mantissa,
+/// f·(C1 + (2^16 − C1)·f / 2^16) / 2^16 in integers. 0 below 2^−126. The card's `exp_q` is this,
+/// bit for bit.
+#[inline]
+pub fn exp_q_bits(n: i32) -> u32 {
+    let i = n >> EXP_FRAC;
+    if i < -126 {
+        return 0;
+    }
+    let i = i.min(127);
+    let f = (n & 0xffff) as u64;
+    let m = (f * (EXP_C1 + (((65536 - EXP_C1) * f) >> 16))) >> 16;
+    (((i + 127) as u32) << 23) | ((m as u32) << 7)
+}
+
+/// [`exp_q_bits`] as the f32 it is. n = 0 (the row's maximum) is exactly 1.0.
+#[inline]
+pub fn exp_q(n: i32) -> f32 {
+    f32::from_bits(exp_q_bits(n))
+}
+
+/// [`exp_q`] over a row.
+pub fn exp_q_row(n: &[i32], out: &mut [f32]) {
+    for (o, &v) in out.iter_mut().zip(n) {
+        *o = exp_q(v);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W-L6a: within 0.27% of 2^x everywhere it is not zero, exact at whole powers of two, never
+    /// rising as n falls, and 0 below 2^-126.
+    #[test]
+    fn the_integer_exp2_is_two_to_the_power_within_its_bound_and_exact_at_whole_powers() {
+        assert_eq!(exp_q(0).to_bits(), 1.0f32.to_bits(), "the row maximum is exactly 1");
+        for k in 0..=126 {
+            assert_eq!(exp_q(-(k << 16)), (-(k as f32)).exp2(), "2^-{k}");
+        }
+        let (mut worst, mut prev) = (0f64, f32::INFINITY);
+        for n in (-20 * 65536..=0).rev() {
+            let got = exp_q(n);
+            assert!(got <= prev, "exp_q({n}) = {got} rises past exp_q({}) = {prev}", n + 1);
+            prev = got;
+            worst = worst.max((got as f64 / (n as f64 / 65536.0).exp2() - 1.0).abs());
+        }
+        assert!(worst < 0.0027, "worst relative error {worst}");
+        assert_eq!(exp_q(-126 * 65536 - 1), 0.0);
+        assert_eq!(exp_q(i32::MIN), 0.0);
+        assert_eq!(exp_q_in(-3.0e38), i32::MIN, "a masked score");
+        let x = -1.5f32;
+        assert!((exp_q(exp_q_in(x)) / x.exp() - 1.0).abs() < 0.0027, "e^x through the scale");
+    }
 
     fn xorshift(mut s: u64) -> impl FnMut() -> u64 {
         move || {
@@ -166,6 +370,105 @@ mod tests {
                     assert_eq!(got.to_bits(), want.to_bits(), "head {kvh} position {p} row {row}: {got} against {want}");
                 }
             }
+        }
+    }
+
+    /// `nkv` heads of `total` values of `hd` dims, position after position, and a softmax-shaped row
+    /// of `n` weights over them: positive, summing to 1, one of them far the largest.
+    fn pv_case(rnd: &mut impl FnMut() -> u64, total: usize, hd: usize, nkv: usize, n: usize) -> (Vec<Vec<f32>>, Vec<f32>) {
+        let vf = (0..nkv).map(|_| (0..total * hd).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect()).collect();
+        let mut p: Vec<f32> = (0..n).map(|_| ((rnd() % 1000) as f32 * -0.01).exp()).collect();
+        p[n / 3] = 40.0;
+        let s: f32 = p.iter().sum();
+        p.iter_mut().for_each(|x| *x /= s);
+        (vf, p)
+    }
+
+    /// Level 9's sums, from the definition one position at a time: each value rounded at its
+    /// dimension's scale, each weight by `p_bytes`, the products summed in i64 per run of `PV_FLUSH`
+    /// groups, each run added into f32 in order, then times the step times the scale.
+    fn pv_reference(v: &[f32], total: usize, hd: usize, p: &[f32]) -> Vec<f32> {
+        let mut bytes = Vec::new();
+        let sp = p_bytes(p, &mut bytes);
+        (0..hd)
+            .map(|d| {
+                let s = (0..total).fold(0f32, |m, t| m.max(v[t * hd + d].abs())) / 127.0;
+                let id = if s > 0.0 { 1.0 / s } else { 0.0 };
+                let mut f = 0f32;
+                for run in (0..p.len()).collect::<Vec<_>>().chunks(PV_FLUSH * PV_GROUP) {
+                    let sum: i64 = run.iter().map(|&t| bytes[t] as i64 * (v[t * hd + d] * id).round_ties_even() as i8 as i64).sum();
+                    f += sum as f32;
+                }
+                f * (sp * s)
+            })
+            .collect()
+    }
+
+    /// Each weighted sum is the exact integer sum of u8 P x i8 V scaled once, bit for bit against the
+    /// definition: every dimension and head, rows ending mid-group and on a group, and a row long
+    /// enough that its sum moves to f32 more than once.
+    #[test]
+    fn each_level_nine_sum_is_the_exact_integer_sum_of_u8_p_and_i8_v_scaled_once() {
+        if !crate::quant::Packed8::available() {
+            return println!("SKIPPED: no AVX-VNNI");
+        }
+        let mut rnd = xorshift(0x0015_9a77_5e5e_0009);
+        for (total, hd, nkv, ns) in [(37usize, 128usize, 2usize, vec![37usize, 36, 5, 1]), (2 * PV_FLUSH * PV_GROUP + 9, 16, 1, vec![2 * PV_FLUSH * PV_GROUP + 9, PV_FLUSH * PV_GROUP])] {
+            for &n in &ns {
+                let (vf, p) = pv_case(&mut rnd, total, hd, nkv, n);
+                let parts: Vec<&[f32]> = vf.iter().map(|v| v.as_slice()).collect();
+                let vals = ValsQ8::of(&parts, total, hd);
+                let mut bytes = Vec::new();
+                for (kvh, v) in vf.iter().enumerate() {
+                    let mut got = vec![f32::NAN; hd];
+                    vals.sums(kvh, &p, &mut got, &mut bytes);
+                    let want = pv_reference(v, total, hd, &p);
+                    let at = got.iter().zip(&want).position(|(a, b)| a.to_bits() != b.to_bits());
+                    assert!(at.is_none(), "{total} positions, row of {n}, head {kvh}: first differs at dim {at:?}");
+                }
+            }
+        }
+    }
+
+    /// The dither keeps a row's tail: weights each under half a step, which rounding to nearest would
+    /// all make 0, keep their summed mass within 2% (each is rounded to 0 or 1 step, by position).
+    #[test]
+    fn the_dither_keeps_the_mass_of_weights_under_half_a_step() {
+        let n = 4000;
+        let mut p = vec![0.3 / 255.0; n];
+        p[0] = 1.0;
+        let mut bytes = Vec::new();
+        let sp = p_bytes(&p, &mut bytes);
+        assert_eq!(bytes[0], 255, "the largest weight is the top step");
+        assert!((255.0 * sp - 1.0).abs() <= f32::EPSILON, "the top step reads back as {} for the largest weight 1", 255.0 * sp);
+        let kept: f32 = bytes[1..n].iter().map(|&b| b as f32 * sp).sum();
+        let had: f32 = p[1..].iter().sum();
+        assert!((kept - had).abs() < 0.02 * had, "the tail kept {kept} of {had}");
+        let nearest = p[1..].iter().filter(|&&x| (x / sp).round() > 0.0).count();
+        assert_eq!(nearest, 0, "rounding to nearest would have kept none of it");
+    }
+
+    /// Against the f32 sum, each level-9 sum is off by no more than its rounding allows: per position
+    /// a step of P times |v| (the dither's floor) plus the weight times half a step of v.
+    #[test]
+    fn a_level_nine_sum_is_the_f32_sum_within_its_roundings() {
+        if !crate::quant::Packed8::available() {
+            return println!("SKIPPED: no AVX-VNNI");
+        }
+        let mut rnd = xorshift(0x0015_9b0d_0000_0009);
+        let (total, hd) = (300usize, 128usize);
+        let (vf, p) = pv_case(&mut rnd, total, hd, 1, total);
+        let vals = ValsQ8::of(&[vf[0].as_slice()], total, hd);
+        let (mut got, mut bytes) = (vec![0f32; hd], Vec::new());
+        vals.sums(0, &p, &mut got, &mut bytes);
+        let sp = p.iter().fold(0f32, |m, &x| m.max(x)) / 255.0;
+        for d in 0..hd {
+            let v = |t: usize| vf[0][t * hd + d];
+            let sv = (0..total).fold(0f32, |m, t| m.max(v(t).abs())) / 127.0;
+            let exact: f64 = (0..total).map(|t| p[t] as f64 * v(t) as f64).sum();
+            let bound: f64 = (0..total).map(|t| sp as f64 * v(t).abs() as f64 + p[t] as f64 * sv as f64 / 2.0).sum::<f64>() * 1.001;
+            let err = (got[d] as f64 - exact).abs();
+            assert!(err <= bound, "dim {d}: {} against {exact}, off {err}, bound {bound}", got[d]);
         }
     }
 

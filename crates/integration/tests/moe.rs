@@ -302,6 +302,25 @@ fn a_person_keeps_the_expert_counts_where_they_choose_or_nowhere() {
     assert_eq!(none_text, chosen_text, "the counts file changed the text");
 }
 
+/// Why a `--cold` run was refused, taken from lemur-trace's own refusal line, when that is the reason
+/// it failed; None for a run that succeeded or failed for anything else.
+fn cold_refused(succeeded: bool, stderr: &str) -> Option<String> {
+    const REFUSAL: &str = "cold start FAILED: ";
+    if succeeded {
+        return None;
+    }
+    stderr.lines().find_map(|l| l.split_once(REFUSAL).map(|(_, why)| why.trim().to_owned()))
+}
+
+#[test]
+fn a_cold_start_refused_by_a_busy_page_cache_is_a_skip_and_nothing_else_is() {
+    let refused = "lemur-trace: cold start FAILED: 99.0% of the model file is still in the page cache after eviction — another process maps it. Stop it, or run without --cold\n";
+    let why = cold_refused(false, refused).expect("the refusal is a skip");
+    assert!(why.starts_with("99.0% of the model file is still in the page cache"), "{why}");
+    assert_eq!(cold_refused(true, refused), None, "a run that succeeded is not skipped");
+    assert_eq!(cold_refused(false, "Error: CUDA_ERROR_OUT_OF_MEMORY\n"), None, "another failure is not skipped");
+}
+
 #[test]
 fn a_person_runs_a_moe_qwen_and_reads_which_experts_it_needed() {
     let _file = exclusive();
@@ -319,6 +338,12 @@ fn a_person_runs_a_moe_qwen_and_reads_which_experts_it_needed() {
     )
     .wait();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // Another process holding the model mapped keeps it in the page cache, so --cold refuses: the
+    // machine cannot give a cold start now, which says nothing about lemur. Any other failure fails.
+    if let Some(why) = cold_refused(out.status.success(), &stderr) {
+        let _ = std::fs::remove_file(&out_file);
+        return println!("SKIPPED — --cold refused: {why}");
+    }
     assert!(out.status.success(), "lemur exited {:?}\n{stderr}", out.status);
     assert!(stdout.contains("Paris"), "no Paris in the answer: {stdout:?}");
     assert!(stderr.contains("experts"), "no experts line in the report:\n{stderr}");
@@ -605,4 +630,37 @@ fn plain_prompt_read(prompt: &str, counts: &str, tokens: usize, tag: &str) -> (s
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
     let _ = std::fs::remove_file(&out_file);
     (v, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Warp level 5 (`int4`, G05): a person asks for it by name and the 30B's experts run in 4 bits,
+/// streamed onto the card from the `.warp` sidecar beside the model and kept there: the run says so
+/// on its start line, runs no expert on the CPU, and the answer still reads as an answer. Its loss
+/// against level 4 is the rail's to measure, not this story's.
+#[test]
+fn a_person_asks_for_warp_int4_and_the_experts_run_in_4_bits_from_the_sidecar() {
+    let _file = exclusive();
+    let path = match model(MODEL_FILE) {
+        Ok(p) => p,
+        Err(skip) => return println!("{skip}"),
+    };
+    let gpu_present = Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false);
+    if !gpu_present {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    // A run builds a missing sidecar; a story does not write 16 GB beside someone's model.
+    if !path.with_extension("warp").exists() {
+        return println!("SKIPPED — no .warp sidecar beside {}: `lemur warp-pack qwen3-30b-a3b` makes one", path.display());
+    }
+    let _fresh = Fresh::new();
+    let (_, text, err) = warm_err(&["--vram", "48", "--warp-speed=int4"], 24, "int4");
+    assert!(err.contains("lemur: warp_level=5"), "level 5 is the level in force:\n{err}");
+    let said = err.lines().find(|l| l.contains("4-bit experts")).unwrap_or_else(|| panic!("no line names the 4-bit experts:\n{err}"));
+    assert!(said.contains(".warp"), "the start line names the sidecar the experts come from: {said}");
+    let c = cache_line(&err);
+    assert_eq!(c.on_cpu, 0, "every expert runs on the card in 4 bits, none on the CPU:\n{err}");
+    assert!(c.copied_in > 0, "the experts a prompt chooses are streamed in:\n{err}");
+    let lower = text.to_lowercase();
+    let named = ["red", "blue", "yellow", "green"].iter().filter(|c| lower.contains(*c)).count();
+    assert!(named >= 2, "the answer names primary colours: {text:?}");
+    println!("int4 — {} chosen, {} copied in ({} MiB), 0 on the CPU: {text:?}", c.chosen, c.copied_in, c.copied_mib);
 }

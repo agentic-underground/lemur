@@ -74,7 +74,7 @@ pub fn skip(net: &Qwen3) -> Option<String> {
 }
 
 /// Matrix `m`'s rows, each turned by `hadamard` and rounded to Q4_0.
-fn rotate_and_round(m: &Mat, file: &[u8]) -> Vec<u8> {
+pub(crate) fn rotate_and_round(m: &Mat, file: &[u8]) -> Vec<u8> {
     let (be, bb) = m.dtype.block();
     let row_bytes = m.cols / be * bb;
     let rows: Vec<Vec<u8>> = (0..m.rows)
@@ -163,6 +163,44 @@ impl<'a> ProjQ4H<'a> {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
+}
+
+/// G23's activations: `x` (already turned by `hadamard`) rounded to int4, a scale `amax / 7` a block of
+/// 32, each value its nearest step (ties to even) clamped to [-8, 7]. The card's `quant_q4h` rounds
+/// to these bits.
+pub fn round_act(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
+    let (mut q, mut d) = (Vec::with_capacity(x.len()), Vec::with_capacity(x.len() / 32));
+    for b in x.chunks_exact(32) {
+        let amax = b.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let s = amax / 7.0;
+        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+        q.extend(b.iter().map(|v| ((v * inv).round_ties_even() as i32).clamp(-8, 7) as i8));
+        d.push(s);
+    }
+    (q, d)
+}
+
+/// Signed 4-bit values two a byte in `mma`'s order: value 2j in the low nibble of byte j, 2j + 1 in
+/// the high one, each in two's complement.
+pub fn pack_s4(q: &[i8]) -> Vec<u8> {
+    q.chunks_exact(2).map(|p| (p[0] as u8 & 15) | ((p[1] as u8 & 15) << 4)).collect()
+}
+
+/// A rotated matrix as the card's `q4h_mma_gemm` and `q4h_matvec` read it: every row's weights as signed 4-bit values
+/// in `pack_s4`'s order (Q4_0's `q - 8`), rows one after another, then every block's f16 scale in
+/// the same order.
+pub fn card_rows(m: &RotatedQ4) -> Vec<u8> {
+    let nblk = m.rows * m.cols / 32;
+    let mut out = Vec::with_capacity(nblk * 18);
+    let mut scales = Vec::with_capacity(nblk * 2);
+    for b in m.bytes.chunks_exact(crate::q4::BLOCK_BYTES) {
+        scales.extend_from_slice(&b[..2]);
+        // Q4_0 holds value j in the low nibble of byte j and 16 + j in the high one, offset by 8.
+        let q: Vec<i8> = (0..32).map(|j| if j < 16 { (b[2 + j] & 15) as i8 - 8 } else { (b[2 + j - 16] >> 4) as i8 - 8 }).collect();
+        out.extend(pack_s4(&q));
+    }
+    out.extend(scales);
+    out
 }
 
 #[cfg(test)]

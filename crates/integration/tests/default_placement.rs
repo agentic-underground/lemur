@@ -129,6 +129,10 @@ fn short_answers(lengths: &[u32], check_walls: bool) {
         Ok(p) => p,
         Err(skip) => return println!("{skip}"),
     };
+    // Every judgement below is a rate or a wall, and a busy box spreads both past the bars.
+    if !story::quiet(&format!("a short answer's rate, plain against 8 GiB of experts, at {lengths:?} tokens")) {
+        return;
+    }
     if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }

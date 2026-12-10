@@ -6,6 +6,7 @@
 pub mod gguf;
 pub mod gpu;
 pub mod attn8;
+pub mod clip;
 pub mod head_sketch;
 pub mod layer_drop;
 pub mod lda;
@@ -14,6 +15,7 @@ pub mod reap;
 pub mod teal;
 pub mod q4;
 pub mod q4h;
+pub mod q4_stream;
 pub mod quant;
 pub mod qwen3;
 pub mod threads;
@@ -53,8 +55,30 @@ pub struct Model {
     packs: std::sync::OnceLock<Option<qwen3::CpuPacks>>,
     /// Greedy generation drafts by prompt lookup and verifies on the card (`set_speculate`); off.
     speculate: bool,
+    /// The experts a token runs in each MoE layer under warp (`warp_route`), where fewer than its own.
+    routed: Option<usize>,
+    /// The card's experts run in 4 bits from the sidecar (`warp_experts`): warp level 5.
+    q4: bool,
+    /// MoE layers pruned by the sidecar's keep-lists (`warp_prune`, REAP): warp level 7.
+    pruned: usize,
+    /// The sidecar's TEAL thresholds (`warp_prune`), which `pack_for_cpu` makes decode use: level 7.
+    teal: Option<teal::Teal>,
     /// A smaller model drafting for this one (`set_draft`), in place of prompt lookup.
     draft: Option<Box<Model>>,
+}
+
+/// What `Model::warp_prune` did: G24 at --warp level 7.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// MoE layers that route among their kept experts alone, and how many of how many experts
+    /// the first of them keeps.
+    pub layers: usize,
+    pub kept: usize,
+    pub experts: usize,
+    /// Whether decode on the CPU takes TEAL's thresholds (a dense model whose sidecar has them).
+    pub teal: bool,
+    /// What a sidecar lacked, for the run to say: the sections `warp-pack --calib` writes.
+    pub missing: Vec<&'static str>,
 }
 
 /// How many prompt tokens a run reads at once unless told otherwise.
@@ -71,7 +95,17 @@ pub const MOE_PROMPT_CHUNK: usize = 1024;
 pub const DENSE_PROMPT_CHUNK: usize = 1024;
 
 /// The highest warp level built (`Model::warp`); levels run 1 to 10 and the rest are refused.
-pub const WARP_BUILT: u8 = 3;
+pub const WARP_BUILT: u8 = 8;
+
+/// Whether warp level `level` is built: 1 to `WARP_BUILT`.
+pub fn warp_is_built(level: u8) -> bool {
+    (1..=WARP_BUILT).contains(&level)
+}
+
+/// The error for a level that is not built.
+fn not_built(level: u8) -> String {
+    format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}")
+}
 
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
@@ -102,6 +136,10 @@ impl Model {
             prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
             packs: std::sync::OnceLock::new(),
             speculate: false,
+            routed: None,
+            q4: false,
+            pruned: 0,
+            teal: None,
             draft: None,
         })
     }
@@ -133,7 +171,9 @@ impl Model {
         let packs = self.packs.get_or_init(|| {
             let page = page_size();
             // Each matrix's pages go as soon as it is packed, so the peak holds one matrix twice, not all.
-            self.net.pack_for_cpu_releasing(&self.map, &mut |off, len| {
+            // From level 7 decode takes TEAL's thresholds (`warp_prune` read them).
+            let teal = self.teal.clone().filter(|_| qwen3::cpu_warp_level() >= 7);
+            self.net.pack_for_cpu_releasing(&self.map, teal, &mut |off, len| {
                 // inward, so a neighbouring tensor's pages are left alone
                 let (start, end) = (off.div_ceil(page) * page, (off + len) / page * page);
                 if end > start {
@@ -252,6 +292,12 @@ impl Model {
         self.pin_experts = on;
     }
 
+    /// TEAL's count so far (G24, warp level 7): decode's matrix input entries zeroed, and seen. None
+    /// where the packing holds no TEAL.
+    pub fn teal_stats(&self) -> Option<(u64, u64)> {
+        self.packs.get().and_then(Option::as_ref).and_then(qwen3::CpuPacks::teal_stats)
+    }
+
     /// What the VRAM expert cache did with this run's choices; None without an expert budget.
     pub fn expert_stats(&self) -> Option<gpu::ExpertStats> {
         self.gpu.as_ref().filter(|_| self.expert_budget > 0).map(gpu::Gpu::expert_stats)
@@ -344,8 +390,8 @@ impl Model {
 
     /// Whether greedy generation speculates: with the whole model on a card, each step drafts the
     /// tokens that followed the context's last n-gram where it occurred before, and verifies them in
-    /// one pass. Off by default: the verify's rows can pick a different token than one token at a
-    /// time does, so it CAN CHANGE THE TEXT (the CLI turns it on only under --warp-speed).
+    /// one pass, which leaves the bits one token at a time leaves, so the text is the same. Off by
+    /// default here; the CLI turns it on unless --no-speculate.
     pub fn set_speculate(&mut self, on: bool) {
         self.speculate = on;
     }
@@ -356,16 +402,161 @@ impl Model {
     /// A level not built is an error. The CPU's part
     /// (`qwen3::set_cpu_warp`, process-wide) follows `cpu_side`: with a card, the level only when the
     /// card took it; with none, from level 1 the prompt's warp softmax and from level 2 its G10 rows (one scale a weight row and one
-    /// a token), made by `pack_for_cpu`, so call this before it. On the card level 2 is level 1, and level 3 adds int8 attention scores
+    /// a token), made by `pack_for_cpu`, so call this before it; from level 6 the prompt's softmax is the integer base-2
+    /// exponential (`attn8::exp_q`, G15 W-L6a), on the card's int8 attention and the CPU's alike. On the card level 2 is level 1, and level 3 adds int8 attention scores
     /// where the prompt attends on tensor cores (an f16 cache, heads of 128: `gpu::Gpu::warp`).
     pub fn warp(&mut self, level: u8) -> Result<bool, String> {
-        if level == 0 || level > WARP_BUILT {
-            return Err(format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}"));
+        if !warp_is_built(level) {
+            return Err(not_built(level));
         }
         // Whether it took is what `warp_level` reports, so run's "is on" and its warp_level field
         // never disagree: with no card the CPU side is set from level 1, but it engages only where every
         // layer runs on the CPU, and G10's rows only where the CPU packs a dense model.
         warp_on(self.gpu.as_mut(), level).map(|_| self.warp_level() > 0)
+    }
+
+    /// G19's level-4 half, after `warp` took on the card: from `level` 4 every residual add and norm
+    /// that feeds the prompt's int8 tokens rounds them in the same pass, at the static scale the
+    /// model's `.warp` sidecar holds for that layer and site (`clip`, written by `warp-pack --calib`),
+    /// instead of a second pass finding each token's maximum (`gpu::Gpu::static_scales`). A token past
+    /// its clip saturates. How many norms took a scale (0 with no `act.clip` section); None below
+    /// level 4 and with no card, where the gear does not apply.
+    pub fn warp_clip(&mut self, level: u8) -> Result<Option<usize>, String> {
+        if level < 4 || self.gpu.is_none() {
+            return Ok(None);
+        }
+        let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
+        let Some(clip) = clip::Clip::read(&side)? else { return Ok(Some(0)) };
+        Ok(self.gpu.as_mut().map(|g| g.static_scales(|li, site| clip.scale(li, site))))
+    }
+
+    /// G23, warp level 8, after `warp` took on the card: each layer's q, k, v, o, and a dense layer's
+    /// gate and up, multiply as the rotated 4-bit rows the model's `.warp` sidecar holds (`proj.q4h`,
+    /// written by `warp-pack`): a prompt chunk against 4-bit tokens on int4 tensor cores (W4A4), decode
+    /// and a chunk below GEMM_MIN one f32 token at a time (W4A16), via `gpu::Gpu::rotated_from`; a
+    /// feed-forward's down stays int8. How many matrices took
+    /// their rows (0 with no `proj.q4h` section); None below level 8 and with no card.
+    pub fn warp_rotated(&mut self, level: u8) -> Result<Option<usize>, String> {
+        if level < 8 || self.gpu.is_none() {
+            return Ok(None);
+        }
+        let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
+        let Some(p) = q4h::ProjQ4H::read(&side)? else { return Ok(Some(0)) };
+        self.gpu.as_mut().map(|g| g.rotated_from(&p)).transpose()
+    }
+
+    /// G09, warp's top-k gear: from `level` 4 every MoE layer runs three quarters of its experts a
+    /// token (the 30B: 6 of 8), their weights renormalised (`qwen3::Qwen3::warp_k`), on the card and
+    /// the CPU alike, which CHANGES THE TEXT. Call before placing the model, which sizes its buffers
+    /// by it, and once. A level not built is refused; a dense model, or one with too few experts to
+    /// run fewer, is unchanged. Each layer that runs fewer takes the LDA correction fitted for its k
+    /// from the model's `.warp` sidecar, where `warp-pack --calib` wrote one (`lda`). The experts a
+    /// token runs from now on, and how many layers took a correction.
+    pub fn warp_route(&mut self, level: u8) -> Result<Option<(usize, usize)>, String> {
+        if !warp_is_built(level) {
+            return Err(not_built(level));
+        }
+        let Some(own) = self.net.moe_layers().iter().map(|m| m.used).min() else { return Ok(None) };
+        let k = qwen3::Qwen3::warp_k(level, own);
+        if k >= own {
+            return Ok(None);
+        }
+        self.net.route_k(k)?;
+        self.routed = Some(k);
+        let lda = match self.warp_sidecar()? {
+            Some(side) => lda::Lda::read(&side)?,
+            None => None,
+        };
+        Ok(Some((k, lda.map_or(0, |l| self.net.correct(&l)))))
+    }
+
+    /// G24, warp's pruning gear, which CHANGES THE TEXT: from `level` 7 every MoE layer with a REAP
+    /// keep-list in the model's `.warp` sidecar routes among its kept experts alone, on the card and
+    /// the CPU alike (`qwen3::Qwen3::prune`: call before placing the model), and a dense model's CPU
+    /// decode takes the sidecar's TEAL 25% thresholds (`pack_for_cpu`). Both are written by
+    /// `warp-pack --calib FILE`; what the sidecar lacks is reported, not refused. Once.
+    pub fn warp_prune(&mut self, level: u8) -> Result<Pruned, String> {
+        if !warp_is_built(level) {
+            return Err(not_built(level));
+        }
+        let mut done = Pruned::default();
+        if level < 7 {
+            return Ok(done);
+        }
+        let moe = !self.net.moe_layers().is_empty();
+        let Some(side) = self.warp_sidecar()? else {
+            done.missing.push(if moe { reap::SECTION } else { teal::SECTION });
+            return Ok(done);
+        };
+        if moe {
+            match reap::Keep::read(&side)? {
+                Some(keep) => {
+                    done.layers = self.net.prune(&keep);
+                    self.pruned = done.layers;
+                    if let Some(m) = self.net.moe_layers().into_iter().find(|m| m.dropped.is_some()) {
+                        (done.kept, done.experts) = (m.experts - m.dropped.as_ref().map_or(0, Vec::len), m.experts);
+                    }
+                }
+                None => done.missing.push(reap::SECTION),
+            }
+        } else {
+            match teal::Teal::read(&side)? {
+                Some(t) => {
+                    self.teal = Some(t);
+                    done.teal = true;
+                }
+                None => done.missing.push(teal::SECTION),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Warp level 5's 4-bit experts (G05), which CHANGE THE TEXT (`gpu::Gpu::experts_q4`): call after
+    /// placing the model, with the `.warp` sidecar's `experts.q4_0` section as `src`. Every expert of
+    /// the card's MoE layers is then streamed from it as Q4_0 the first time it is chosen and kept on
+    /// the card. Ok(None) with no MoE layer on a card; Ok(Some(bytes of 4-bit experts)) when it took.
+    pub fn experts_q4(&mut self, src: std::sync::Arc<dyn gpu::Q4Source>) -> Result<Option<u64>, String> {
+        match &self.gpu {
+            Some(g) if g.n_layers() > 0 && !self.net.moe_layers().is_empty() => g.experts_q4(&self.net, src).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Model::experts_q4`] from this model's own `.warp` sidecar ([`Model::warp_sidecar`]): its
+    /// `experts.q4_0` section, mapped for the model's life ([`q4_stream::SidecarExperts`]). Ok(None)
+    /// with no sidecar, a sidecar without that section, or no MoE layer on a card; an error for a
+    /// sidecar of other weights, or one with no record of an expert the card holds.
+    pub fn experts_q4_sidecar(&mut self) -> Result<Option<u64>, String> {
+        let Some(side) = self.warp_sidecar()? else { return Ok(None) };
+        let Some(src) = q4_stream::SidecarExperts::new(side, &self.net)? else { return Ok(None) };
+        self.experts_q4(std::sync::Arc::new(src))
+    }
+
+    /// G05 at its level: from `level` 5 the experts of the card's MoE layers run in 4 bits, streamed
+    /// from this model's `.warp` sidecar ([`Model::experts_q4_sidecar`]) and kept, which CHANGES THE
+    /// TEXT. Call after `cache_experts_in_vram`, whose budget it replaces with every 4-bit expert's
+    /// bytes. A missing sidecar is built first, beside the model, once `building` has been told
+    /// where (`warp_pack`, without calibration text: the 4-bit experts need none). The sidecar's
+    /// path and the 4-bit bytes when it took; Ok(None) below level 5, or with no MoE layer on a card;
+    /// an error, the experts left as they were, where the sidecar cannot serve them.
+    pub fn warp_experts(&mut self, level: u8, building: impl FnOnce(&Path)) -> Result<Option<(PathBuf, u64)>, String> {
+        if !warp_is_built(level) {
+            return Err(not_built(level));
+        }
+        let on_card = self.gpu.as_ref().is_some_and(|g| g.n_layers() > 0);
+        if level < 5 || !on_card || self.net.moe_layers().is_empty() {
+            return Ok(None);
+        }
+        let side = warp_pack::path_for(&self.path);
+        if self.warp_sidecar()?.is_none() {
+            building(&side);
+            self.warp_pack(None, &warp_pack::Inputs::default())?;
+        }
+        let none = || format!("{} has no {} section: `lemur warp-pack` writes it", side.display(), q4::SECTION);
+        let bytes = self.experts_q4_sidecar()?.ok_or_else(none)?;
+        self.expert_budget = bytes;
+        self.q4 = true;
+        Ok(Some((side, bytes)))
     }
 
     /// The warp level in force, on the card and on the experts the CPU runs alike: 0 for the exact
@@ -378,13 +569,21 @@ impl Model {
         let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
         // Every layer on the CPU (`read_prompt`'s cpu_only): the prompt's attention takes the warp
         // softmax from level 1, and G10's rows add level 2 where the packing makes them.
+        // From level 7 the sidecar's TEAL thresholds sparsify decode, where the packing makes its columns.
         let cpu = match qwen3::cpu_warp_level() {
+            l if cpu_only && l >= 7 && self.teal.is_some() && self.net.cpu_teal_engages() => 7,
             l if cpu_only && l >= 3 && quant::Packed8::available() => 3,
             l if cpu_only && l >= 2 && self.net.cpu_rows_engage() => 2,
             l if cpu_only && l >= 1 => 1,
             _ => 0,
         };
-        card.max(cpu)
+        // Fewer experts a token (`warp_route`) is level 4 wherever the experts run.
+        let routed = if self.routed.is_some() { 4 } else { 0 };
+        // The card's experts in 4 bits from the sidecar (`warp_experts`) is level 5.
+        let q4 = if self.q4 { 5 } else { 0 };
+        // A MoE model pruned by its keep-lists (`warp_prune`) is level 7 wherever the experts run.
+        let pruned = if self.pruned > 0 { 7 } else { 0 };
+        card.max(cpu).max(routed).max(q4).max(pruned)
     }
 
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in
