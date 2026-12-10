@@ -418,11 +418,33 @@ __device__ __forceinline__ void kv_st(unsigned short* c, size_t i, float v) {
     c[i] = h;
 }
 
-// One head, hd threads: RMSNorm with w, then NeoX RoPE at pos, written to h and, when `also` is not
-// null, to `also` as well.
+// NeoX RoPE's (cos, sin) for pair i of a head at pos, YaRN's mscale applied (yfs, the frequency scale,
+// is 0 when YaRN is off): the same ramp as qwen3.rs's Yarn::freq.
+__device__ __forceinline__ float2 rope_cs(int pos, int i, int hd, float theta, float yfs, float ylo, float yhi, float yms) {
+    float freq = powf(theta, -((float)(2 * i)) / (float)hd);
+    if (yfs != 0.0f) {
+        float y = ((float)i - ylo) / fmaxf(0.001f, yhi - ylo);
+        float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+        freq = freq * yfs * (1.0f - keep) + freq * keep;
+    }
+    float sn, cs;
+    sincosf((float)pos * freq, &sn, &cs);
+    if (yfs != 0.0f) { sn *= yms; cs *= yms; }
+    return make_float2(cs, sn);
+}
+
+// One block per row of a chunk, hd/2 threads: row y's pairs at position *posp + y, once for every head
+// of every layer to read.
+extern "C" __global__ void rope_table(float2* tab, const int* posp, int hd, float theta,
+                                      float yfs, float ylo, float yhi, float yms) {
+    int half = hd / 2, i = threadIdx.x;
+    if (i < half) tab[blockIdx.x * half + i] = rope_cs(*posp + blockIdx.x, i, hd, theta, yfs, ylo, yhi, yms);
+}
+
+// One head, hd threads: RMSNorm with w, then NeoX RoPE by the row's pairs `cs` (rope_table), written
+// to h and, when `also` is not null, to `also` as well.
 template <typename C>
-__device__ void head_norm_rope(float* h, C* also, const float* w, int hd, int pos, float theta, float eps,
-                               float yfs, float ylo, float yhi, float yms) {
+__device__ void head_norm_rope(float* h, C* also, const float* w, int hd, const float2* cs_sn, float eps) {
     __shared__ float red[32];
     __shared__ float buf[256];
     int i = threadIdx.x;
@@ -433,16 +455,8 @@ __device__ void head_norm_rope(float* h, C* also, const float* w, int hd, int po
     __syncthreads();
     int half = hd / 2;
     if (i < half) {
-        float freq = powf(theta, -((float)(2 * i)) / (float)hd);
-        // YaRN (yfs, the frequency scale, is 0 when off): the same ramp as qwen3.rs's Yarn::freq.
-        if (yfs != 0.0f) {
-            float y = ((float)i - ylo) / fmaxf(0.001f, yhi - ylo);
-            float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
-            freq = freq * yfs * (1.0f - keep) + freq * keep;
-        }
-        float sn, cs;
-        sincosf((float)pos * freq, &sn, &cs);
-        if (yfs != 0.0f) { sn *= yms; cs *= yms; }
+        float2 t = cs_sn[i];
+        float cs = t.x, sn = t.y;
         float x0 = buf[i], x1 = buf[i + half];
         float y0 = x0 * cs - x1 * sn, y1 = x0 * sn + x1 * cs;
         h[i] = y0;
@@ -453,32 +467,31 @@ __device__ void head_norm_rope(float* h, C* also, const float* w, int hd, int po
 
 // One launch per layer, nh + nkv blocks of hd threads: the query heads are normed and rotated in
 // place; each KV head's k is normed and rotated into the cache at *posp, and its v copied beside it.
-// blockIdx.y is a row of a chunk: position *posp + y, its q, k and v the y-th row of each.
+// blockIdx.y is a row of a chunk: position *posp + y, its q, k and v the y-th row of each, its pairs
+// row y of `tab`.
 template <typename C>
 __device__ __forceinline__ void qk_rope_store_t(float* q, float* k, const float* v, const float* qw, const float* kw,
-                                                C* kc, C* vc, int nh, int hd, const int* posp, float theta, float eps,
-                                                float yfs, float ylo, float yhi, float yms) {
+                                                C* kc, C* vc, int nh, int hd, const int* posp, const float2* tab, float eps) {
     int pos = *posp + blockIdx.y;
+    const float2* cs_sn = tab + (size_t)blockIdx.y * (hd / 2);
     int b = blockIdx.x;
     int kvd = (gridDim.x - nh) * hd;
     q += (size_t)blockIdx.y * nh * hd;
     k += (size_t)blockIdx.y * kvd;
     v += (size_t)blockIdx.y * kvd;
-    if (b < nh) { head_norm_rope(q + b * hd, (C*)0, qw, hd, pos, theta, eps, yfs, ylo, yhi, yms); return; }
+    if (b < nh) { head_norm_rope(q + b * hd, (C*)0, qw, hd, cs_sn, eps); return; }
     int kh = b - nh;
     C* kcs = kc + (size_t)pos * kvd + kh * hd;
-    head_norm_rope(k + kh * hd, kcs, kw, hd, pos, theta, eps, yfs, ylo, yhi, yms);
+    head_norm_rope(k + kh * hd, kcs, kw, hd, cs_sn, eps);
     kv_st(vc, (size_t)pos * kvd + kh * hd + threadIdx.x, v[kh * hd + threadIdx.x]);
 }
 extern "C" __global__ void qk_rope_store(float* q, float* k, const float* v, const float* qw, const float* kw,
-                                         float* kc, float* vc, int nh, int hd, const int* posp, float theta, float eps,
-                                         float yfs, float ylo, float yhi, float yms) {
-    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, theta, eps, yfs, ylo, yhi, yms);
+                                         float* kc, float* vc, int nh, int hd, const int* posp, const float2* tab, float eps) {
+    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, tab, eps);
 }
 extern "C" __global__ void qk_rope_store_h(float* q, float* k, const float* v, const float* qw, const float* kw,
-                                           unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, float theta, float eps,
-                                           float yfs, float ylo, float yhi, float yms) {
-    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, theta, eps, yfs, ylo, yhi, yms);
+                                           unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, const float2* tab, float eps) {
+    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, tab, eps);
 }
 
 // Split-K attention. attn_partial: one block per (KV head, run of positions) serves every query head
@@ -1719,6 +1732,7 @@ struct Kernels {
     argmax_part: CudaFunction,
     argmax_final: CudaFunction,
     qk_rope_store: CudaFunction,
+    rope_table: CudaFunction,
     attn_partial: CudaFunction,
     attn_rows: CudaFunction,
     attn_flash: CudaFunction,
@@ -2094,6 +2108,8 @@ struct State {
     kv16: bool,
     /// The position being computed, for the kernels to read.
     pos: CudaSlice<i32>,
+    /// Its RoPE (cos, sin) pairs: head_dim floats.
+    rope: CudaSlice<f32>,
     /// The greedy next token, picked from the logits on the device, and the per-block bests it is
     /// picked from.
     next: CudaSlice<i32>,
@@ -2194,6 +2210,8 @@ pub struct ChunkFloats {
     /// Bytes of activations rounded to int8 for the tensor-core GEMM, the widest a matmul reads;
     /// their scales are a float per 32.
     pub q8: usize,
+    /// Every row's RoPE (cos, sin) pairs: head_dim floats a row.
+    pub rope: usize,
     /// Rows attended at once, whether the attention runs in slices, and whether it is flash-tiled.
     pub slice: usize,
     pub tiled: bool,
@@ -2219,6 +2237,7 @@ impl ChunkFloats {
             scores: moe_rows * experts + 1,
             moe: moe_rows * c.d_model + 1,
             q8: b * c.d_model.max(qd).max(c.d_ff),
+            rope: b * hd,
             slice,
             tiled,
             flash,
@@ -2227,7 +2246,7 @@ impl ChunkFloats {
 
     /// Bytes of every buffer together.
     pub fn bytes(&self) -> usize {
-        4 * (2 * self.h + 2 * self.q + 2 * self.kv + 2 * self.ff + self.part + self.scores + 3 * self.moe) + self.q8 + 4 * (self.q8 / 32)
+        4 * (2 * self.h + 2 * self.q + 2 * self.kv + 2 * self.ff + self.part + self.scores + 3 * self.moe + self.rope) + self.q8 + 4 * (self.q8 / 32)
     }
 }
 
@@ -2409,6 +2428,7 @@ impl Gpu {
             argmax_part: k("argmax_part")?,
             argmax_final: k("argmax_final")?,
             qk_rope_store: k("qk_rope_store")?,
+            rope_table: k("rope_table")?,
             attn_partial: k("attn_partial")?,
             attn_rows: k("attn_rows")?,
             attn_flash: k("attn_flash")?,
@@ -2616,6 +2636,7 @@ impl Gpu {
             vc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
             kv16,
             pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
+            rope: z(c.head_dim)?,
             next: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
             am_v: z(AM_BLOCKS as usize)?,
             am_i: self.stream.alloc_zeros::<i32>(AM_BLOCKS as usize).map_err(e("alloc activations"))?,
@@ -2624,6 +2645,18 @@ impl Gpu {
         };
         *self.state.lock().unwrap() = Some(st);
         Ok(())
+    }
+
+    /// Queue `rows` rows of RoPE pairs into `tab`: row y's at position *posp + y, head_dim floats a row.
+    fn rope_table(&self, tab: &mut CudaSlice<f32>, posp: &CudaSlice<i32>, rows: u32) -> Result<(), String> {
+        let c = &self.cfg;
+        let (hd, yarn) = (c.head_dim as i32, yarn_args(c.yarn.as_ref()));
+        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: ((c.head_dim / 2) as u32, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(&self.f.rope_table);
+        l.arg(tab).arg(posp).arg(&hd).arg(&c.rope_theta).arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
+        // SAFETY: tab holds rows * head_dim floats (ChunkFloats::rope, or State::rope for one row);
+        // posp holds one int.
+        unsafe { l.launch(cfg) }.map_err(e("rope_table")).map(|_| ())
     }
 
     fn matvec(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>) -> Result<(), String> {
@@ -3004,8 +3037,9 @@ impl Gpu {
         let (mut sc, mut moe, mut hg, mut ey) = (z(n.scores)?, z(n.moe)?, z(n.moe)?, z(n.moe)?);
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
-        let yarn = yarn_args(c.yarn.as_ref());
         let rows = b as u32;
+        let mut rope = z(n.rope)?;
+        self.rope_table(&mut rope, &st.pos, rows)?;
         let f = &self.f;
         let (store_f, flash_f, rows_f, partial_f) = if st.kv16 {
             (&f.qk_rope_store_h, &f.attn_flash_h, &f.attn_rows_h, &f.attn_partial_h)
@@ -3034,8 +3068,7 @@ impl Gpu {
                 let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(store_f);
                 l2.arg(&mut q).arg(&mut k).arg(&v).arg(&l.q_norm).arg(&l.k_norm).arg(&mut kc[li]).arg(&mut vc[li]);
-                l2.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
-                l2.arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
+                l2.arg(&nh).arg(&hd).arg(&*p).arg(&rope).arg(&c.eps);
                 // SAFETY: q holds b*nh*hd floats, k and v b*kvd, each norm hd; the caches hold cap*kvd
                 // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
@@ -3543,11 +3576,11 @@ impl Gpu {
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let runs = att_runs(st.cap) as i32;
         let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, &self.f.attn_partial_h) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, next, am_v, am_i, .. } = st;
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, rope, next, am_v, am_i, .. } = st;
         let (mut hv, mut sv, mut ev) = (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model]);
         let mut cache = self.cache.lock().unwrap();
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
-        let yarn = yarn_args(c.yarn.as_ref());
+        self.rope_table(rope, p, 1)?;
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
         // Each residual add is folded into the norm after it; the first layer's norm has none before it.
         if let Some(l0) = self.layers.first() {
@@ -3560,8 +3593,7 @@ impl Gpu {
                 let (kcl, vcl) = (&mut kc[li], &mut vc[li]);
                 let mut b = self.stream.launch_builder(store_f);
                 b.arg(&mut *q).arg(&mut *k).arg(&*v).arg(&l.q_norm).arg(&l.k_norm).arg(kcl).arg(vcl);
-                b.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
-                b.arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
+                b.arg(&nh).arg(&hd).arg(&*p).arg(&*rope).arg(&c.eps);
                 // SAFETY: q holds nh*hd floats, k and v nkv*hd = kvd, each norm hd; the caches hold
                 // cap*kvd values and the position is below cap; hd ≤ 256 was checked at placement.
                 unsafe { b.launch(cfg) }.map_err(e("qk_rope_store"))?;
