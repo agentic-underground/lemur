@@ -44,7 +44,7 @@ Those rows are the work list. [bench](docs/bench.md) has every run behind every 
 ## Features
 
 - **Runs models bigger than your card.** Layers, the output head and the hottest experts go in VRAM. The rest stays in RAM, or on the SSD. You choose, or lemur measures and chooses.
-- **STRICT by default.** Every optimisation in the default mode leaves the text identical. Not close. Identical. One known exception, on Qwen3-30B-A3B, is listed under [known issues](#strict-the-guarantee), with the flag that avoids it.
+- **STRICT by default.** Every optimisation in the default mode leaves the text identical. Not close. Identical.
 - **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 and 8 are built but held until they pass the sense rail. More speed, slightly different wording, and a rail that checks each level before it ships.
 - **It shows its working.** `--trace` reports speed, VRAM, RAM residency and SSD reads, taken from the driver and the kernel rather than from lemur's own bookkeeping.
 - **It tunes itself.** `lemur tune` times real placements on your machine and keeps the best.
@@ -109,7 +109,7 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 **Known issues:**
 
 - On Qwen3-30B-A3B, a prompt read in chunks can answer slightly differently from the same prompt read one token at a time: a chunk's sums run in a different order, so at a near-tie the next word can differ. This is by design.
-- On Qwen3-30B-A3B, a plain run drafts a few tokens ahead and checks them in one pass, and on some prompts that changes the text from what one token at a time would say. `--no-speculate` keeps it exact. A fix is in progress. Measured on the previous release, on a 231-character test prompt: the text differs at its 309th byte, three runs in three, and with `--no-speculate` it is identical to one token at a time, three runs in three.
+- On Qwen3-30B-A3B, a plain run drafts a few tokens ahead and checks them in one pass, and on some prompts that changed the text from what one token at a time would say. **Fixed:** the check now attends exactly as decode does, and a drafting run's text matches `--no-speculate` on all 31 text-check prompts.
 - On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk could run out of card memory, and the run stopped with `CUDA_ERROR_OUT_OF_MEMORY`. **Fixed:** a card that runs out of expert room now frees 256 MiB for the chunk's own buffers, so the run goes on.
 
 ### WARP_SPEED: the gearbox

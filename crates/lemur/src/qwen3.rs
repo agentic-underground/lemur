@@ -4049,10 +4049,16 @@ pub(crate) mod tests {
         // G21 STRICT: a verify of k rows (below GEMM_MIN) is k one-row steps to the bit, with the
         // experts on the card and on the CPU, so speculation keeps the default's text exactly. The
         // tokens are the same AND every key, value and the last logits are the same bits: a verify
-        // that summed in another order would move the cache long before it moved a token.
-        for (shape, budget) in [("experts on the card", u64::MAX / 2), ("experts on the CPU", 0)] {
+        // that summed in another order would move the cache long before it moved a token. Heads 32
+        // wide and 128 wide: the card reads a 128-wide head's chunk in flash tiles.
+        for (shape, budget, hd) in [
+            ("experts on the card, heads of 32", u64::MAX / 2, 32),
+            ("experts on the CPU, heads of 32", 0, 32),
+            ("experts on the card, heads of 128", u64::MAX / 2, 128),
+            ("experts on the CPU, heads of 128", 0, 128),
+        ] {
             let mut rnd = xorshift(0x5bec_57c7_0000_0021);
-            let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 4, 128, 256);
+            let (net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, hd);
             let motif: Vec<u32> = (0..7).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
             let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
             let mut runs = Vec::new();

@@ -3576,11 +3576,17 @@ pub struct ChunkFloats {
 
 impl ChunkFloats {
     pub fn of(c: &Config, experts: usize, used: usize, b: usize, cap: usize) -> ChunkFloats {
+        Self::of_rows(c, experts, used, b, cap, true)
+    }
+
+    /// `of`, for a chunk that may (`flash_ok`) or may not attend in flash tiles. A verify may not: its
+    /// rows keep decode's bits, so it attends in attn_partial's arithmetic at every head width.
+    pub fn of_rows(c: &Config, experts: usize, used: usize, b: usize, cap: usize, flash_ok: bool) -> ChunkFloats {
         let (qd, kvd, hd) = (c.n_head * c.head_dim, c.n_kv * c.head_dim, c.head_dim);
         let tiled = hd <= 128 && hd % 4 == 0;
         // A prompt is held to decode's text, not its bits: with 128-wide heads its attention runs in
         // tiles of 64 positions with a running max, written straight to att.
-        let flash = hd == 128;
+        let flash = flash_ok && hd == 128;
         // The tiled attention runs ATT_SLICE rows at a time, each slice's runs in one part buffer.
         let slice = if tiled { ATT_SLICE.min(b) } else { b };
         let moe_rows = if experts > 0 { b } else { 0 };
@@ -4761,7 +4767,8 @@ impl Gpu {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
         let runs = att_runs(st.cap) as i32;
-        let n = ChunkFloats::of(c, self.experts, net.moe_layers().first().map_or(0, |m| m.used), b, st.cap);
+        // A verify (`every`) attends as decode does, never in flash tiles: its tokens are decode's.
+        let n = ChunkFloats::of_rows(c, self.experts, net.moe_layers().first().map_or(0, |m| m.used), b, st.cap, !every);
         let (slice, tiled, flash) = (n.slice, n.tiled, n.flash);
         let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
         let mut x = match rows {
