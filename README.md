@@ -48,7 +48,7 @@ Those rows are the work list. [bench](docs/bench.md) has every run behind every 
 - **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 and 8 are built but held until they pass the sense rail. More speed, slightly different wording, and a rail that checks each level before it ships.
 - **It shows its working.** `--trace` reports speed, VRAM, RAM residency and SSD reads, taken from the driver and the kernel rather than from lemur's own bookkeeping.
 - **It tunes itself.** `lemur tune` times real placements on your machine and keeps the best.
-- **It scores text.** `lemur score` gives the log-probability of any text, token by token.
+- **It scores text.** `lemur score` gives the log-probability of any text, token by token, and how far the model's first choice leads its second at each position.
 - **Long documents.** Prompts from a file, contexts up to 131,072 tokens.
 
 ## How lemur is fast
@@ -130,7 +130,7 @@ Levels 3 to 6 pass the sense rail on Qwen3-0.6B on the card, measured with this 
 | 5 | 99.46% | +0.51% (+0.77%, bar +4.00%) | 40 of 40 | 0 of 69 |
 | 6 | 99.57% | +0.57% (+0.85%, bar +6.00%) | 40 of 40 | 0 of 69 |
 
-Levels 4 and 5 add nothing on a dense model: on Qwen3-0.6B their text is byte-identical to level 3's on 69 of 69 prompts. On the CPU, level 3 misses the rail by one prompt, where STRICT's own first word is a near-tie (0.2 to 0.3 nats) that any lossy level can flip; whether that should count against a level is an open question. Level 6 on the CPU, and levels 3 to 6 on Qwen3-30B-A3B, have not been measured.
+Levels 4 and 5 add nothing on a dense model: on Qwen3-0.6B their text is byte-identical to level 3's on 69 of 69 prompts. On the CPU, level 3 misses the rail by one prompt, where STRICT's own first word is a near-tie (0.2 to 0.3 nats) that any lossy level can flip. The rail now excuses a degenerate answer in that case only: where the level's text forks from STRICT's at the first token, and STRICT's own first choice leads its second by under 0.5 nats. Every excused prompt is named, with its margin, on the verdict line. Level 3 on the CPU has not been judged again under that rule. Level 6 on the CPU, and levels 3 to 6 on Qwen3-30B-A3B, have not been measured.
 
 **Levels 7 and 8 are held.** They are built and reachable with `--warp-speed`, but they have not passed the sense rail.
 

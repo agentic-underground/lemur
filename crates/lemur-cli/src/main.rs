@@ -733,6 +733,7 @@ fn score(a: &RunArgs, place: tune::Placement, text: &str) -> ExitCode {
                 "text": String::from_utf8_lossy(&model.tok.token_bytes(p.token)),
                 "logprob": p.logprob,
                 "argmax": p.argmax,
+                "margin": p.margin,
             })
         })
         .collect();

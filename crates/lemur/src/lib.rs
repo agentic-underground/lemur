@@ -725,7 +725,7 @@ impl Model {
         let (mut s, mut next, packs) = self.read_prompt(prompt_ids, prompt_ids.len() + text.len(), Some(&mut logits))?;
         let mut out = Vec::with_capacity(text.len());
         for (i, &t) in text.iter().enumerate() {
-            out.push(Scored { token: t, logprob: log_softmax_at(&logits, t as usize), argmax: next });
+            out.push(Scored { token: t, logprob: log_softmax_at(&logits, t as usize), argmax: next, margin: top_margin(&logits) });
             if i + 1 < text.len() {
                 next = self.net.next_token_logits(&self.map, self.gpu.as_ref(), &mut s, t, packs, Some(&mut logits))?;
                 self.release_ssd_layers();
@@ -788,6 +788,22 @@ pub struct Scored {
     pub token: u32,
     pub logprob: f64,
     pub argmax: u32,
+    /// How far the first choice there leads the second, in nats (`top_margin`): a near-tie is small.
+    pub margin: f64,
+}
+
+/// How far the model's first choice leads its second at one position, in nats: the top log
+/// probability minus the next (softmax's normaliser cancels, so the top two logits' difference).
+fn top_margin(logits: &[f32]) -> f64 {
+    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &l in logits {
+        if l > first {
+            (first, second) = (l, first);
+        } else if l > second {
+            second = l;
+        }
+    }
+    first as f64 - second as f64
 }
 
 /// `ln softmax(logits)[i]`, summed in f64 from the largest logit down so no term overflows.
@@ -859,6 +875,19 @@ mod tests {
             assert!(gears.contains(&prune), "{model}: level 10 prunes by {prune}: {gears:?}");
             assert!(!gears.contains(&layer_drop::SECTION), "{model}: level 10 drops a layer: {gears:?}");
         }
+    }
+
+    /// A near-tie reads as the gap between the top two log probabilities, wherever they sit and
+    /// whatever the rest are; a tie is 0. The rail's near-tie excuse reads it at 0.5 nats.
+    #[test]
+    fn the_margin_is_the_top_log_probability_less_the_second() {
+        use super::{log_softmax_at, top_margin};
+        let near = [1.0_f32, 3.0, -2.0, 2.68];
+        let want = log_softmax_at(&near, 1) - log_softmax_at(&near, 3);
+        assert!((top_margin(&near) - want).abs() < 1e-9, "{} against {want}", top_margin(&near));
+        assert!((top_margin(&near) - 0.32).abs() < 1e-6, "{}", top_margin(&near));
+        assert!((top_margin(&[0.8_f32, -5.0, 0.0]) - 0.8).abs() < 1e-6, "the top first");
+        assert_eq!(top_margin(&[2.0_f32, 7.5, 7.5]), 0.0, "a tie");
     }
 
     #[test]

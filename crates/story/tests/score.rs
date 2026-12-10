@@ -49,6 +49,9 @@ fn a_person_scores_the_model_s_own_answer_and_greedy_agrees_with_it_at_every_pos
             let (tok, top, lp) = (p["token"].as_u64().unwrap(), p["argmax"].as_u64().unwrap(), p["logprob"].as_f64().unwrap());
             assert_eq!(tok, top, "--vram {vram}: at position {i} greedy picks {top}, the answer has {tok}");
             assert!(lp <= 0.0 && lp.is_finite(), "--vram {vram}: log-probability {lp} at {i}");
+            // The rail's near-tie ruling reads STRICT's lead of its first choice over its second here.
+            let m = p["margin"].as_f64().unwrap_or_else(|| panic!("--vram {vram}: no margin at {i}: {p}"));
+            assert!(m >= 0.0 && m.is_finite(), "--vram {vram}: margin {m} at {i}");
         }
         // The witness: the same words shuffled are far less likely, so the numbers are about the text.
         let mut words: Vec<&str> = answer.split(' ').collect();
