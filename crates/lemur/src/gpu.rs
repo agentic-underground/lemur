@@ -418,33 +418,11 @@ __device__ __forceinline__ void kv_st(unsigned short* c, size_t i, float v) {
     c[i] = h;
 }
 
-// NeoX RoPE's (cos, sin) for pair i of a head at pos, YaRN's mscale applied (yfs, the frequency scale,
-// is 0 when YaRN is off): the same ramp as qwen3.rs's Yarn::freq.
-__device__ __forceinline__ float2 rope_cs(int pos, int i, int hd, float theta, float yfs, float ylo, float yhi, float yms) {
-    float freq = powf(theta, -((float)(2 * i)) / (float)hd);
-    if (yfs != 0.0f) {
-        float y = ((float)i - ylo) / fmaxf(0.001f, yhi - ylo);
-        float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
-        freq = freq * yfs * (1.0f - keep) + freq * keep;
-    }
-    float sn, cs;
-    sincosf((float)pos * freq, &sn, &cs);
-    if (yfs != 0.0f) { sn *= yms; cs *= yms; }
-    return make_float2(cs, sn);
-}
-
-// One block per row of a chunk, hd/2 threads: row y's pairs at position *posp + y, once for every head
-// of every layer to read.
-extern "C" __global__ void rope_table(float2* tab, const int* posp, int hd, float theta,
-                                      float yfs, float ylo, float yhi, float yms) {
-    int half = hd / 2, i = threadIdx.x;
-    if (i < half) tab[blockIdx.x * half + i] = rope_cs(*posp + blockIdx.x, i, hd, theta, yfs, ylo, yhi, yms);
-}
-
-// One head, hd threads: RMSNorm with w, then NeoX RoPE by the row's pairs `cs` (rope_table), written
-// to h and, when `also` is not null, to `also` as well.
+// One head, hd threads: RMSNorm with w, then NeoX RoPE at pos, written to h and, when `also` is not
+// null, to `also` as well.
 template <typename C>
-__device__ void head_norm_rope(float* h, C* also, const float* w, int hd, const float2* cs_sn, float eps) {
+__device__ void head_norm_rope(float* h, C* also, const float* w, int hd, int pos, float theta, float eps,
+                               float yfs, float ylo, float yhi, float yms) {
     __shared__ float red[32];
     __shared__ float buf[256];
     int i = threadIdx.x;
@@ -455,8 +433,16 @@ __device__ void head_norm_rope(float* h, C* also, const float* w, int hd, const 
     __syncthreads();
     int half = hd / 2;
     if (i < half) {
-        float2 t = cs_sn[i];
-        float cs = t.x, sn = t.y;
+        float freq = powf(theta, -((float)(2 * i)) / (float)hd);
+        // YaRN (yfs, the frequency scale, is 0 when off): the same ramp as qwen3.rs's Yarn::freq.
+        if (yfs != 0.0f) {
+            float y = ((float)i - ylo) / fmaxf(0.001f, yhi - ylo);
+            float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+            freq = freq * yfs * (1.0f - keep) + freq * keep;
+        }
+        float sn, cs;
+        sincosf((float)pos * freq, &sn, &cs);
+        if (yfs != 0.0f) { sn *= yms; cs *= yms; }
         float x0 = buf[i], x1 = buf[i + half];
         float y0 = x0 * cs - x1 * sn, y1 = x0 * sn + x1 * cs;
         h[i] = y0;
@@ -467,31 +453,32 @@ __device__ void head_norm_rope(float* h, C* also, const float* w, int hd, const 
 
 // One launch per layer, nh + nkv blocks of hd threads: the query heads are normed and rotated in
 // place; each KV head's k is normed and rotated into the cache at *posp, and its v copied beside it.
-// blockIdx.y is a row of a chunk: position *posp + y, its q, k and v the y-th row of each, its pairs
-// row y of `tab`.
+// blockIdx.y is a row of a chunk: position *posp + y, its q, k and v the y-th row of each.
 template <typename C>
 __device__ __forceinline__ void qk_rope_store_t(float* q, float* k, const float* v, const float* qw, const float* kw,
-                                                C* kc, C* vc, int nh, int hd, const int* posp, const float2* tab, float eps) {
+                                                C* kc, C* vc, int nh, int hd, const int* posp, float theta, float eps,
+                                                float yfs, float ylo, float yhi, float yms) {
     int pos = *posp + blockIdx.y;
-    const float2* cs_sn = tab + (size_t)blockIdx.y * (hd / 2);
     int b = blockIdx.x;
     int kvd = (gridDim.x - nh) * hd;
     q += (size_t)blockIdx.y * nh * hd;
     k += (size_t)blockIdx.y * kvd;
     v += (size_t)blockIdx.y * kvd;
-    if (b < nh) { head_norm_rope(q + b * hd, (C*)0, qw, hd, cs_sn, eps); return; }
+    if (b < nh) { head_norm_rope(q + b * hd, (C*)0, qw, hd, pos, theta, eps, yfs, ylo, yhi, yms); return; }
     int kh = b - nh;
     C* kcs = kc + (size_t)pos * kvd + kh * hd;
-    head_norm_rope(k + kh * hd, kcs, kw, hd, cs_sn, eps);
+    head_norm_rope(k + kh * hd, kcs, kw, hd, pos, theta, eps, yfs, ylo, yhi, yms);
     kv_st(vc, (size_t)pos * kvd + kh * hd + threadIdx.x, v[kh * hd + threadIdx.x]);
 }
 extern "C" __global__ void qk_rope_store(float* q, float* k, const float* v, const float* qw, const float* kw,
-                                         float* kc, float* vc, int nh, int hd, const int* posp, const float2* tab, float eps) {
-    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, tab, eps);
+                                         float* kc, float* vc, int nh, int hd, const int* posp, float theta, float eps,
+                                         float yfs, float ylo, float yhi, float yms) {
+    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, theta, eps, yfs, ylo, yhi, yms);
 }
 extern "C" __global__ void qk_rope_store_h(float* q, float* k, const float* v, const float* qw, const float* kw,
-                                           unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, const float2* tab, float eps) {
-    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, tab, eps);
+                                           unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, float theta, float eps,
+                                           float yfs, float ylo, float yhi, float yms) {
+    qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, theta, eps, yfs, ylo, yhi, yms);
 }
 
 // Split-K attention. attn_partial: one block per (KV head, run of positions) serves every query head
@@ -1437,6 +1424,8 @@ struct Ring {
     slots: Vec<(cudarc::driver::PinnedHostSlice<u8>, *mut u8, CudaEvent)>,
     slot_bytes: usize,
     next: usize,
+    /// Expert matrices this ring has copied to the card, from the arena or repacked.
+    mats_copied: u64,
 }
 
 // SAFETY: the raw pointers address the slots' own pinned memory, written only behind the Gpu's
@@ -1482,20 +1471,21 @@ impl Stager {
         }
         // The copy stream may not write the spares before the compute stream has allocated them.
         copy.join(compute).map_err(e("staging wait"))?;
-        Ok(Stager { ring: Ring { copy, slots, slot_bytes, next: 0 }, spares })
+        Ok(Stager { ring: Ring { copy, slots, slot_bytes, next: 0, mats_copied: 0 }, spares })
     }
 
     /// Copy `mats` into spare `s`, once the compute stream has finished with what it held.
-    fn fill_spare(&mut self, file: &[u8], mats: [Mat; 3], s: usize) -> Result<CudaEvent, String> {
+    fn fill_spare(&mut self, file: &[u8], mats: [Mat; 3], s: usize, arena: Option<&Arena>) -> Result<CudaEvent, String> {
         self.ring.copy.wait(&self.spares[s].1).map_err(e("staging wait"))?;
-        self.ring.fill(file, mats, &mut self.spares[s].0)
+        self.ring.fill(file, mats, &mut self.spares[s].0, arena)
     }
 }
 
 impl Ring {
-    /// Lay `mats` out in the ring and copy them into `dst` on the copy stream; the returned event
-    /// fires once all three have landed, and a kernel reading `dst` must wait on it.
-    fn fill(&mut self, file: &[u8], mats: [Mat; 3], dst: &mut [DevMat; 3]) -> Result<CudaEvent, String> {
+    /// Lay `mats` out in the ring and copy them into `dst` on the copy stream, or copy them straight
+    /// from `arena` where it holds them; the returned event fires once all three have landed, and a
+    /// kernel reading `dst` must wait on it.
+    fn fill(&mut self, file: &[u8], mats: [Mat; 3], dst: &mut [DevMat; 3], arena: Option<&Arena>) -> Result<CudaEvent, String> {
         for (m, dm) in mats.iter().zip(dst.iter_mut()) {
             if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
                 return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
@@ -1503,6 +1493,12 @@ impl Ring {
             let n = m.bytes();
             if n > self.slot_bytes || n > dm.w.len() {
                 return Err(format!("GPU: an expert matrix of {n} bytes is larger than its staging slot or its place on the card"));
+            }
+            self.mats_copied += 1;
+            if let Some(a) = arena {
+                if a.copy(&self.copy, m, dm)? {
+                    continue;
+                }
             }
             let (_, ptr, done) = &self.slots[self.next];
             self.next = (self.next + 1) % self.slots.len();
@@ -1552,6 +1548,109 @@ fn split_q8_0_into(raw: &[u8], cols: usize, out: &mut [u8]) {
             }
         },
     );
+}
+
+/// Every expert of the card's MoE layers in page-locked RAM, each matrix already in
+/// [`split_q8_0`]'s layout: built once while the model loads, so a copy of an expert to the card is
+/// one DMA from here, with no repack on the host and no staging slot to wait for. Never written
+/// after it is built, so a copy from it needs no event; the context is synchronized before it is
+/// freed.
+pub(crate) struct Arena {
+    ctx: Arc<CudaContext>,
+    _buf: cudarc::driver::PinnedHostSlice<u8>,
+    ptr: *const u8,
+    /// `(file offset, bytes, one expert's bytes, arena offset)` of each expert stack.
+    spans: Vec<(usize, usize, usize, usize)>,
+    bytes: usize,
+    /// Expert matrices copied from here.
+    served: std::sync::atomic::AtomicU64,
+}
+
+// SAFETY: `ptr` addresses the arena's own pinned memory, written only while it is built, before it
+// is shared, and read only after.
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+impl Arena {
+    /// The arena of `stacks`, the expert stacks of the card's layers, each `(stack, experts)`; None
+    /// when one is not Q8_0. Err when the host will not lock the memory.
+    fn build(ctx: &Arc<CudaContext>, file: &[u8], stacks: &[(Mat, usize)]) -> Result<Option<Arena>, String> {
+        if stacks.is_empty() || stacks.iter().any(|(s, _)| s.dtype != DType::Q8_0) {
+            return Ok(None);
+        }
+        let bytes: usize = stacks.iter().map(|(s, _)| s.bytes()).sum();
+        // SAFETY: every byte is written below, before the arena is read.
+        let mut buf = unsafe { ctx.alloc_pinned_with_flags::<u8>(bytes, 0) }.map_err(e("pin the expert arena"))?;
+        let ptr = buf.as_mut_ptr().map_err(e("expert arena"))?;
+        // SAFETY: the allocation holds `bytes` bytes, and nothing else refers to it yet.
+        let all = unsafe { std::slice::from_raw_parts_mut(ptr, bytes) };
+        let mut spans = Vec::with_capacity(stacks.len());
+        let mut at = 0;
+        for &(s, experts) in stacks {
+            let per = s.rows / experts;
+            let eb = s.bytes() / experts;
+            for x in 0..experts {
+                let m = s.rows_slice(x * per, per);
+                split_q8_0_into(&file[m.offset..m.offset + eb], m.cols, &mut all[at + x * eb..at + (x + 1) * eb]);
+            }
+            spans.push((s.offset, s.bytes(), eb, at));
+            at += s.bytes();
+        }
+        Ok(Some(Arena { ctx: ctx.clone(), _buf: buf, ptr, spans, bytes, served: Default::default() }))
+    }
+
+    /// Expert matrix `m`, split, if it is one whole expert of a stack the arena holds.
+    fn get(&self, m: &Mat) -> Option<&[u8]> {
+        let n = m.bytes();
+        let &(off, len, eb, at) = self.spans.iter().find(|(off, len, _, _)| (*off..off + len).contains(&m.offset))?;
+        let rel = m.offset - off;
+        if n != eb || !rel.is_multiple_of(eb) || rel + n > len || m.dtype != DType::Q8_0 {
+            return None;
+        }
+        // SAFETY: [at + rel, at + rel + n) lies inside the arena, which is never written again.
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(at + rel), n) })
+    }
+
+    /// Copy expert matrix `m` into `dst` on `stream` from the arena, counted; false, with nothing
+    /// queued, where the arena does not hold it.
+    fn copy(&self, stream: &CudaStream, m: &Mat, dst: &mut DevMat) -> Result<bool, String> {
+        let Some(src) = self.get(m) else { return Ok(false) };
+        if src.len() > dst.w.len() {
+            return Err(format!("GPU: an expert matrix of {} bytes is larger than its place on the card", src.len()));
+        }
+        dst.rows = m.rows as i32;
+        dst.cols = m.cols as i32;
+        dst.f32 = false;
+        copy_from_arena(stream, src, &mut dst.w)?;
+        self.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
+    }
+}
+
+impl Drop for Arena {
+    /// A copy may still be reading the arena on any stream: all of them finish first.
+    fn drop(&mut self) {
+        let _ = self.ctx.synchronize();
+    }
+}
+
+/// The RAM the host could give without swapping: MemAvailable, in bytes; None where it is not said.
+fn mem_available() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
+}
+
+/// RAM left to the rest of the machine once the arena is locked.
+const ARENA_HEADROOM: u64 = 8 << 30;
+
+/// Copy `src` into `dst` on `stream`; `src` must stay as it is until the copy has run.
+fn copy_from_arena(stream: &CudaStream, src: &[u8], dst: &mut CudaSlice<u8>) -> Result<(), String> {
+    let (dptr, _sync) = dst.device_ptr_mut(stream);
+    // SAFETY: dst holds at least src.len() bytes (the caller sized it from the same matrix); src is
+    // pinned arena memory, never written after it was built.
+    unsafe { cudarc::driver::result::memcpy_htod_async(dptr, src, stream.cu_stream()) }.map_err(e("copy weights"))
 }
 
 /// How many page-locked buffers [`Staging`] cycles through: two experts' three matrices, so one
@@ -1732,7 +1831,6 @@ struct Kernels {
     argmax_part: CudaFunction,
     argmax_final: CudaFunction,
     qk_rope_store: CudaFunction,
-    rope_table: CudaFunction,
     attn_partial: CudaFunction,
     attn_rows: CudaFunction,
     attn_flash: CudaFunction,
@@ -1783,6 +1881,8 @@ struct ExpertCache {
     prompt_rows: Option<usize>,
     /// Where `upload` repacks an expert's matrices for their copy to the card.
     staging: Staging,
+    /// Every expert already split in pinned RAM, when the load built it ([`Gpu::pin_experts`]).
+    arena: Option<Arc<Arena>>,
     /// While a prompt chunk's choices are placed with a [`Stager`]: an admitted expert gets its
     /// VRAM now and its weights later, staged in the order the chunk runs them; `pending` holds it
     /// until then.
@@ -1824,6 +1924,11 @@ type CpuExpertsOut = (CudaSlice<f32>, HashMap<usize, usize>);
 /// `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExpertStats {
+    /// Expert matrices copied to the card, `from_arena` of them from the pinned arena, and the
+    /// arena's bytes; 0 without one.
+    pub mats_copied: u64,
+    pub from_arena: u64,
+    pub arena_bytes: u64,
     pub chosen: u64,
     pub in_vram: u64,
     pub copied_in: u64,
@@ -1935,7 +2040,21 @@ impl ExpertCache {
     fn try_upload(&mut self, stream: &Arc<CudaStream>, file: &[u8], ex: usize, m: &crate::qwen3::Moe) -> Result<Option<[DevMat; 3]>, String> {
         let defer = self.defer;
         let staging = &mut self.staging;
-        match m.expert(ex).map(|x| if defer { dev_alloc(stream, x) } else { dev_mat_staged(stream, staging, file, x) }) {
+        let arena = self.arena.as_deref();
+        let copied = &mut self.stats.mats_copied;
+        let mut one = |x: Mat, staging: &mut Staging| -> Result<DevMat, String> {
+            if defer {
+                return dev_alloc(stream, x);
+            }
+            *copied += 1;
+            if let Some(a) = arena.filter(|a| a.get(&x).is_some()) {
+                let mut d = dev_alloc(stream, x)?;
+                a.copy(stream, &x, &mut d)?;
+                return Ok(d);
+            }
+            dev_mat_staged(stream, staging, file, x)
+        };
+        match m.expert(ex).map(|x| one(x, staging)) {
             [Ok(a), Ok(b), Ok(c)] => Ok(Some([a, b, c])),
             [a, b, c] => {
                 let err = [a.err(), b.err(), c.err()].into_iter().flatten().next().expect("one upload failed");
@@ -2108,8 +2227,6 @@ struct State {
     kv16: bool,
     /// The position being computed, for the kernels to read.
     pos: CudaSlice<i32>,
-    /// Its RoPE (cos, sin) pairs: head_dim floats.
-    rope: CudaSlice<f32>,
     /// The greedy next token, picked from the logits on the device, and the per-block bests it is
     /// picked from.
     next: CudaSlice<i32>,
@@ -2210,8 +2327,6 @@ pub struct ChunkFloats {
     /// Bytes of activations rounded to int8 for the tensor-core GEMM, the widest a matmul reads;
     /// their scales are a float per 32.
     pub q8: usize,
-    /// Every row's RoPE (cos, sin) pairs: head_dim floats a row.
-    pub rope: usize,
     /// Rows attended at once, whether the attention runs in slices, and whether it is flash-tiled.
     pub slice: usize,
     pub tiled: bool,
@@ -2237,7 +2352,6 @@ impl ChunkFloats {
             scores: moe_rows * experts + 1,
             moe: moe_rows * c.d_model + 1,
             q8: b * c.d_model.max(qd).max(c.d_ff),
-            rope: b * hd,
             slice,
             tiled,
             flash,
@@ -2246,7 +2360,7 @@ impl ChunkFloats {
 
     /// Bytes of every buffer together.
     pub fn bytes(&self) -> usize {
-        4 * (2 * self.h + 2 * self.q + 2 * self.kv + 2 * self.ff + self.part + self.scores + 3 * self.moe + self.rope) + self.q8 + 4 * (self.q8 / 32)
+        4 * (2 * self.h + 2 * self.q + 2 * self.kv + 2 * self.ff + self.part + self.scores + 3 * self.moe) + self.q8 + 4 * (self.q8 / 32)
     }
 }
 
@@ -2428,7 +2542,6 @@ impl Gpu {
             argmax_part: k("argmax_part")?,
             argmax_final: k("argmax_final")?,
             qk_rope_store: k("qk_rope_store")?,
-            rope_table: k("rope_table")?,
             attn_partial: k("attn_partial")?,
             attn_rows: k("attn_rows")?,
             attn_flash: k("attn_flash")?,
@@ -2514,6 +2627,44 @@ impl Gpu {
         Ok(())
     }
 
+    /// Lay every expert of the card's MoE layers out in a pinned arena, split as the card reads
+    /// them, so a prompt's copies are DMA alone ([`Arena`]). Ok(bytes pinned); Ok(0), said on
+    /// stderr, where the host has not the RAM to spare or will not lock it, and copies then repack
+    /// through the staging ring as before.
+    pub fn pin_experts(&self, file: &[u8], net: &Qwen3) -> Result<u64, String> {
+        let stacks: Vec<(Mat, usize)> = (net.layers.iter().take(self.layers.len()))
+            .filter_map(|l| if let crate::qwen3::Ffn::Moe(m) = &l.ffn { Some([(m.gate, m.experts), (m.up, m.experts), (m.down, m.experts)]) } else { None })
+            .flatten()
+            .collect();
+        let want: u64 = stacks.iter().map(|(s, _)| s.bytes() as u64).sum();
+        if want == 0 {
+            return Ok(0);
+        }
+        if let Some(free) = mem_available() {
+            if free < want + ARENA_HEADROOM {
+                eprintln!(
+                    "lemur: experts are repacked as they are copied: pinning them split would take {} MiB of the {} MiB of RAM free, leaving under {} MiB",
+                    want >> 20,
+                    free >> 20,
+                    ARENA_HEADROOM >> 20
+                );
+                return Ok(0);
+            }
+        }
+        let t = std::time::Instant::now();
+        let arena = match Arena::build(self.stream.context(), file, &stacks) {
+            Ok(Some(a)) => a,
+            Ok(None) => return Ok(0),
+            Err(err) => {
+                eprintln!("lemur: experts are repacked as they are copied: {err}");
+                return Ok(0);
+            }
+        };
+        eprintln!("lemur: experts pinned in RAM, split for the card — {} MiB in {:.2} s", want >> 20, t.elapsed().as_secs_f64());
+        self.cache.lock().unwrap().arena = Some(Arc::new(arena));
+        Ok(want)
+    }
+
     /// How many times each expert of each placed layer has been chosen, earlier runs included:
     /// `experts_per_layer` counts per layer.
     pub fn expert_uses(&self) -> (usize, Vec<u32>) {
@@ -2539,7 +2690,13 @@ impl Gpu {
     /// What the expert cache did with this run's choices so far.
     pub fn expert_stats(&self) -> ExpertStats {
         let c = self.cache.lock().unwrap();
-        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, margin: c.margin(), ..c.stats }
+        let (from_arena, arena_bytes) = c.arena.as_ref().map_or((0, 0), |a| (a.served.load(std::sync::atomic::Ordering::Relaxed), a.bytes as u64));
+        let ring = match self.stage.lock().unwrap().as_ref() {
+            Some(Ok(st)) => st.ring.mats_copied,
+            _ => 0,
+        };
+        let mats_copied = c.stats.mats_copied + ring;
+        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, margin: c.margin(), from_arena, arena_bytes, mats_copied, ..c.stats }
     }
 
     /// What the expert cache did with decode's choices alone, once a prompt has been read.
@@ -2636,7 +2793,6 @@ impl Gpu {
             vc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
             kv16,
             pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
-            rope: z(c.head_dim)?,
             next: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
             am_v: z(AM_BLOCKS as usize)?,
             am_i: self.stream.alloc_zeros::<i32>(AM_BLOCKS as usize).map_err(e("alloc activations"))?,
@@ -2645,18 +2801,6 @@ impl Gpu {
         };
         *self.state.lock().unwrap() = Some(st);
         Ok(())
-    }
-
-    /// Queue `rows` rows of RoPE pairs into `tab`: row y's at position *posp + y, head_dim floats a row.
-    fn rope_table(&self, tab: &mut CudaSlice<f32>, posp: &CudaSlice<i32>, rows: u32) -> Result<(), String> {
-        let c = &self.cfg;
-        let (hd, yarn) = (c.head_dim as i32, yarn_args(c.yarn.as_ref()));
-        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: ((c.head_dim / 2) as u32, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(&self.f.rope_table);
-        l.arg(tab).arg(posp).arg(&hd).arg(&c.rope_theta).arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
-        // SAFETY: tab holds rows * head_dim floats (ChunkFloats::rope, or State::rope for one row);
-        // posp holds one int.
-        unsafe { l.launch(cfg) }.map_err(e("rope_table")).map(|_| ())
     }
 
     fn matvec(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>) -> Result<(), String> {
@@ -3037,9 +3181,8 @@ impl Gpu {
         let (mut sc, mut moe, mut hg, mut ey) = (z(n.scores)?, z(n.moe)?, z(n.moe)?, z(n.moe)?);
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let yarn = yarn_args(c.yarn.as_ref());
         let rows = b as u32;
-        let mut rope = z(n.rope)?;
-        self.rope_table(&mut rope, &st.pos, rows)?;
         let f = &self.f;
         let (store_f, flash_f, rows_f, partial_f) = if st.kv16 {
             (&f.qk_rope_store_h, &f.attn_flash_h, &f.attn_rows_h, &f.attn_partial_h)
@@ -3068,7 +3211,8 @@ impl Gpu {
                 let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(store_f);
                 l2.arg(&mut q).arg(&mut k).arg(&v).arg(&l.q_norm).arg(&l.k_norm).arg(&mut kc[li]).arg(&mut vc[li]);
-                l2.arg(&nh).arg(&hd).arg(&*p).arg(&rope).arg(&c.eps);
+                l2.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
+                l2.arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
                 // SAFETY: q holds b*nh*hd floats, k and v b*kvd, each norm hd; the caches hold cap*kvd
                 // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
@@ -3218,6 +3362,7 @@ impl Gpu {
                     if let Some(st) = stage.as_mut() {
                         st.ring.copy.join(&self.stream).map_err(e("staging wait"))?;
                     }
+                    let arena = cache.arena.clone();
                     let mut run: Vec<(usize, Option<[DevMat; 3]>, Option<usize>)> = Vec::new();
                     let mut run_rows = 0usize;
                     macro_rules! flush {
@@ -3259,11 +3404,11 @@ impl Gpu {
                                 (None, None)
                             } else {
                                 match cache.mats.get_mut(&(li, x)) {
-                                    Some((mats, _)) if pending.contains(&(li, x)) => (None, Some(st.ring.fill(file, m.expert(x), mats)?)),
+                                    Some((mats, _)) if pending.contains(&(li, x)) => (None, Some(st.ring.fill(file, m.expert(x), mats, arena.as_deref())?)),
                                     Some(_) => (None, None),
                                     None => {
                                         spares_used += 1;
-                                        (Some(s), Some(st.fill_spare(file, m.expert(x), s)?))
+                                        (Some(s), Some(st.fill_spare(file, m.expert(x), s, arena.as_deref())?))
                                     }
                                 }
                             };
@@ -3576,11 +3721,11 @@ impl Gpu {
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let runs = att_runs(st.cap) as i32;
         let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, &self.f.attn_partial_h) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, rope, next, am_v, am_i, .. } = st;
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, moe, part, kc, vc, pos: p, next, am_v, am_i, .. } = st;
         let (mut hv, mut sv, mut ev) = (vec![0.0f32; c.d_model], vec![0.0f32; self.experts], vec![0.0f32; c.d_model]);
         let mut cache = self.cache.lock().unwrap();
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
-        self.rope_table(rope, p, 1)?;
+        let yarn = yarn_args(c.yarn.as_ref());
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
         // Each residual add is folded into the norm after it; the first layer's norm has none before it.
         if let Some(l0) = self.layers.first() {
@@ -3593,7 +3738,8 @@ impl Gpu {
                 let (kcl, vcl) = (&mut kc[li], &mut vc[li]);
                 let mut b = self.stream.launch_builder(store_f);
                 b.arg(&mut *q).arg(&mut *k).arg(&*v).arg(&l.q_norm).arg(&l.k_norm).arg(kcl).arg(vcl);
-                b.arg(&nh).arg(&hd).arg(&*p).arg(&*rope).arg(&c.eps);
+                b.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
+                b.arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
                 // SAFETY: q holds nh*hd floats, k and v nkv*hd = kvd, each norm hd; the caches hold
                 // cap*kvd values and the position is below cap; hd ≤ 256 was checked at placement.
                 unsafe { b.launch(cfg) }.map_err(e("qk_rope_store"))?;

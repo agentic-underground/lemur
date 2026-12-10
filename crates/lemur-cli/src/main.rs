@@ -151,6 +151,11 @@ struct RunArgs {
     /// a file, or `none` to keep none. Default: <model>.experts.json beside the model.
     #[arg(long, value_name = "PATH|none")]
     experts_file: Option<String>,
+    /// With --vram-experts, pin every expert in RAM at load, split for the card, so a prompt's copies
+    /// are DMA alone: a sooner first token from ready, for ~29 GiB of RAM on the 30B that cannot be
+    /// swapped and seconds of load. For a process that reads many prompts; off by default.
+    #[arg(long)]
+    pin_experts: bool,
     /// Leave the last N layers' weights on the SSD: released from RAM after every token. 0 = none.
     #[arg(long, value_name = "N")]
     ssd: Option<usize>,
@@ -684,6 +689,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
         None => {}
     }
+    model.set_pin_experts(a.pin_experts);
     if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64) {
         eprintln!("lemur: {e}");
         return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
@@ -708,6 +714,9 @@ fn expert_report(model: &lemur::Model) {
             s.held,
             s.held_bytes >> 20
         );
+        if s.arena_bytes > 0 {
+            eprintln!("lemur: experts — {} of {} matrices copied from the pinned arena ({} MiB)", s.from_arena, s.mats_copied, s.arena_bytes >> 20);
+        }
         if let Some(at) = s.ran_out_at {
             eprintln!("lemur: the card ran out of room at {} MiB of the {} MiB of experts asked for; the rest run on the CPU", at >> 20, s.asked_bytes >> 20);
         }
@@ -776,6 +785,9 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     }
     if let Some(f) = &a.experts_file {
         cmd.args(["--experts-file", f]);
+    }
+    if a.pin_experts {
+        cmd.arg("--pin-experts");
     }
     if a.vram_head {
         cmd.arg("--vram-head");

@@ -2545,6 +2545,65 @@ mod tests {
     }
 
     #[test]
+    fn experts_copied_from_the_pinned_arena_read_the_prompt_to_the_same_bits_as_experts_repacked_as_they_go() {
+        let _card = crate::gpu::card_shared();
+        // With no budget every expert is copied for its chunk, with room for three residents are
+        // admitted and evicted, in the prompt and in the 64 tokens decoded after it: each from the
+        // arena built at load, and each repacked as it goes without one. The same bits and the
+        // same tokens both ways, in chunks of 64 and of 256.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0003);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let expert_bytes: u64 = net.moe_layers()[0].expert(0).iter().map(|m| m.bytes() as u64).sum();
+        for chunk in [64, 256] {
+            for budget in [0, 3 * expert_bytes] {
+                let mut runs = Vec::new();
+                for pinned in [false, true] {
+                    let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                        Ok(g) => g,
+                        Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                    };
+                    if pinned {
+                        let want: usize = net.moe_layers().iter().map(|m| m.gate.bytes() + m.up.bytes() + m.down.bytes()).sum();
+                        assert_eq!(gpu.pin_experts(&file, &net).unwrap(), want as u64, "the arena holds every expert of the card's layers");
+                    }
+                    gpu.cache_experts(budget, None).unwrap();
+                    gpu.begin(384).unwrap();
+                    let mut s = net.session(384, KvType::F32);
+                    let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, chunk).unwrap();
+                    let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+                    gpu.prompt_done(tokens.len());
+                    // Room for every expert from here: decode copies in the ones it keeps choosing.
+                    gpu.cache_experts(u64::MAX / 2, None).unwrap();
+                    let mut said = vec![got];
+                    for _ in 0..64 {
+                        let t = *said.last().unwrap();
+                        said.push(net.next_token_logits(&file, Some(&gpu), &mut s, t, None, None).unwrap());
+                    }
+                    let st = gpu.expert_stats();
+                    let dec = gpu.decode_expert_stats().unwrap();
+                    println!(
+                        "chunks of {chunk}, budget {budget}, arena {pinned}: {} of {} matrices from the arena, {} copied in, {} of them in decode",
+                        st.from_arena, st.mats_copied, st.copied_in, dec.copied_in
+                    );
+                    assert!(st.mats_copied > 0, "chunks of {chunk}, budget {budget}: the prompt copied no expert, so the arena is not under test");
+                    if pinned {
+                        assert_eq!(st.from_arena, st.mats_copied, "chunks of {chunk}, budget {budget}: every expert copy comes from the arena");
+                    } else {
+                        assert_eq!(st.from_arena, 0, "no arena, nothing from it");
+                    }
+                    let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+                    assert!(dec.copied_in > 0, "chunks of {chunk}, budget {budget}: decode copied no expert in, so its uploads are not under test");
+                    runs.push((said, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>()));
+                }
+                assert_eq!(runs[1].0, runs[0].0, "chunks of {chunk}, budget {budget}: the tokens after the prompt");
+                assert!(runs[1].1 == runs[0].1, "chunks of {chunk}, budget {budget}: the last logits differ from repacking as they go");
+                assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "chunks of {chunk}, budget {budget}: the cache differs from repacking as they go");
+            }
+        }
+    }
+
+    #[test]
     fn under_warp_a_model_with_experts_reads_its_prompt_in_int8_as_near_a_token_at_a_time_as_a_dense_one() {
         let _card = crate::gpu::card_shared();
         // Warp waives text identity for every model: the experts and the attention multiply in int8

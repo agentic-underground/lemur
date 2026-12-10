@@ -32,6 +32,8 @@ pub struct Model {
     expert_budget: u64,
     /// Where the experts' use counts are read and written; None keeps none.
     experts_file: Option<PathBuf>,
+    /// Lay every expert out split in pinned RAM at load ([`gpu::Gpu::pin_experts`]); off unless asked.
+    pin_experts: bool,
     /// Byte ranges of the file released after every token, page-aligned inward.
     ssd_ranges: Vec<(usize, usize)>,
     /// What the CPU layers' KV cache stores.
@@ -81,6 +83,7 @@ impl Model {
             ssd_layers: 0,
             expert_budget: 0,
             experts_file: Some(path.with_extension("experts.json")),
+            pin_experts: false,
             ssd_ranges: Vec::new(),
             kv: qwen3::KvType::default(),
             prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
@@ -158,16 +161,22 @@ impl Model {
                 Err(e) => return Err(format!("{}: {e}", f.display())),
             },
         };
-        // Every expert a run copies to the card is read through the mapping on one thread; map the
-        // pages first, in layer order, the order a prompt reads them in. Only the card's layers:
-        // an --ssd layer's pages are released after every use and must not be mapped back.
-        let ranges = (self.net.layers.iter().take(self.vram_layers))
+        let ranges: Vec<(usize, usize)> = (self.net.layers.iter().take(self.vram_layers))
             .filter_map(|l| if let qwen3::Ffn::Moe(m) = &l.ffn { Some([m.gate, m.up, m.down]) } else { None })
             .flatten()
             .map(|t| (t.offset, t.bytes()))
             .collect();
-        // SAFETY: the helper is a field declared before `map`, so it is joined before the map is unmapped.
-        self.prefault = Some(unsafe { prefault::Prefault::start(&self.map, ranges) });
+        // Experts the budget cannot all hold are copied during the run: when asked (set_pin_experts),
+        // lay them all out split, in pinned RAM, now, so each copy is DMA alone. That reads every
+        // page; where it is not built, map the pages first on a helper, in layer order, the order a
+        // prompt reads them in. Only the card's layers: an --ssd layer's pages are released after
+        // every use and must not be mapped back.
+        let all: u64 = ranges.iter().map(|r| r.1 as u64).sum();
+        let pinned = if self.pin_experts && bytes < all { g.pin_experts(&self.map, &self.net)? } else { 0 };
+        if pinned == 0 {
+            // SAFETY: the helper is a field declared before `map`, so it is joined before the map is unmapped.
+            self.prefault = Some(unsafe { prefault::Prefault::start(&self.map, ranges) });
+        }
         g.cache_experts(bytes, prior)?;
         self.expert_budget = bytes;
         Ok(())
@@ -182,6 +191,13 @@ impl Model {
     /// Keep the experts' use counts in `file`, or nowhere with None. Before `cache_experts_in_vram`.
     pub fn set_experts_file(&mut self, file: Option<PathBuf>) {
         self.experts_file = file;
+    }
+
+    /// Pin every expert split in RAM at load, so a prompt's copies are DMA alone: a first token
+    /// sooner from ready, for ~29 GiB of RAM on the 30B that cannot be swapped and seconds of load
+    /// before ready. For a process that loads once and reads many prompts. Before `cache_experts_in_vram`.
+    pub fn set_pin_experts(&mut self, on: bool) {
+        self.pin_experts = on;
     }
 
     /// What the VRAM expert cache did with this run's choices; None without an expert budget.

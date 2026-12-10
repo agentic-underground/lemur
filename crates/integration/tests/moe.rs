@@ -464,6 +464,28 @@ fn a_person_pins_more_experts_than_the_card_holds_and_the_answer_still_comes() {
     assert!(held < asked_mib, "the cache says it holds {held} MiB, all of the {asked_mib} asked, yet ran out");
 }
 
+/// INTEGRATION — a person runs the 30B with experts copied as it goes, and its experts are pinned
+/// split in RAM only when they ask with --pin-experts: the arena pins ~29 GiB of RAM that cannot be
+/// swapped, and is built before ready, so a plain run never builds it. The answer is the same either way.
+#[test]
+fn a_person_pins_the_30b_experts_in_ram_only_when_they_ask() {
+    let _file = exclusive();
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let tried = |err: &str| err.lines().any(|l| l.starts_with("lemur: experts pinned in RAM") || l.starts_with("lemur: experts are repacked as they are copied"));
+    let (plain, plain_text, plain_err) = prompt_run_err(&prompt_of(10), &["--vram-experts", "8"], 8, "unpinned");
+    plain.unwrap_or_else(|status| panic!("a plain run died with {status}:\n{plain_err}"));
+    assert!(!tried(&plain_err), "a run without --pin-experts set out to pin its experts:\n{plain_err}");
+    let (asked, asked_text, asked_err) = prompt_run_err(&prompt_of(10), &["--vram-experts", "8", "--pin-experts"], 8, "pinned");
+    asked.unwrap_or_else(|status| panic!("a --pin-experts run died with {status}:\n{asked_err}"));
+    assert!(tried(&asked_err), "--pin-experts neither pinned the experts nor said why not:\n{asked_err}");
+    assert_eq!(asked_text, plain_text, "pinning the experts changed the answer");
+}
+
 /// `prompt_run` at `--vram 48` and the given expert flags, returning a failed run rather than
 /// panicking on it: Ok(trace) or Err(exit status), and the text and stderr either way.
 fn prompt_run_err(prompt: &str, extra: &[&str], tokens: usize, tag: &str) -> (Result<serde_json::Value, String>, String, String) {
