@@ -488,9 +488,11 @@ impl Qwen3 {
         self.prefill_packed(file, s, tokens, chunk, None)
     }
 
-    /// `prefill`, reading the matrices in `packs` from their packing: the same bits, faster.
+    /// `prefill`, reading the matrices in `packs` from their packing: the same bits, faster. On the
+    /// prompt's team, which can be wider than decode's: every task's arithmetic is its own, so the
+    /// bits do not depend on how many threads share them.
     pub fn prefill_packed(&self, file: &[u8], s: &mut Session, tokens: &[u32], chunk: usize, packs: Option<&CpuPacks>) -> Result<Vec<f32>, String> {
-        self.prefill_on(file, s, tokens, chunk, packs, crate::threads::active_team())
+        self.prefill_on(file, s, tokens, chunk, packs, crate::threads::active_prompt_team())
     }
 
     /// `prefill_packed` on `team`, or on the pool when there is none: the same bits either way.

@@ -23,6 +23,46 @@ pub fn pool_size(allowed: &[usize], performance: Option<&[usize]>, parallelism: 
     n.min(parallelism).max(1)
 }
 
+/// Threads for a prompt's read, which is compute-bound where decode waits on memory: on a hybrid
+/// chip whose allowed CPUs include eight or more efficiency CPUs, one thread per allowed core
+/// (`core_of` names each CPU's core), performance and efficiency cores alike; elsewhere decode's
+/// `pool_size`. Capped at `parallelism`, and at least one.
+///
+/// Measured on a server CPU of eight P-cores (CPUs 0-15) and sixteen E-cores (16-31), Qwen3-0.6B
+/// wholly on the CPU, quiet, ratio of medians at n=11 against decode's 14 threads: 24 threads read
+/// a 259-token prompt 1.089x as fast and a 535-token one 1.046x, while decoding 0.989x and 0.972x
+/// (after a 64-token and a 903-token prompt), which is why decode keeps its pool. A desktop CPU of
+/// six P-cores and four E-cores was swamped at 16 threads, so a chip with fewer keeps decode's pool.
+pub fn prompt_pool_size(allowed: &[usize], performance: Option<&[usize]>, core_of: impl Fn(usize) -> usize, parallelism: usize) -> usize {
+    let Some(p) = performance else { return pool_size(allowed, performance, parallelism) };
+    if allowed.iter().filter(|c| !p.contains(c)).count() < 8 {
+        return pool_size(allowed, performance, parallelism);
+    }
+    let mut cores: Vec<usize> = allowed.iter().map(|&c| core_of(c)).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    cores.len().min(parallelism).max(1)
+}
+
+/// The kernel's core for `cpu`: its package and core ids, one number. None where it does not say.
+fn core_of(cpu: usize) -> Option<usize> {
+    let read = |f: &str| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/{f}")).ok()?.trim().parse::<usize>().ok();
+    Some(read("physical_package_id")? << 20 | read("core_id")?)
+}
+
+/// The prompt pool's size for this process on this machine; decode's where the kernel does not
+/// name every allowed CPU's core.
+pub fn default_prompt_threads() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let performance = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok().and_then(|s| parse_cpu_list(&s));
+    match allowed_cpus() {
+        Some(cpus) if !cpus.is_empty() && cpus.iter().all(|&c| core_of(c).is_some()) => {
+            prompt_pool_size(&cpus, performance.as_deref(), |c| core_of(c).unwrap_or(usize::MAX - c), parallelism)
+        }
+        _ => default_threads(),
+    }
+}
+
 /// A kernel CPU list — "0-11", "0,2,4-7" — as the CPUs it names.
 pub fn parse_cpu_list(s: &str) -> Option<Vec<usize>> {
     let mut cpus = Vec::new();
@@ -137,6 +177,24 @@ pub fn active_team() -> Option<&'static Team> {
 pub fn team() -> &'static Team {
     static TEAM: OnceLock<Team> = OnceLock::new();
     TEAM.get_or_init(|| Team::new(threads(), PARK_AFTER))
+}
+
+/// How many threads a prompt's read uses: `RAYON_NUM_THREADS` when set (so `--threads` and a
+/// placement file size both phases alike), else `default_prompt_threads()`.
+pub fn prompt_threads() -> usize {
+    std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or_else(default_prompt_threads)
+}
+
+/// The team a prompt's read runs on: `team()` itself where the two sizes agree, so most machines
+/// start no second team; else a team of its own, which parks once the prompt is read.
+pub fn prompt_team() -> &'static Team {
+    static TEAM: OnceLock<Option<Team>> = OnceLock::new();
+    TEAM.get_or_init(|| Some(prompt_threads()).filter(|&n| n != threads()).map(|n| Team::new(n, PARK_AFTER))).as_ref().unwrap_or_else(team)
+}
+
+/// The prompt's team, when `use_team` turned the team on; `None` means the rayon pool.
+pub fn active_prompt_team() -> Option<&'static Team> {
+    TEAM_ON.load(SeqCst).then(prompt_team)
 }
 
 fn claim(next: &AtomicUsize, tasks: usize, f: &Task<'_>) {
@@ -394,6 +452,42 @@ mod tests {
     fn never_more_than_the_parallelism_the_process_is_given() {
         let all: Vec<usize> = (0..16).collect();
         assert_eq!(pool_size(&all, Some(P_CORES), 6), 6);
+    }
+
+    /// Each CPU's core on a chip whose performance CPUs come in pairs, `2k` and `2k + 1`, and whose
+    /// other CPUs are a core each.
+    fn paired_below(p: usize) -> impl Fn(usize) -> usize {
+        move |c| if c < p { c / 2 } else { c }
+    }
+
+    #[test]
+    fn a_prompt_on_a_chip_with_eight_or_more_efficiency_cpus_reads_on_one_thread_per_core() {
+        // Eight P-cores (CPUs 0-15, two threads each) and sixteen E-cores (CPUs 16-31): 8 + 16.
+        let all: Vec<usize> = (0..32).collect();
+        let p: Vec<usize> = (0..16).collect();
+        assert_eq!(prompt_pool_size(&all, Some(&p), paired_below(16), 32), 24);
+        // The same chip with hyper-threading off: P-cores CPUs 0-7, E-cores 8-23.
+        let all: Vec<usize> = (0..24).collect();
+        let p: Vec<usize> = (0..8).collect();
+        assert_eq!(prompt_pool_size(&all, Some(&p), |c| c, 24), 24);
+        // Capped at the parallelism the process is given.
+        let all: Vec<usize> = (0..32).collect();
+        let p: Vec<usize> = (0..16).collect();
+        assert_eq!(prompt_pool_size(&all, Some(&p), paired_below(16), 20), 20);
+    }
+
+    #[test]
+    fn a_prompt_with_fewer_than_eight_efficiency_cpus_reads_on_decodes_pool() {
+        // The desktop: six P-cores and four E-cores. Sixteen threads swamped it, so it keeps 10.
+        let all: Vec<usize> = (0..16).collect();
+        assert_eq!(prompt_pool_size(&all, Some(P_CORES), paired_below(12), 16), pool_size(&all, Some(P_CORES), 16));
+        // taskset -c 0-15 on the server: no E-core allowed, so decode's pool.
+        let all: Vec<usize> = (0..16).collect();
+        let p: Vec<usize> = (0..16).collect();
+        assert_eq!(prompt_pool_size(&all, Some(&p), paired_below(16), 16), 14);
+        // One kind of core: decode's pool, every allowed CPU.
+        let all: Vec<usize> = (0..32).collect();
+        assert_eq!(prompt_pool_size(&all, None, |c| c, 32), 32);
     }
 
     #[test]
