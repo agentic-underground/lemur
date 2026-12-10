@@ -16,7 +16,7 @@
 
 use crate::gguf::DType;
 use crate::qwen3::{Config, Mat, Qwen3};
-use cudarc::driver::{sys, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{sys, CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtrMut, LaunchConfig, PushKernelArg};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -1373,6 +1373,16 @@ extern "C" __global__ void __launch_bounds__(128) attn_mma_h(float* att, const f
 }
 "#;
 
+/// Room on the card for matrix `m`, laid out as [`dev_mat`] lays it, with nothing copied yet.
+fn dev_alloc(stream: &Arc<CudaStream>, m: Mat) -> Result<DevMat, String> {
+    if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
+        return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
+    }
+    // SAFETY: filled by a staged copy before any kernel reads it.
+    let w = unsafe { stream.alloc::<u8>(m.bytes()) }.map_err(e("copy weights"))?;
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, fast: None })
+}
+
 fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, String> {
     if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
         return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
@@ -1393,6 +1403,121 @@ fn split_q8_0(raw: &[u8], cols: usize) -> Vec<u8> {
     let mut out = vec![0u8; raw.len()];
     split_q8_0_into(raw, cols, &mut out);
     out
+}
+
+/// Page-locked slots each copy of a prompt's experts passes through, so the copy runs on its own
+/// stream while the compute stream works: the CPU lays a matrix out in a free slot, the copy
+/// stream carries it to the card, and the slot is free again once its copy has run. A ring of
+/// pinned slots instead of pinning the model file: measured on a 3090, 11.6 GB/s with 10 MiB
+/// pinned against 12.6 GB/s with all 28.7 GB of the 30B's experts locked in a person's RAM.
+///
+/// `spares` are experts' worth of VRAM for a prompt's misses the cache does not hold, each with the
+/// event its last reader recorded on the compute stream; a copy into one waits for that event.
+struct Stager {
+    ring: Ring,
+    spares: Vec<([DevMat; 3], CudaEvent)>,
+}
+
+/// The copy stream and its pinned slots, each with the event its last copy recorded.
+struct Ring {
+    copy: Arc<CudaStream>,
+    slots: Vec<(cudarc::driver::PinnedHostSlice<u8>, *mut u8, CudaEvent)>,
+    slot_bytes: usize,
+    next: usize,
+}
+
+// SAFETY: the raw pointers address the slots' own pinned memory, written only behind the Gpu's
+// mutex and only after the slot's event says its last copy has run.
+unsafe impl Send for Ring {}
+
+/// Pinned slots in the ring: two experts' three matrices, so the CPU lays out one expert while the
+/// copy stream carries the last.
+const STAGE_SLOTS: usize = 6;
+/// Experts copied ahead of the one the compute stream is about to run.
+const STAGE_AHEAD: usize = 2;
+/// Spare experts on the card: as many as an open run of the joined GEMM holds, those copied ahead,
+/// and one the compute stream may still be reading.
+const STAGE_SPARES: usize = if cfg!(test) { STAGE_AHEAD + 1 } else { RUN_COPIES + STAGE_AHEAD + 1 };
+// Tests stage through the fewest spares that are safe, so a tiny model with four experts a layer
+// refills one an open run holds and flushes the run first.
+
+impl Stager {
+    /// A ring sized for the experts of `m`, which all share one set of shapes.
+    fn new(compute: &Arc<CudaStream>, m: &crate::qwen3::Moe) -> Result<Stager, String> {
+        let shapes = m.expert(0);
+        let slot_bytes = shapes.iter().map(|x| x.bytes()).max().unwrap_or(0);
+        let ctx = compute.context();
+        let copy = ctx.new_stream().map_err(e("create copy stream"))?;
+        let mut slots = Vec::with_capacity(STAGE_SLOTS);
+        for _ in 0..STAGE_SLOTS {
+            // SAFETY: a slot is written in full before its copy is queued, and never read here.
+            let mut buf = unsafe { ctx.alloc_pinned_with_flags::<u8>(slot_bytes, 0) }.map_err(e("pin a staging slot"))?;
+            let ptr = buf.as_mut_ptr().map_err(e("staging slot"))?;
+            let done = copy.record_event(None).map_err(e("staging event"))?;
+            slots.push((buf, ptr, done));
+        }
+        let mut spares = Vec::with_capacity(STAGE_SPARES);
+        for _ in 0..STAGE_SPARES {
+            let mut mats = Vec::with_capacity(3);
+            for x in &shapes {
+                // SAFETY: filled by a staged copy before any kernel reads it.
+                let w = unsafe { compute.alloc::<u8>(x.bytes()) }.map_err(e("spare expert"))?;
+                mats.push(DevMat { w, rows: x.rows as i32, cols: x.cols as i32, f32: x.dtype == DType::F32, fast: None });
+            }
+            let mats = <[DevMat; 3]>::try_from(mats).map_err(|_| "GPU: three expert matrices".to_string())?;
+            spares.push((mats, compute.record_event(None).map_err(e("staging event"))?));
+        }
+        // The copy stream may not write the spares before the compute stream has allocated them.
+        copy.join(compute).map_err(e("staging wait"))?;
+        Ok(Stager { ring: Ring { copy, slots, slot_bytes, next: 0 }, spares })
+    }
+
+    /// Copy `mats` into spare `s`, once the compute stream has finished with what it held.
+    fn fill_spare(&mut self, file: &[u8], mats: [Mat; 3], s: usize) -> Result<CudaEvent, String> {
+        self.ring.copy.wait(&self.spares[s].1).map_err(e("staging wait"))?;
+        self.ring.fill(file, mats, &mut self.spares[s].0)
+    }
+}
+
+impl Ring {
+    /// Lay `mats` out in the ring and copy them into `dst` on the copy stream; the returned event
+    /// fires once all three have landed, and a kernel reading `dst` must wait on it.
+    fn fill(&mut self, file: &[u8], mats: [Mat; 3], dst: &mut [DevMat; 3]) -> Result<CudaEvent, String> {
+        for (m, dm) in mats.iter().zip(dst.iter_mut()) {
+            if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
+                return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
+            }
+            let n = m.bytes();
+            if n > self.slot_bytes || n > dm.w.len() {
+                return Err(format!("GPU: an expert matrix of {n} bytes is larger than its staging slot or its place on the card"));
+            }
+            let (_, ptr, done) = &self.slots[self.next];
+            self.next = (self.next + 1) % self.slots.len();
+            done.synchronize().map_err(e("staging slot"))?;
+            // SAFETY: the slot holds slot_bytes ≥ n, and its last copy has run.
+            let slot = unsafe { std::slice::from_raw_parts_mut(*ptr, n) };
+            let raw = &file[m.offset..m.offset + n];
+            if m.dtype == DType::Q8_0 {
+                split_q8_0_into(raw, m.cols, slot);
+            } else {
+                slot.copy_from_slice(raw);
+            }
+            dm.rows = m.rows as i32;
+            dm.cols = m.cols as i32;
+            dm.f32 = m.dtype == DType::F32;
+            let (dptr, _sync) = dm.w.device_ptr_mut(&self.copy);
+            // SAFETY: dptr holds at least n bytes; the slot stays untouched until `done` fires.
+            unsafe { cudarc::driver::result::memcpy_htod_async(dptr, &*slot, self.copy.cu_stream()) }.map_err(e("copy weights"))?;
+            done.record(&self.copy).map_err(e("staging event"))?;
+        }
+        self.copy.record_event(None).map_err(e("staging event"))
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        let _ = self.copy.synchronize();
+    }
 }
 
 /// Blocks one task of [`split_q8_0_into`] repacks: 139 KB of GGUF, so an expert matrix of the 30B
@@ -1644,6 +1769,11 @@ struct ExpertCache {
     prompt_rows: Option<usize>,
     /// Where `upload` repacks an expert's matrices for their copy to the card.
     staging: Staging,
+    /// While a prompt chunk's choices are placed with a [`Stager`]: an admitted expert gets its
+    /// VRAM now and its weights later, staged in the order the chunk runs them; `pending` holds it
+    /// until then.
+    defer: bool,
+    pending: Vec<(usize, usize)>,
 }
 
 /// A prompt of at most this many tokens runs an expert few of its rows choose on the CPU instead of
@@ -1762,7 +1892,18 @@ impl ExpertCache {
         let Some(mats) = self.upload(stream, file, ex, m)? else { return Ok(false) };
         self.mats.insert((li, ex), (mats, bytes));
         self.held += bytes;
+        if self.defer {
+            self.pending.push((li, ex));
+        }
         Ok(true)
+    }
+
+    /// Free resident `k`. A staged copy into it has always landed by now: the chunk that staged it
+    /// made the compute stream wait for it before running it, and frees run on that stream.
+    fn evict(&mut self, k: (usize, usize)) {
+        let (_, bytes) = self.mats.remove(&k).expect("a resident");
+        self.held -= bytes;
+        self.stats.evicted += 1;
     }
 
     /// Expert `ex`'s three matrices on the card; None when the card has no room for them, which
@@ -1778,7 +1919,9 @@ impl ExpertCache {
     /// Expert `ex`'s three matrices on the card; None when the card has no room for them, with the
     /// budget left as it is. Any other failure is an error.
     fn try_upload(&mut self, stream: &Arc<CudaStream>, file: &[u8], ex: usize, m: &crate::qwen3::Moe) -> Result<Option<[DevMat; 3]>, String> {
-        match m.expert(ex).map(|x| dev_mat_staged(stream, &mut self.staging, file, x)) {
+        let defer = self.defer;
+        let staging = &mut self.staging;
+        match m.expert(ex).map(|x| if defer { dev_alloc(stream, x) } else { dev_mat_staged(stream, staging, file, x) }) {
             [Ok(a), Ok(b), Ok(c)] => Ok(Some([a, b, c])),
             [a, b, c] => {
                 let err = [a.err(), b.err(), c.err()].into_iter().flatten().next().expect("one upload failed");
@@ -1800,10 +1943,8 @@ impl ExpertCache {
     /// Free the coldest resident, for a copy that must reach the card; false with none held.
     fn make_room(&mut self) -> bool {
         let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { return false };
-        let (_, bytes) = self.mats.remove(&k).expect("a resident");
-        self.held -= bytes;
+        self.evict(k);
         self.budget = self.held;
-        self.stats.evicted += 1;
         true
     }
 
@@ -1825,7 +1966,10 @@ impl ExpertCache {
         let t = std::time::Instant::now();
         let admitted = self.admit(stream, file, li, ex, m)?;
         if admitted {
-            self.copied(t.elapsed().as_nanos() as u64);
+            // A deferred admit only took its VRAM; its copy runs later on the copy stream, untimed.
+            if !self.defer {
+                self.copied(t.elapsed().as_nanos() as u64);
+            }
             self.stats.copied_in += 1;
             self.stats.copied_bytes += self.mats[&(li, ex)].1;
         }
@@ -1861,9 +2005,7 @@ impl ExpertCache {
         }
         if let Some((l, x)) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) {
             if self.displaces(i, l * self.per_layer + x) {
-                let (_, bytes) = self.mats.remove(&(l, x)).expect("a resident");
-                self.held -= bytes;
-                self.stats.evicted += 1;
+                self.evict((l, x));
                 if self.copy_in(stream, file, li, ex, m)? {
                     return Ok(());
                 }
@@ -2119,6 +2261,9 @@ pub struct Gpu {
     experts: usize,
     state: Mutex<Option<State>>,
     cache: Mutex<ExpertCache>,
+    /// The staging ring a prompt's experts are copied through, made at the first MoE layer a
+    /// prompt reads; Err when it could not be, and the copies are then made on the compute stream.
+    stage: Mutex<Option<Result<Stager, String>>>,
     /// Weight bytes copied to VRAM (matrices and norms).
     pub placed_bytes: u64,
     /// The opt-in warp level (`warp`), 0 when off: every model's prompt, experts included, multiplies
@@ -2199,6 +2344,20 @@ impl Gpu {
     /// The rope the card computes from the next token on: YaRN, or none.
     pub fn set_yarn(&mut self, y: Option<crate::qwen3::Yarn>) {
         self.cfg.yarn = y;
+    }
+
+    /// The staging ring for experts shaped as `m`'s, made on first use; Err where it could not be
+    /// made, which is said once.
+    fn stager(&self, m: &crate::qwen3::Moe) -> std::sync::MutexGuard<'_, Option<Result<Stager, String>>> {
+        let mut g = self.stage.lock().unwrap();
+        if g.is_none() {
+            let made = Stager::new(&self.stream, m);
+            if let Err(err) = &made {
+                eprintln!("lemur: a prompt's experts are copied without overlap: {err}");
+            }
+            *g = Some(made);
+        }
+        g
     }
 
     /// Open device 0 and copy the first `n` layers to VRAM, and the output norm and head when `head`
@@ -2318,7 +2477,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed, warp: 0 })
+        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0 })
     }
 
     /// Give MoE experts up to `bytes` of VRAM, filled as tokens choose them. `prior`, the use counts
@@ -2979,6 +3138,9 @@ impl Gpu {
                     // The CPU repeats the card's order only for columns in 128s (matmul_card_order).
                     let in_128s = m.expert(0).iter().all(|w| w.cols.is_multiple_of(128));
                     let cpu = if in_128s { cpu_runs(&rows_of, |ex| cache.mats.contains_key(&(li, ex)), cache.prompt_rows) } else { vec![false; ne] };
+                    let mut stage_held = self.stager(m);
+                    let mut stage = stage_held.as_mut().and_then(|r| r.as_mut().ok());
+                    cache.defer = stage.is_some();
                     let mut by: BTreeMap<usize, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
                     for (r, row) in routes.iter().enumerate() {
                         for &(ex, w) in row {
@@ -2994,6 +3156,8 @@ impl Gpu {
                             ws.push(w);
                         }
                     }
+                    cache.defer = false;
+                    let pending: std::collections::HashSet<(usize, usize)> = cache.pending.drain(..).collect();
                     let cpu_ey = self.cpu_experts(&by, &cpu, &h, b, m, file)?;
                     self.stream.memset_zeros(&mut moe).map_err(e("zero experts"))?;
                     let order: Vec<(usize, Vec<i32>, Vec<f32>)> = by.into_iter().map(|(ex, (rs, ws))| (ex, rs, ws)).collect();
@@ -3012,17 +3176,38 @@ impl Gpu {
                     // that finds the card full closes the run first: no copy frees an open run's expert.
                     let joinable = |i: usize| !self.int8_prompt() && !cpu[order[i].0] && order[i].1.len() >= GEMM_MIN;
                     let run_cap = n.ff / c.d_ff.max(1);
-                    let mut run: Vec<(usize, Option<[DevMat; 3]>)> = Vec::new();
+                    // Staged: the copy stream carries expert i + STAGE_AHEAD while the card runs expert i,
+                    // into the VRAM the choices above allocated or into a spare. A run holds its spares
+                    // until it is flushed, and records their events then: a spare an open run holds is
+                    // never refilled, the run is flushed first.
+                    let mut staged: Vec<(Option<usize>, Option<CudaEvent>)> = Vec::with_capacity(order.len());
+                    let mut spares_used = 0usize;
+                    if let Some(st) = stage.as_mut() {
+                        st.ring.copy.join(&self.stream).map_err(e("staging wait"))?;
+                    }
+                    let mut run: Vec<(usize, Option<[DevMat; 3]>, Option<usize>)> = Vec::new();
                     let mut run_rows = 0usize;
                     macro_rules! flush {
                         () => {
                             if !run.is_empty() {
                                 let ms: Vec<(&[DevMat; 3], usize, usize)> = run
                                     .iter()
-                                    .map(|(i, copy)| (copy.as_ref().unwrap_or_else(|| &cache.mats[&(li, order[*i].0)].0), starts[*i], order[*i].1.len()))
+                                    .map(|(i, copy, spare)| {
+                                        let mats = match (copy, spare) {
+                                            (Some(mats), _) => mats,
+                                            (None, Some(s)) => &stage.as_ref().expect("a spare is staged").spares[*s].0,
+                                            (None, None) => &cache.mats[&(li, order[*i].0)].0,
+                                        };
+                                        (mats, starts[*i], order[*i].1.len())
+                                    })
                                     .collect();
                                 self.expert_run(&ms, &h, &ri_all, &wi_all, &mut g, &mut u, &mut ey, &mut moe, &mut qx)?;
                                 drop(ms);
+                                if let Some(st) = stage.as_mut() {
+                                    for s in run.iter().filter_map(|r| r.2) {
+                                        st.spares[s].1.record(&self.stream).map_err(e("staging event"))?;
+                                    }
+                                }
                                 run.clear();
                                 run_rows = 0;
                             }
@@ -3030,11 +3215,36 @@ impl Gpu {
                     }
                     for (i, (ex, rs, _)) in order.iter().enumerate() {
                         let (ex, n) = (*ex, rs.len());
+                        while stage.is_some() && staged.len() < order.len().min(i + 1 + STAGE_AHEAD) {
+                            let x = order[staged.len()].0;
+                            let s = spares_used % STAGE_SPARES;
+                            if !cpu[x] && !cache.mats.contains_key(&(li, x)) && run.iter().any(|r| r.2 == Some(s)) {
+                                flush!();
+                            }
+                            let st = stage.as_mut().expect("checked above");
+                            let next = if cpu[x] {
+                                (None, None)
+                            } else {
+                                match cache.mats.get_mut(&(li, x)) {
+                                    Some((mats, _)) if pending.contains(&(li, x)) => (None, Some(st.ring.fill(file, m.expert(x), mats)?)),
+                                    Some(_) => (None, None),
+                                    None => {
+                                        spares_used += 1;
+                                        (Some(s), Some(st.fill_spare(file, m.expert(x), s)?))
+                                    }
+                                }
+                            };
+                            staged.push(next);
+                        }
+                        if let Some(landed) = staged.get(i).and_then(|t| t.1.as_ref()) {
+                            self.stream.wait(landed).map_err(e("staging wait"))?;
+                        }
+                        let spare_at = staged.get(i).and_then(|t| t.0);
                         if joinable(i) {
                             if run_rows + n > run_cap {
                                 flush!();
                             }
-                            let copy = if cache.mats.contains_key(&(li, ex)) {
+                            let copy = if spare_at.is_some() || cache.mats.contains_key(&(li, ex)) {
                                 None
                             } else {
                                 if run.iter().filter(|r| r.1.is_some()).count() == RUN_COPIES {
@@ -3048,7 +3258,7 @@ impl Gpu {
                                     }
                                 }
                             };
-                            run.push((i, copy));
+                            run.push((i, copy, spare_at));
                             run_rows += n;
                             continue;
                         }
@@ -3065,10 +3275,12 @@ impl Gpu {
                             unsafe { l2.launch(cfg) }.map_err(e("axpy_rows"))?;
                             continue;
                         }
-                        let copied = if cache.mats.contains_key(&(li, ex)) { None } else { Some(cache.upload_spare(&self.stream, file, ex, m)?) };
-                        let [gm, um, dm] = match &copied {
-                            Some(mats) => mats,
-                            None => &cache.mats[&(li, ex)].0,
+                        let spare = stage.as_ref().zip(spare_at).map(|(st, s)| &st.spares[s].0);
+                        let copied = if spare.is_some() || cache.mats.contains_key(&(li, ex)) { None } else { Some(cache.upload_spare(&self.stream, file, ex, m)?) };
+                        let [gm, um, dm] = match (&copied, spare) {
+                            (Some(mats), _) => mats,
+                            (None, Some(mats)) => mats,
+                            (None, None) => &cache.mats[&(li, ex)].0,
                         };
                         let mut l2 = self.stream.launch_builder(&self.f.gather_rows);
                         l2.arg(&mut hg).arg(&h).arg(&ri).arg(&d);
@@ -3082,9 +3294,13 @@ impl Gpu {
                         l2.arg(&mut moe).arg(&ey).arg(&ri).arg(&wi).arg(&d);
                         // SAFETY: ey holds n rows of d, moe b rows of d; ri and wi hold n entries, rows below b.
                         unsafe { l2.launch(cfg) }.map_err(e("axpy_rows"))?;
+                        if let (Some(st), Some((Some(s), _))) = (stage.as_mut(), staged.get(i)) {
+                            st.spares[*s].1.record(&self.stream).map_err(e("staging event"))?;
+                        }
                     }
                     flush!();
                     debug_assert_eq!(run_rows, 0, "the last run is flushed");
+                    drop(stage_held);
                     drop(cache);
                     self.stream.memcpy_dtod(&moe.slice(0..b * c.d_model), &mut h).map_err(e("experts out"))?;
                 }
