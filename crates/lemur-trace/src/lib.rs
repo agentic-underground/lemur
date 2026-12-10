@@ -322,9 +322,28 @@ struct Sample {
     smaps: String,
     io: String,
     peak_rss: u64,
+    /// A token frame has arrived: the prompt is done.
+    decoding: bool,
+    /// When smaps was last walked.
+    walked: Option<Instant>,
 }
 
-fn take_sample(pid: u32, s: &mut Sample) {
+/// The least time between two walks of /proc/<pid>/smaps by the sampler thread.
+pub const SMAPS_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether the sampler thread walks /proc/<pid>/smaps now. Reading smaps walks the page tables of
+/// every mapping, the whole model file included, and on a 30B at 1,008 prompt tokens that walk,
+/// every 50 ms, put 1.6 s on the first token while the prompt faulted the same pages in. So no
+/// walk until the first token has arrived, and then at most one every `SMAPS_EVERY`.
+pub fn smaps_due(decoding: bool, last: Option<Instant>, now: Instant) -> bool {
+    decoding && last.is_none_or(|t| now.duration_since(t) >= SMAPS_EVERY)
+}
+
+/// status and io always — the kernel keeps them as counters; smaps when `smaps_due`, or when
+/// `last` says this is the final reading of the run.
+fn take_sample(pid: u32, s: &mut Sample, last: bool) {
+    let now = Instant::now();
+    let walk = last || smaps_due(s.decoding, s.walked, now);
     let rd = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
     let status = rd("status");
     if status_field(&status, "VmRSS").is_none() {
@@ -337,6 +356,13 @@ fn take_sample(pid: u32, s: &mut Sample) {
     }
     // status and smaps are kept as ONE reading, taken while the weights were mapped, so the
     // process figures and the weight residency describe the same instant.
+    if !walk {
+        if s.smaps.is_empty() {
+            s.status = status;
+        }
+        return;
+    }
+    s.walked = Some(now);
     let smaps = rd("smaps");
     if gguf_rss(&smaps).is_some() {
         s.smaps = smaps;
@@ -453,7 +479,7 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
         let (sample, vram, done, nvml) = (sample.clone(), vram.clone(), done.clone(), nvml.clone());
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                take_sample(pid, &mut sample.lock().unwrap());
+                take_sample(pid, &mut sample.lock().unwrap(), false);
                 if let Some(probe) = nvml.as_ref() {
                     let on = probe.process_devices(pid);
                     if let Some(v) = vram.lock().unwrap().as_mut() {
@@ -498,6 +524,7 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             }
         }
         if tokens.len() > had {
+            sample.lock().unwrap().decoding = true;
             io.note(io_now(pid), tokens.len());
             if tokens.len() % 8 == 1 {
                 let now = anon_now(pid);
@@ -520,13 +547,13 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
             }
         }
         if tokens.len() % 8 == 1 {
-            take_sample(pid, &mut sample.lock().unwrap());
+            take_sample(pid, &mut sample.lock().unwrap(), false);
         }
         out.write_all(&text)?;
         out.flush()?;
     }
     // The stream closed: the process is about to exit. One last reading while its maps exist.
-    take_sample(pid, &mut sample.lock().unwrap());
+    take_sample(pid, &mut sample.lock().unwrap(), true);
     let status = child.wait()?;
     let total = t0.elapsed().as_secs_f64();
     done.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -692,6 +719,17 @@ pub fn render(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_weights_page_walk_waits_for_the_first_token_then_runs_once_a_second() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert!(!smaps_due(false, None, at(0)), "never during the prompt: the walk races its page faults");
+        assert!(!smaps_due(false, None, at(60_000)), "however long the prompt takes");
+        assert!(smaps_due(true, None, at(0)), "at the first token");
+        assert!(!smaps_due(true, Some(at(1_000)), at(1_999)), "not twice within a second");
+        assert!(smaps_due(true, Some(at(1_000)), at(2_000)), "again a second later");
+    }
 
     #[test]
     fn a_cold_start_that_left_the_file_cached_is_refused_and_says_why() {

@@ -64,12 +64,13 @@ fn warm_err(extra: &[&str], tokens: usize, tag: &str) -> (serde_json::Value, Str
 }
 
 /// What the expert cache did, from the run's stderr line `lemur: experts — chosen N, in VRAM N,
-/// copied in N (N MiB), on the CPU N; evicted N, holding N (N MiB)`.
+/// copied in N (N MiB), copied for one chunk N, on the CPU N; evicted N, holding N (N MiB)`.
 struct CacheLine {
     chosen: u64,
     in_vram: u64,
     copied_in: u64,
     copied_mib: u64,
+    for_a_chunk: u64,
     on_cpu: u64,
     held_mib: u64,
 }
@@ -85,6 +86,7 @@ fn cache_line(stderr: &str) -> CacheLine {
         in_vram: after("in VRAM"),
         copied_in: after("copied in"),
         copied_mib: after("("),
+        for_a_chunk: after("copied for one chunk"),
         on_cpu: after("on the CPU"),
         held_mib: line.rsplit('(').next().and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no held MiB in {line:?}")),
     }
@@ -251,10 +253,14 @@ fn a_person_runs_a_moe_twice_and_the_counts_keep_both_runs() {
     assert!(total >= 48 * 8 * 127, "{total} expert uses recorded");
 
     // The run says what its expert cache did with every choice: each was already in VRAM, copied in
-    // then, or computed on the CPU.
+    // then, copied for one prompt chunk, or computed on the CPU.
     let c1 = cache_line(&first_err);
     assert_eq!(c1.chosen, total, "the cache counted {} choices and the use counts hold {total}", c1.chosen);
-    assert_eq!(c1.in_vram + c1.copied_in + c1.on_cpu, c1.chosen, "every choice is one of in VRAM, copied in or on the CPU");
+    assert_eq!(
+        c1.in_vram + c1.copied_in + c1.for_a_chunk + c1.on_cpu,
+        c1.chosen,
+        "every choice is one of in VRAM, copied in, copied for one chunk or on the CPU"
+    );
     assert!(c1.copied_in > 0 && c1.copied_mib >= c1.copied_in * 4, "{} experts copied in as {} MiB", c1.copied_in, c1.copied_mib);
 
     // The second run makes the same choices, and the file keeps both runs': nothing it carried is lost.

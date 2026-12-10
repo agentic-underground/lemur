@@ -107,6 +107,25 @@ two medians in the table. Exact lemur decodes 1.41× and 1.40× faster than llam
 this race correctly. With `--fast-prompt`, lemur's text after the answer differed from the exact
 run's at both lengths.
 
+**`--warp-speed` on Qwen3-30B-A3B (Q8_0), lemur at `5d87f64`** (on main as `89fb4b8`, after two
+other commits), 2026-12-10. `--warp-speed` is the
+name of the switch `--fast-prompt` was; the two, and `--warp`, are one opt-in flag, and it now takes
+any model whose layers are on the card, the 30B's experts included. One binary, with and without
+the flag, on the RTX 3090 at the board's 30B placement (`--vram 48 --vram-experts 8 --experts-file
+none`), four rounds each, alternated, the card otherwise empty. The prompts are repeated sentences
+sized near the board's two lengths, not the RULER rows. Time is from ready to the first token, as
+lemur's `--trace` reports it, with `--trace` on in both arms.
+
+| prompt tokens | default, median of 4 | runs (ms) | `--warp-speed`, median of 4 | runs (ms) | speed-up |
+|---|---|---|---|---|---|
+| 236 | 4255 ms | 5099 · 4099 · 3904 · 4411 | **3833 ms** | 4122 · 3678 · 3774 · 3892 | 1.11× |
+| 1064 | 5008 ms | 5017 · 5040 · 5000 · 4980 | **4045 ms** | 4050 · 4041 · 4019 · 4259 | 1.24× |
+
+The 236-token runs scatter by more than their difference, so read that row as a smaller gain, not a
+firm 11%. Three answers, 96 tokens each, came out byte-identical with and without the flag: a
+number placed inside a 1,064-token text was found, why the sky is blue, and 17 × 23 = 391. The two
+short prompts may be too short for the flag's int8 path, so the long one is the one that tested it.
+
 **On the CPU only** (the server's 32 threads, no GPU in the container), each runtime on its own default
 thread count. Other services kept the machine's load average near 3.9 and were not paused, so the
 CPU runs scatter more than the card's.
@@ -584,6 +603,49 @@ bench-press one --runtime llama-server --bin path/to/llama-server --model Qwen3-
 3840-token one: the prompt fills the
 context less the 256 tokens to generate and the chat template. `bench-press` is the harness at
 [agentic-underground/bench-press](https://github.com/agentic-underground/bench-press).
+
+## `--trace` no longer slows the run it measures — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `948ae49` against `0a943ea`, the server, 2026-12-10
+
+`--trace` used to read the process's `/proc/<pid>/smaps` every 50 ms. That walks the page tables of
+every mapping, the 32 GB model file's included, while the prompt is faulting those same pages in.
+`948ae49` reads only the kernel's counters (`status`, `io`) until the first token. After that it
+walks the mapping at most once a second, and once more as the run ends.
+
+**On the 30B at a 1008-token prompt, `--trace` now costs about 0.5 s, against 3.9 s before, and the
+traced first token fell from 6.60 s to 3.65 s.** Without `--trace` the two builds take the same
+time, so only the instrument changed.
+
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, the other card hidden, lemur's own
+placement (no placement flags), `--experts-file none`. The 1008-token prompt is a RULER
+needle-in-a-haystack document, and each run generates one token. Four setups, each build with and
+without `--trace`, run four rounds with the order reversed every other round, in one hold. The
+server's load average was 3.94 at the start and 3.4–5.2 during the runs. All 16 runs wrote the same
+text. Wall is spawn to exit. First token and from ready are `lemur-trace`'s own clock, so they exist
+only for the traced runs.
+
+| lemur | `--trace` | wall, median of 4 | runs | first token, median | from ready, median |
+|---|---|---|---|---|---|
+| `0a943ea` | off | 4.79 s | 4.79 · 4.79 · 4.79 · 4.81 | — | — |
+| `948ae49` | off | 4.80 s | 4.78 · 4.83 · 4.90 · 4.75 | — | — |
+| `0a943ea` | on | 8.73 s | 7.75 · 8.66 · 8.80 · 8.83 | 6.60 s | 6.10 s |
+| `948ae49` | on | **5.34 s** | 5.33 · 5.35 · 5.39 · 5.25 | **3.65 s** | **3.16 s** |
+
+**A traced first token is now within about 0.5 s of an untraced run's, not equal to it.** The
+remaining 0.54 s of wall is not split here: an untraced run prints no first-token clock, so how
+much of it falls before the first token and how much is the trace's own start and end (NVML, the
+final walk) was not measured.
+
+bench-press passes `--trace` to lemur, and only to lemur: every other runtime is timed by its own
+account. So lemur's rows from before `948ae49`, the table below included, were measured with the
+old sampler. How much it added at each of those commits was not measured; those rows will be raced
+again.
+
+```sh
+lemur run --model Qwen3-30B-A3B-Q8_0.gguf --raw --max-tokens 1 --ctx 1280 --experts-file none \
+    --prompt-file doc.txt
+lemur run --model Qwen3-30B-A3B-Q8_0.gguf --raw --max-tokens 1 --ctx 1280 --experts-file none \
+    --prompt-file doc.txt --trace --trace-out trace.json
+```
 
 ## The first token, from launch and from ready — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `d74cdae`, 2026-12-10
 

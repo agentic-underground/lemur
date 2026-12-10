@@ -55,6 +55,9 @@ pub const MOE_PROMPT_CHUNK: usize = 1024;
 /// The buffers are sized to the prompt, so a short one pays nothing for the long limit.
 pub const DENSE_PROMPT_CHUNK: usize = 1024;
 
+/// The highest warp level built (`Model::warp`); levels run 1 to 10 and the rest are refused.
+pub const WARP_BUILT: u8 = 1;
+
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
     pub fn open(path: &Path) -> Result<Model, String> {
@@ -271,10 +274,14 @@ impl Model {
         self.kv = kv;
     }
 
-    /// The opt-in fast prompt, which CHANGES THE TEXT (`gpu::Gpu::fast_prompt`): call after placing
-    /// the model. True when it took: a dense model wholly in VRAM, on a card with int8 tensor cores.
-    pub fn fast_prompt(&mut self) -> Result<bool, String> {
-        self.gpu.as_mut().map_or(Ok(false), |g| g.fast_prompt())
+    /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
+    /// call after placing the model. True when it took: any model wholly in VRAM, on a card with int8
+    /// tensor cores. A level not built is an error.
+    pub fn warp(&mut self, level: u8) -> Result<bool, String> {
+        if level == 0 || level > WARP_BUILT {
+            return Err(format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}"));
+        }
+        self.gpu.as_mut().map_or(Ok(false), |g| g.warp(level))
     }
 
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in

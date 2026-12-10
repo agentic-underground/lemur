@@ -2382,6 +2382,56 @@ mod tests {
     }
 
     #[test]
+    fn under_warp_a_model_with_experts_reads_its_prompt_in_int8_as_near_a_token_at_a_time_as_a_dense_one() {
+        let _card = crate::gpu::card_shared();
+        // Warp waives text identity for every model: the experts and the attention multiply in int8
+        // too. What it may not waive is sense: chunks of 64 stay within the dense int8 tolerance of a
+        // token at a time at the last logits and at nearly every position of the cache.
+        let mut rnd = xorshift(0x0a7b_5eed_0030_0b0b);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
+        let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        if !gpu.has_int8_mma() {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        assert_eq!(gpu.warp_level(), 0, "no warp until asked");
+        let past = crate::WARP_BUILT + 1;
+        let e = gpu.warp(past).expect_err("a level past the built ones is refused");
+        assert!(e.contains(&format!("warp level {past} is not built")), "{e}");
+        assert_eq!(gpu.warp_level(), 0, "a refused level leaves warp off");
+        assert!(gpu.warp(1).unwrap(), "warp takes on a model with experts wholly in VRAM");
+        assert_eq!(gpu.warp_level(), 1, "the level asked for is the level in force");
+        assert!(gpu.int8_prompt(), "under warp a model with experts reads its prompt in int8");
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        gpu.begin(384).unwrap();
+        let mut one = net.session(384, KvType::F32);
+        for &t in &tokens {
+            net.next_token(&file, Some(&gpu), &mut one, t).unwrap();
+        }
+        let (logits, kc, vc) = gpu.on_card(tokens.len()).unwrap();
+        gpu.begin(384).unwrap();
+        let mut s = net.session(384, KvType::F32);
+        net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+        let (l2, k2, v2) = gpu.on_card(tokens.len()).unwrap();
+        assert_eq!(s.pos, one.pos, "the position");
+        let last = rel_err(&l2, &logits);
+        println!("warp, experts, chunks of 64: the last logits {last:.3e} of the largest value from one token at a time");
+        assert!(last <= CHUNK_TOL_INT8, "warp, experts, chunks of 64: the last logits {last:.3e} away from one token at a time");
+        // A position whose rounding tips a near-tied router to another expert is far off, as its text
+        // may be; every other position must be as near as a dense model's.
+        let kvd = kc[0].len() / tokens.len();
+        for li in 0..kc.len() {
+            for (name, got, want) in [("keys", &k2[li], &kc[li]), ("values", &v2[li], &vc[li])] {
+                let far = (0..tokens.len()).filter(|&t| rel_err(&got[t * kvd..(t + 1) * kvd], &want[t * kvd..(t + 1) * kvd]) > CHUNK_TOL_INT8).count();
+                println!("warp, experts, chunks of 64: layer {li}'s {name}: {far} of {} positions beyond the dense tolerance", tokens.len());
+                assert!(far * 8 <= tokens.len(), "warp, experts, chunks of 64: layer {li}'s {name} are beyond the dense tolerance at {far} of {} positions", tokens.len());
+            }
+        }
+    }
+
+    #[test]
     fn a_model_with_experts_reads_a_prompt_to_the_same_bits_in_chunks_of_984_1024_or_1312() {
         // The 30B's prompt chunk may be any size from GEMM_MIN on without moving a bit: each row's
         // sums run in one order whatever the chunk around it. An f16 cache, as the 30B reads with;

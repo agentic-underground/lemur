@@ -24,6 +24,47 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// How far --warp-speed trades the default's exact text for speed: a level from 1 to 10.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WarpSpeed(u8);
+
+impl WarpSpeed {
+    /// The prompt's matrices in int8, one scale per weight row and per token.
+    const INT8: WarpSpeed = WarpSpeed(1);
+}
+
+/// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
+use lemur::WARP_BUILT;
+
+fn warp_level(s: &str) -> Result<WarpSpeed, String> {
+    if s == "int8" {
+        return Ok(WarpSpeed::INT8);
+    }
+    match s.parse::<i64>() {
+        Ok(n @ 1..=10) if n as u8 <= WARP_BUILT => Ok(WarpSpeed(n as u8)),
+        Ok(n @ 1..=10) => Err(format!("warp level {n} is not built yet; the highest built is {WARP_BUILT}")),
+        _ => Err(format!("{s} is not a warp level: a level is 1 to 10, or int8 for level 1")),
+    }
+}
+
+/// The command line, with `--warp-speed N` (or its aliases) read as `--warp-speed=N` when N is a bare
+/// number, so the level may follow after a space and a space never takes anything else.
+fn parse_cli(argv: impl Iterator<Item = String>) -> Result<Cli, clap::Error> {
+    let mut out: Vec<String> = Vec::new();
+    let mut argv = argv.peekable();
+    while let Some(a) = argv.next() {
+        let warp = matches!(a.as_str(), "--warp-speed" | "--warp" | "--fast-prompt");
+        match argv.peek() {
+            Some(n) if warp && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+                let n = argv.next().expect("peeked");
+                out.push(format!("{a}={n}"));
+            }
+            _ => out.push(a),
+        }
+    }
+    Cli::try_parse_from(out)
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Generate an answer from a model.
@@ -116,13 +157,15 @@ struct RunArgs {
     /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
     kv_f32: bool,
-    /// Read the prompt faster on the card, AND CHANGE THE TEXT: a dense model wholly in VRAM, on a card
+    /// Read the prompt faster on the card, AND CHANGE THE TEXT: a model wholly in VRAM, on a card
     /// with int8 tensor cores, multiplies the prompt's matrices in int8 with one scale per weight row
     /// and one per token, instead of the exact default's scale per 32 values. The answer can differ
     /// from the default's and from the CPU's; decode is unchanged. Off by default. Elsewhere it says
     /// so and does nothing. About 0.45 GB more VRAM on Qwen3-0.6B.
-    #[arg(long)]
-    fast_prompt: bool,
+    /// LEVEL is 1 to 10, after = or a space; bare, or =int8, is level 1, the only one built so far.
+    /// --warp and --fast-prompt are the same switch.
+    #[arg(long = "warp-speed", value_name = "LEVEL", aliases = ["warp", "fast-prompt"], num_args = 0..=1, require_equals = true, default_missing_value = "int8", value_parser = warp_level)]
+    warp_speed: Option<WarpSpeed>,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -153,7 +196,8 @@ fn main() -> ExitCode {
     if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
         std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     }
-    match Cli::parse().cmd {
+    let cli = parse_cli(std::env::args()).unwrap_or_else(|e| e.exit());
+    match cli.cmd {
         Cmd::Run(mut args) => {
             if let Some(f) = &args.prompt_file {
                 match std::fs::read_to_string(f) {
@@ -194,7 +238,7 @@ fn main() -> ExitCode {
             let (place, from) = chosen.unwrap_or_else(|| (opened.as_ref().and_then(|m| fitted(&args, m)).unwrap_or(CPU_ONLY), None));
             if args.trace {
                 // A flag that changes what runs makes it another placement than the file's row.
-                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32 && !args.fast_prompt);
+                let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32 && args.warp_speed.is_none());
                 traced(&args, place, learns.as_deref(), opened.as_ref())
             } else {
                 drop(opened);
@@ -490,10 +534,10 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     if a.kv_f32 {
         model.set_kv(lemur::qwen3::KvType::F32);
     }
-    if a.fast_prompt {
-        match model.fast_prompt() {
-            Ok(true) => eprintln!("lemur: --fast-prompt is on: the prompt multiplies in int8 per row and per token, and the text can differ from the default's"),
-            Ok(false) => eprintln!("lemur: --fast-prompt does nothing here: it needs a dense model wholly in VRAM on a card with int8 tensor cores"),
+    if let Some(WarpSpeed(level)) = a.warp_speed {
+        match model.warp(level) {
+            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt multiplies in int8 per row and per token, and the text can differ from the default's"),
+            Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
             Err(e) => {
                 eprintln!("lemur: {e}");
                 return ExitCode::from(EXIT_NO_VRAM);
@@ -529,11 +573,12 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     let _ = writeln!(out);
     if let Some(s) = model.expert_stats() {
         eprintln!(
-            "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), on the CPU {}; evicted {}, holding {} ({} MiB)",
+            "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), copied for one chunk {}, on the CPU {}; evicted {}, holding {} ({} MiB)",
             s.chosen,
             s.in_vram,
             s.copied_in,
             s.copied_bytes >> 20,
+            s.for_a_chunk,
             s.on_cpu,
             s.evicted,
             s.held,
@@ -621,8 +666,8 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     if a.kv_f32 {
         cmd.arg("--kv-f32");
     }
-    if a.fast_prompt {
-        cmd.arg("--fast-prompt");
+    if let Some(WarpSpeed(level)) = a.warp_speed {
+        cmd.arg(format!("--warp-speed={level}"));
     }
     cmd.args(["--prompt-chunk", &a.prompt_chunk.to_string()]);
     if let Some(c) = a.ctx {
@@ -665,4 +710,49 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
 
 fn serde_json_string(r: &lemur_trace::Report) -> String {
     lemur_trace::to_json(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warp_of(args: &[&str]) -> Result<Option<WarpSpeed>, String> {
+        let mut argv = vec!["lemur", "run", "--model", "m", "--prompt", "p"];
+        argv.extend_from_slice(args);
+        match parse_cli(argv.into_iter().map(String::from)).map_err(|e| e.to_string())?.cmd {
+            Cmd::Run(a) => Ok(a.warp_speed),
+            _ => Err("not run".into()),
+        }
+    }
+
+    #[test]
+    fn warp_speed_warp_and_fast_prompt_are_one_switch_whose_bare_form_is_today_s_int8() {
+        assert_eq!(warp_of(&[]), Ok(None), "off by default");
+        for spelling in ["--warp-speed", "--warp", "--fast-prompt"] {
+            assert_eq!(warp_of(&[spelling]), Ok(Some(WarpSpeed::INT8)), "{spelling} alone");
+        }
+        assert_eq!(warp_of(&["--warp-speed=int8"]), Ok(Some(WarpSpeed::INT8)), "a level named");
+        assert!(warp_of(&["--warp-speed=int4"]).is_err(), "a level that does not exist is refused");
+        assert_eq!(warp_of(&["--warp-speed", "--raw"]).map(|w| w.is_some()), Ok(true), "a bare switch does not eat the next flag");
+    }
+
+    #[test]
+    fn warp_speed_takes_a_level_from_1_to_10_after_an_equals_or_as_the_next_bare_number() {
+        assert_eq!(WarpSpeed::INT8, WarpSpeed(1), "today's int8 is level 1");
+        for args in [&["--warp-speed=1"][..], &["--warp-speed", "1"], &["--warp", "1"], &["--fast-prompt=1"]] {
+            assert_eq!(warp_of(args), Ok(Some(WarpSpeed(1))), "{args:?}");
+        }
+        for level in 2..=10 {
+            let e = warp_of(&["--warp-speed", &level.to_string()]).expect_err("a level not built yet");
+            assert!(e.contains(&format!("warp level {level} is not built yet")), "{level}: {e}");
+            assert!(warp_of(&[&format!("--warp-speed={level}")]).is_err(), "={level} is refused too");
+        }
+        for bad in ["0", "11", "-1"] {
+            let e = warp_of(&[&format!("--warp-speed={bad}")]).expect_err(bad);
+            assert!(e.contains("1 to 10"), "{bad}: {e}");
+        }
+        // A space-separated value is taken only when it is a bare number: never a flag, never a word.
+        assert_eq!(warp_of(&["--warp-speed", "--kv-f32"]).map(|w| w.is_some()), Ok(true), "the next flag is not a level");
+        assert!(warp_of(&["--warp-speed", "int8"]).is_err(), "a word after a space is not a level, and run takes no positional");
+    }
 }

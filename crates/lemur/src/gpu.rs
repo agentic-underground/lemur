@@ -1647,13 +1647,15 @@ fn cpu_runs(rows_of: &[usize], resident: impl Fn(usize) -> bool, prompt_rows: Op
 type CpuExpertsOut = (CudaSlice<f32>, HashMap<usize, usize>);
 
 /// What the expert cache did with this run's choices. Every choice is exactly one of `in_vram`,
-/// `copied_in` or `on_cpu`; `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
+/// `copied_in`, `for_a_chunk` (a prompt copied it to the card for its chunk only) or `on_cpu`;
+/// `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExpertStats {
     pub chosen: u64,
     pub in_vram: u64,
     pub copied_in: u64,
     pub copied_bytes: u64,
+    pub for_a_chunk: u64,
     pub on_cpu: u64,
     pub evicted: u64,
     pub held: u64,
@@ -1679,6 +1681,7 @@ impl ExpertStats {
             in_vram: self.in_vram - earlier.in_vram,
             copied_in: self.copied_in - earlier.copied_in,
             copied_bytes: self.copied_bytes - earlier.copied_bytes,
+            for_a_chunk: self.for_a_chunk - earlier.for_a_chunk,
             on_cpu: self.on_cpu - earlier.on_cpu,
             evicted: self.evicted - earlier.evicted,
             ..*self
@@ -1828,7 +1831,12 @@ impl ExpertCache {
                 }
             }
         }
-        self.stats.on_cpu += 1;
+        // A prompt's miss is copied to the card for its chunk; decode's runs on the CPU.
+        if left.is_none() {
+            self.stats.for_a_chunk += 1;
+        } else {
+            self.stats.on_cpu += 1;
+        }
         Ok(())
     }
 
@@ -2070,6 +2078,9 @@ pub struct Gpu {
     cache: Mutex<ExpertCache>,
     /// Weight bytes copied to VRAM (matrices and norms).
     pub placed_bytes: u64,
+    /// The opt-in warp level (`warp`), 0 when off: every model's prompt, experts included, multiplies
+    /// in int8, and the text can differ from the default's.
+    warp: u8,
 }
 
 /// The rope kernel's YaRN arguments (frequency scale, ramp low, ramp high, mscale): all 0 when the
@@ -2079,15 +2090,21 @@ fn yarn_args(y: Option<&crate::qwen3::Yarn>) -> (f32, f32, f32, f32) {
 }
 
 impl Gpu {
-    /// The opt-in fast prompt, which CHANGES THE TEXT: from now on a prompt chunk's matrices multiply
-    /// as int8 with one scale per weight row and one per token, summed in int32 over the whole row,
-    /// instead of the exact default's per-32 blocks. Each layer's Q8_0 matrices get a rounded copy on
-    /// the card, about as many bytes again as their quants. Decode is unchanged. Whether it took: only
-    /// a dense model on a card with mma over s8 has the int8 prompt to make fast.
-    pub fn fast_prompt(&mut self) -> Result<bool, String> {
-        let Some(rows_f) = self.f.fast_rows.as_ref().filter(|_| self.int8_prompt() && self.can_prefill()) else {
+    /// Warp speed at `level`, 1 to `crate::WARP_BUILT`, which CHANGES THE TEXT; a level past it is
+    /// refused and leaves warp off. Level 1: from now on a prompt chunk's matrices multiply as int8
+    /// with one scale per weight row and one per token, summed in int32 over the whole row, instead
+    /// of the exact default's per-32 blocks; each layer's Q8_0 matrices get a rounded copy on the
+    /// card, about as many bytes again as their quants. Decode is unchanged. Whether it took: it
+    /// needs every layer on a card with mma over s8.
+    pub fn warp(&mut self, level: u8) -> Result<bool, String> {
+        if level == 0 || level > crate::WARP_BUILT {
+            return Err(format!("warp level {level} is not built: the levels built are 1 to {}", crate::WARP_BUILT));
+        }
+        if self.f.fast_rows.is_none() || self.f.mma.is_none() || !self.can_prefill() {
             return Ok(false);
-        };
+        }
+        self.warp = level;
+        let rows_f = self.f.fast_rows.as_ref().expect("checked above");
         for l in &mut self.layers {
             let mut ms = vec![&mut l.q, &mut l.k, &mut l.v, &mut l.o];
             if let DevFfn::Dense { gate, up, down } = &mut l.ffn {
@@ -2110,9 +2127,14 @@ impl Gpu {
         Ok(true)
     }
 
-    /// Whether the opt-in fast prompt is on (`fast_prompt`).
+    /// Whether warp's per-row copies are on (`warp`).
     fn fast(&self) -> bool {
         self.layers.first().is_some_and(|l| l.q.fast.is_some())
+    }
+
+    /// The warp level in force, 0 when off.
+    pub fn warp_level(&self) -> u8 {
+        self.warp
     }
 
     /// x's `b` tokens of `cols` f32 values rounded once with one scale a token into qx.tq and qx.t,
@@ -2252,7 +2274,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed })
+        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, placed_bytes: placed, warp: 0 })
     }
 
     /// Give MoE experts up to `bytes` of VRAM, filled as tokens choose them. `prior`, the use counts
@@ -2459,9 +2481,10 @@ impl Gpu {
     }
 
     /// Whether a chunk of `b` rows multiplies on the exact int8 path, so its matrix inputs are rounded
-    /// per 32 by the kernel before them. The fast prompt rounds per token in the matmul instead.
+    /// per 32 by the kernel before them. The fast prompt rounds per token in the matmul instead. Never
+    /// on a model with experts, whose router and expert gather read the norm's f32 output.
     fn rounds(&self, b: usize) -> bool {
-        b >= GEMM_MIN && self.int8_prompt() && !self.fast()
+        b >= GEMM_MIN && self.int8_prompt() && !self.fast() && self.experts == 0
     }
 
     /// `add_rmsnorm_rows` over a chunk of `rows`, which on the int8 path also rounds h into qx in the
@@ -2609,6 +2632,15 @@ impl Gpu {
                 // scales; y has b*rows floats.
                 return unsafe { l.launch(cfg) }.map_err(e("q8_mma_gemm")).map(|_| ());
             }
+        }
+        self.matmul_f32(m, x, y, b)
+    }
+
+    /// `y = m · x` for `b` columns of a Q8_0 m, x's f32 activations never rounded: the GEMM from
+    /// GEMM_MIN on, the column-at-a-time matmul below it.
+    fn matmul_f32(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize) -> Result<(), String> {
+        let bi = b as i32;
+        if b >= GEMM_MIN {
             let cfg = LaunchConfig {
                 grid_dim: ((m.rows as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
                 block_dim: (128, 1, 1),
@@ -2666,10 +2698,16 @@ impl Gpu {
         Ok((logits, kc, vc))
     }
 
+    /// Whether the card has mma over s8.
+    pub fn has_int8_mma(&self) -> bool {
+        self.f.mma.is_some()
+    }
+
     /// Whether a prompt chunk's matrices round their activations to int8 for the tensor cores: on a
-    /// card with mma over s8, for a dense model only; a model with experts keeps the f32 GEMM.
+    /// card with mma over s8, for a dense model; a model with experts keeps the f32 GEMM, so its text
+    /// stays the default's, unless warp is on.
     pub fn int8_prompt(&self) -> bool {
-        self.f.mma.is_some() && self.experts == 0
+        self.f.mma.is_some() && (self.experts == 0 || self.warp > 0)
     }
 
     /// Whether `prefill` can read a prompt on this placement: every layer and the head in VRAM, every
@@ -2840,7 +2878,7 @@ impl Gpu {
                     let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else {
                         return Err(format!("GPU: layer {li} was placed as MoE and the model's is dense"));
                     };
-                    self.mat_rows(router, &h, &mut sc, b, &mut qx)?;
+                    self.mat_rows(router, &h, &mut sc, b)?;
                     let mut sv = vec![0.0f32; b * ne];
                     self.stream.memcpy_dtoh(&sc.slice(0..b * ne), &mut sv).map_err(e("download scores"))?;
                     self.stream.synchronize().map_err(e("sync"))?;
@@ -2860,6 +2898,7 @@ impl Gpu {
                             if cpu[ex] {
                                 // Counted, and left off the card: decode decides whether it earns a copy.
                                 cache.count(li, ex);
+                                cache.stats.on_cpu += 1;
                             } else {
                                 cache.chosen(&self.stream, file, li, ex, m, None)?;
                             }
@@ -2921,10 +2960,11 @@ impl Gpu {
     }
 
     /// `y = m · x` for `b` columns of x, row after row: `matvec`'s arithmetic per column for an F32
-    /// matrix, `matmul`'s for Q8_0.
-    fn mat_rows(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize, qx: &mut Q8x) -> Result<(), String> {
+    /// matrix, `matmul_f32`'s for Q8_0: a router's activations are never rounded, even under warp,
+    /// since a rounded score can choose another expert.
+    fn mat_rows(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize) -> Result<(), String> {
         if !m.f32 {
-            return self.matmul(m, x, y, b, qx);
+            return self.matmul_f32(m, x, y, b);
         }
         let wpb = 4u32;
         let cfg = LaunchConfig { grid_dim: ((m.rows as u32).div_ceil(wpb), b as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
