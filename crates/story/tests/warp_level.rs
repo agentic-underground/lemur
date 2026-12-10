@@ -27,7 +27,14 @@ fn a_script_reads_the_warp_level_a_run_engaged_from_one_field() {
         levels(&a)
     };
     assert_eq!(run(&["--vram", "0"]), vec![0], "the exact default on the CPU");
-    assert_eq!(run(&["--vram", "0", "--warp-speed=1"]), vec![0], "--warp-speed on the CPU does nothing, and says 0");
+    // Level 1 on the CPU is the prompt's warp softmax, wherever every layer runs on the CPU.
+    assert_eq!(run(&["--vram", "0", "--warp-speed=1"]), vec![1], "--warp-speed=1 on the CPU is its warp softmax");
+    // Level 2 on the CPU adds G10's rows, made where the CPU packs a dense model: one with AVX-VNNI.
+    // Without it the softmax alone runs, level 1.
+    let vnni = std::fs::read_to_string("/proc/cpuinfo").map(|c| c.lines().any(|l| l.starts_with("flags") && l.split_whitespace().any(|f| f == "avx_vnni"))).unwrap_or(false);
+    assert_eq!(run(&["--vram", "0", "--warp-speed=2"]), vec![if vnni { 2 } else { 1 }], "--warp-speed=2 on the CPU is G10's rows where the CPU has AVX-VNNI (it has: {vnni}), else the softmax");
+    // Level 3 on the CPU adds int8 attention scores (G15), on AVX-VNNI as well.
+    assert_eq!(run(&["--vram", "0", "--warp-speed=3"]), vec![if vnni { 3 } else { 1 }], "--warp-speed=3 on the CPU is int8 attention scores where the CPU has AVX-VNNI (it has: {vnni}), else the softmax");
     let text = std::env::temp_dir().join(format!("lemur-warp-level-{}.txt", std::process::id()));
     std::fs::write(&text, " was asleep").unwrap();
     let scored = levels(&["score", "--model", "qwen3-0.6b", "--raw", "--prompt", "The lemur", "--text-file", text.to_str().unwrap(), "--vram", "0"]);

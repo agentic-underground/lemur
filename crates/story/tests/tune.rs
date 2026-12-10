@@ -63,6 +63,27 @@ fn holders(path: &std::path::Path) -> String {
     if names.is_empty() { "nobody /proc/locks can name".into() } else { names.join("; ") }
 }
 
+/// The load average, when tune refused to crown a winner because the machine was busy (exit 8 and
+/// its own words); None for any other outcome. A story that expects a winner skips on this: on a
+/// server shared with other runs the refusal is the right answer, not a failure of the story.
+fn busy_refusal(out: &std::process::Output) -> Option<String> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    (out.status.code() == Some(8) && stderr.contains("lemur tune: the machine was busy")).then(load_now)
+}
+
+/// The load average now, its three readings.
+fn load_now() -> String {
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    load.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+}
+
+/// The flags of `cands` when there are some and tune marked every one of them disturbed: then no
+/// assertion about which of them wins can be read, because tune rightly let none of them win.
+fn all_disturbed<'a>(cands: impl IntoIterator<Item = &'a serde_json::Value>) -> Option<Vec<String>> {
+    let cands: Vec<&serde_json::Value> = cands.into_iter().collect();
+    (!cands.is_empty() && cands.iter().all(|c| c["verdict"] == "disturbed")).then(|| cands.iter().map(|c| c["flags"].as_str().unwrap_or("?").to_string()).collect())
+}
+
 fn runs(c: &serde_json::Value) -> Vec<f64> {
     c["decode_tok_s"]["runs"].as_array().expect("runs").iter().map(|x| x.as_f64().unwrap()).collect()
 }
@@ -112,6 +133,9 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
             .arg(&placement),
     )
     .wait();
+    if let Some(load) = busy_refusal(&out) {
+        return println!("SKIPPED — the machine was busy (load {load}); tune refused to crown a winner, as it should");
+    }
     // Tune held the model to itself; the run below takes it in turn.
     let _lock = model_lock(MODEL_FILE);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -174,6 +198,12 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
     let all = cands.iter().find(|c| c["layers"].as_array().unwrap().iter().all(|l| l == "vram")).expect("an all-VRAM candidate");
     assert_eq!(all["verdict"], "over_budget", "{all}");
 
+    // Every placement with layers in VRAM that fits the budget came out disturbed, so tune rightly
+    // crowned the CPU: the VRAM winner this story asserts cannot be read on this run.
+    let uses_vram = |c: &&serde_json::Value| c["layers"].as_array().unwrap().iter().any(|l| l == "vram") && c["verdict"] != "over_budget";
+    if let Some(flags) = all_disturbed(cands.iter().filter(uses_vram)) {
+        return println!("SKIPPED — the machine was busy (load {}); every GPU placement was disturbed: {flags:?}", load_now());
+    }
     let w = &cands[v["winner"].as_u64().expect("winner") as usize];
     assert_eq!(w["verdict"], "winner", "{w}");
     assert_eq!(w["answer_matches_reference"], true, "{w}");
@@ -287,6 +317,9 @@ fn a_person_names_two_placements_and_tune_measures_only_those_and_crowns_one() {
         cmd.args(["--only", p]);
     }
     let out = Run::spawn(cmd.arg("--out").arg(&placement)).wait();
+    if let Some(load) = busy_refusal(&out) {
+        return println!("SKIPPED — the machine was busy (load {load}); tune refused to crown a winner, as it should");
+    }
     // Only now: tune takes this same lock itself, and would wait forever on one held across it.
     let _lock = model_lock(MODEL_FILE);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -299,6 +332,9 @@ fn a_person_names_two_placements_and_tune_measures_only_those_and_crowns_one() {
     assert_eq!(labels, ["--vram 0 --ssd 0", named[0], named[1]], "tune measured other placements than the CPU reference and the two named: {v}");
     assert!(cands.iter().all(|c| c["threads"].is_null()), "a thread twin was measured though none was named: {v}");
     assert_eq!(cands[0]["verdict"], "reference", "the CPU reference, unnamed, is a contender: {}", cands[0]);
+    if let Some(flags) = all_disturbed(&cands[1..]) {
+        return println!("SKIPPED — the machine was busy (load {}); both named placements were disturbed: {flags:?}", load_now());
+    }
     let w = v["winner"].as_u64().expect("no winner among the two named") as usize;
     assert!(w == 1 || w == 2, "the winner is not one of the named: {v}");
     assert_right_sized(&v);

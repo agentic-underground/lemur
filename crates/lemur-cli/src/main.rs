@@ -673,7 +673,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     }
     if let Some(WarpSpeed(level)) = a.warp_speed {
         match model.warp(level) {
-            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt multiplies in int8 per row and per token, and the text can differ from the default's"),
+            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt takes cheaper arithmetic (on a card, int8 per row and per token; on the CPU, a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default's"),
             Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
             Err(e) => {
                 eprintln!("lemur: {e}");
@@ -871,7 +871,10 @@ mod tests {
         for args in [&["--warp-speed=1"][..], &["--warp-speed", "1"], &["--warp", "1"], &["--fast-prompt=1"]] {
             assert_eq!(warp_of(args), Ok(Some(WarpSpeed(1))), "{args:?}");
         }
-        for level in 2..=10 {
+        for level in 1..=WARP_BUILT {
+            assert_eq!(warp_of(&["--warp-speed", &level.to_string()]), Ok(Some(WarpSpeed(level))), "level {level} is built");
+        }
+        for level in WARP_BUILT + 1..=10 {
             let e = warp_of(&["--warp-speed", &level.to_string()]).expect_err("a level not built yet");
             assert!(e.contains(&format!("warp level {level} is not built yet")), "{level}: {e}");
             assert!(warp_of(&[&format!("--warp-speed={level}")]).is_err(), "={level} is refused too");

@@ -307,12 +307,20 @@ impl Packed8 {
 
     /// `rows` Q8_0 rows of `n` values, one after another in `bytes`; `n` is a multiple of 32.
     pub fn of(bytes: &[u8], rows: usize, n: usize) -> Packed8 {
+        Packed8 { data: Vec::new(), neg_sums: Vec::new(), groups: 0, nb: 0 }.refill(bytes, rows, n)
+    }
+
+    /// `of` into this one's buffers, grown where they are short: every byte and sum is written
+    /// before it is read, so the result is `of`'s, byte for byte. Fresh buffers of megabytes are
+    /// fresh pages, faulted in on every call; a warp expert packs one each matmul.
+    pub fn refill(self, bytes: &[u8], rows: usize, n: usize) -> Packed8 {
         use rayon::prelude::*;
         let (nb, groups) = (n / 32, rows / 8);
         let rb = nb * 34;
         assert!(n % 32 == 0 && bytes.len() >= rows * rb);
-        let mut data = vec![0u8; groups * nb * PACKED_BLOCK];
-        let mut neg_sums = vec![0i16; groups * nb * 8];
+        let Packed8 { mut data, mut neg_sums, .. } = self;
+        data.resize(groups * nb * PACKED_BLOCK, 0);
+        neg_sums.resize(groups * nb * 8, 0);
         data.par_chunks_mut(nb * PACKED_BLOCK).zip(neg_sums.par_chunks_mut(nb * 8)).enumerate().for_each(|(g, (grp, sums))| {
             for (b, (o, s)) in grp.chunks_exact_mut(PACKED_BLOCK).zip(sums.chunks_exact_mut(8)).enumerate() {
                 for r in 0..8 {
@@ -556,6 +564,58 @@ unsafe fn dot_q8_q8_tile<const N: usize, const VNNI: bool>(row: &[u8], xs: &Q8Co
     out[..N].copy_from_slice(&acc);
 }
 
+/// `dot_q8_q8_tile::<8>`'s bits, its eight columns' block sums folded together: one row against
+/// columns `c0..c0 + 8` of `xs`, whose scales `dt` holds turned around (`dt[b * cols + c]` is
+/// column c's block b, `cols` columns in all). Per block, the eight columns' exact integer sums come
+/// out of one tree of horizontal adds into one register, are converted at once and fused into eight
+/// f32 totals with their scales' products: the same values in the same order per column as the
+/// tile's one column at a time, which reduces each column on its own.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn dot8_q8_q8_folded<const VNNI: bool>(row: &[u8], xs: &Q8Cols, dt: &[f32], cols: usize, c0: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (n, nb) = (xs.n, xs.n / 32);
+    assert!(row.len() >= nb * 34 && xs.q.len() >= (c0 + 8) * n && dt.len() >= (nb - 1) * cols + c0 + 8 && out.len() >= 8);
+    // SAFETY: block b spans rp[b*34 .. b*34+34]; column c's bytes qp[c*n + b*32 .. + 32]; the eight
+    // scales dt[b*cols + c0 .. + 8]; all in bounds by the assert.
+    unsafe {
+        let (rp, qp) = (row.as_ptr(), xs.q.as_ptr().add(c0 * n));
+        let ones = _mm256_set1_epi16(1);
+        let mut acc = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = rp.add(b * 34);
+            let dw = _mm256_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((blk as *const u16).read_unaligned() as i32))));
+            let w = _mm256_loadu_si256(blk.add(2) as *const __m256i);
+            let aw = _mm256_sign_epi8(w, w);
+            let p: [__m256i; 8] = std::array::from_fn(|c| {
+                let sx = _mm256_sign_epi8(_mm256_loadu_si256(qp.add(c * n + b * 32) as *const __m256i), w);
+                if VNNI { _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), aw, sx) } else { _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones) }
+            });
+            // Per 128-bit half: [c0, c1, c2, c3] and [c4 .. c7], each its half's four lanes summed.
+            let lo = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+            let hi = _mm256_hadd_epi32(_mm256_hadd_epi32(p[4], p[5]), _mm256_hadd_epi32(p[6], p[7]));
+            let s = _mm256_add_epi32(_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi));
+            let dx = _mm256_loadu_ps(dt.as_ptr().add(b * cols + c0));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(dw, dx), acc);
+        }
+        _mm256_storeu_ps(out.as_mut_ptr(), acc);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn dot8_folded_vnni(row: &[u8], xs: &Q8Cols, dt: &[f32], cols: usize, c0: usize, out: &mut [f32]) {
+    // SAFETY: the caller detected every feature the body needs.
+    unsafe { dot8_q8_q8_folded::<true>(row, xs, dt, cols, c0, out) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot8_folded_avx2(row: &[u8], xs: &Q8Cols, dt: &[f32], cols: usize, c0: usize, out: &mut [f32]) {
+    // SAFETY: the caller detected every feature the body needs.
+    unsafe { dot8_q8_q8_folded::<false>(row, xs, dt, cols, c0, out) }
+}
+
 /// Q8_0: blocks of 34 bytes — an f16 scale, then 32 signed bytes. AVX2 where the CPU has it.
 pub fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -645,6 +705,104 @@ pub fn matmul_card_order(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize
             y[b * rows + row] = v;
         }
     }
+}
+
+/// Rows of `n` at which `matmul_q8_warp` packs the matrix (`Packed8`) rather than dotting the file's
+/// rows as they lie: packing reads the matrix once more, which the packed dot repays only over many
+/// columns. See `expert_warp_price`.
+const WARP_PACK_N: usize = 16;
+
+/// --warp's `matmul_card_order`, for any `n`: `y[b * rows + row]` is Q8_0 row `row` of `w` times
+/// column `b` of `x`, with the columns rounded to 8 bits a block (`Q8Cols`) and dotted in whole
+/// numbers, as llama.cpp's CPU does. NOT the card's bits, so only --warp may call it: within about a
+/// thousandth of each output's scale. `None` where the CPU has no AVX2, for the caller's card order.
+pub fn matmul_q8_warp(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) -> Option<()> {
+    matmul_q8_packing_from(w, rows, cols, x, n, y, WARP_PACK_N)
+}
+
+/// `matmul_q8_warp`, packing from `pack_n` columns.
+fn matmul_q8_packing_from(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32], pack_n: usize) -> Option<()> {
+    use rayon::prelude::*;
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && std::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    if !avx2 || cols % 32 != 0 {
+        return None;
+    }
+    let stride = cols / 32 * 34;
+    assert!(w.len() >= rows * stride && x.len() >= n * cols && y.len() >= n * rows);
+    let xs = Q8Cols::of(&x[..n * cols], cols);
+    // Each task writes its own rows of y straight from its results, in parallel: a serial pass
+    // turning row-major results around into y was a strided write a value, slower than the dots.
+    struct Y(*mut f32);
+    // SAFETY: the tasks write disjoint rows of y, which outlives the dispatch.
+    unsafe impl Sync for Y {}
+    let yp = Y(y.as_mut_ptr());
+    let yp = &yp;
+    let mut done = 0;
+    thread_local! {
+        /// The last packing this thread made, its buffers refilled by the next.
+        static PACK: std::cell::RefCell<Option<Packed8>> = const { std::cell::RefCell::new(None) };
+    }
+    let mut packed = None;
+    if n >= pack_n && Packed8::available() && rows >= 8 {
+        // A call nested on this thread while the buffers are out finds None and packs afresh.
+        let old = PACK.with(|p| p.borrow_mut().take());
+        let p = match old {
+            Some(o) => o.refill(w, rows, cols),
+            None => Packed8::of(w, rows, cols),
+        };
+        done = p.groups() * 8;
+        // Group g's results come column-major, eight rows a column: rows g*8.. of column b, which
+        // lie together in y.
+        (0..p.groups()).into_par_iter().for_each_init(
+            || vec![0.0f32; 8 * n],
+            |tmp, g| {
+                p.dot(g, &xs, 0, tmp);
+                for b in 0..n {
+                    // SAFETY: rows g*8..g*8+8 of column b are this task's alone, inside y (asserted).
+                    unsafe { std::slice::from_raw_parts_mut(yp.0.add(b * rows + g * 8), 8) }.copy_from_slice(&tmp[b * 8..b * 8 + 8]);
+                }
+            },
+        );
+        packed = Some(p);
+    }
+    if let Some(p) = packed {
+        PACK.with(|c| *c.borrow_mut() = Some(p));
+    }
+    // The scales turned around, so a run of eight columns' scales for a block is one load.
+    let nb = cols / 32;
+    let dt: Vec<f32> = if n >= 8 { (0..nb * n).map(|i| xs.d[(i % n) * nb + i / n]).collect() } else { Vec::new() };
+    #[cfg(target_arch = "x86_64")]
+    let vnni = std::is_x86_feature_detected!("avxvnni");
+    (done..rows).into_par_iter().with_min_len(16).for_each_init(
+        || vec![0.0f32; n],
+        |o, r| {
+            let row = &w[r * stride..][..stride];
+            // Runs of eight columns folded together, the rest as `dot_many_q8` takes them: the same bits.
+            let whole = n / 8 * 8;
+            #[cfg(target_arch = "x86_64")]
+            for c0 in (0..whole).step_by(8) {
+                // SAFETY: AVX2, FMA and F16C were detected above, and AVX-VNNI where `vnni` says.
+                unsafe {
+                    if vnni {
+                        dot8_folded_vnni(row, &xs, &dt, n, c0, &mut o[c0..c0 + 8])
+                    } else {
+                        dot8_folded_avx2(row, &xs, &dt, n, c0, &mut o[c0..c0 + 8])
+                    }
+                }
+            }
+            if whole < n {
+                dot_many_q8(row, &xs, whole, &mut o[whole..]).expect("AVX2 was detected above");
+            }
+            for (b, &v) in o.iter().enumerate() {
+                // SAFETY: row r of every column is this task's alone, inside y (asserted).
+                unsafe { *yp.0.add(b * rows + r) = v };
+            }
+        },
+    );
+    Some(())
 }
 
 /// x reordered so that, in each 128-value window, lane group g's j-th values (x[128i + 32g + 4l + j]
@@ -785,9 +943,409 @@ pub fn dequant(dtype: DType, row: &[u8], out: &mut [f32]) {
     }
 }
 
+/// The matmul an expert the CPU runs takes at --warp's CPU level `level`: 0 (STRICT) the card's
+/// order; 1 `matmul_q8_warp`; 2 and up `matmul_rowtok`. Each level falls back to the one below where
+/// the CPU lacks its instructions, and level 0 is always there.
+pub fn matmul_expert(level: u8, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) {
+    if level >= 2 && matmul_rowtok(w, rows, cols, x, n, y).is_some() {
+        return;
+    }
+    if level >= 1 && matmul_q8_warp(w, rows, cols, x, n, y).is_some() {
+        return;
+    }
+    matmul_card_order(w, rows, cols, x, n, y);
+}
+
+/// --warp level 2's matmul for an expert the CPU runs (docs/WARP_GEARBOX.md, G04): `y[b * rows +
+/// row]` is Q8_0 row `row` of `w` times column `b` of `x`, the row rounded again to one scale
+/// (`RowQ8x8`) and the column to one scale a token (`TokQ8`), their exact integer dot over all of K
+/// turned into f32 once and scaled by the two scales: G10's tile, the weights rounded once a call as
+/// they stream past. Rows past the last whole eight take the same arithmetic one at a time, so every
+/// output has the same bits whichever group holds its row. NOT the file's numbers, so only --warp
+/// level 2 may call it. `None` where the CPU has no AVX-VNNI or `cols` is not a multiple of 32.
+pub fn matmul_rowtok(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) -> Option<()> {
+    use rayon::prelude::*;
+    if !Packed8::available() || cols % 32 != 0 {
+        return None;
+    }
+    let stride = cols / 32 * 34;
+    assert!(w.len() >= rows * stride && x.len() >= n * cols && y.len() >= n * rows);
+    let xs = TokQ8::of(&x[..n * cols], cols);
+    let cols8 = n.next_multiple_of(TILE);
+    struct Y(*mut f32);
+    // SAFETY: the tasks write disjoint rows of y, which outlives the dispatch.
+    unsafe impl Sync for Y {}
+    let yp = Y(y.as_mut_ptr());
+    let yp = &yp;
+    let pk = RowQ8x8::of(&w[..rows / 8 * 8 * stride], rows / 8 * 8, cols);
+    (0..pk.groups()).into_par_iter().for_each_init(
+        || vec![0.0f32; 8 * cols8],
+        |out, g| {
+            pk.dot(g, &xs, 0, out);
+            for b in 0..n {
+                for r in 0..8 {
+                    // SAFETY: row g*8 + r of column b is this task's alone, inside y by the assert.
+                    unsafe { *yp.0.add(b * rows + g * 8 + r) = out[b * 8 + r] };
+                }
+            }
+        },
+    );
+    // The rows past the last whole eight: the tile's integer dot and single scaling, one at a time.
+    let mut v = vec![0f32; cols];
+    for row in pk.groups() * 8..rows {
+        dequant(DType::Q8_0, &w[row * stride..(row + 1) * stride], &mut v);
+        let (qw, sw) = round_row(&v);
+        for b in 0..n {
+            let u = &xs.u[b * cols..(b + 1) * cols];
+            let dot: i32 = qw.iter().zip(u).map(|(&a, &x)| a as i32 * (x ^ 0x80) as i8 as i32).sum();
+            y[b * rows + row] = dot as f32 * (sw * xs.d[b]);
+        }
+    }
+    Some(())
+}
+
+/// --warp level 2's CPU tile (docs/WARP_GEARBOX.md, G10): a Q8_0 matrix rounded again to one scale
+/// a ROW, so a row's integer sum runs over all of it and is turned into f32 once, where `Packed8`
+/// turns each block of 32 into f32 and scales it. Rows in groups of eight, interleaved as
+/// `Packed8`'s are (per block, eight 32-byte registers of four bytes from each row), without the
+/// per-block scales; beside them each row's scale and its bytes summed and negated (`-Σw`, an i32,
+/// as a row of 3072 sums past an i16). NOT the file's numbers: each row is its Q8_0 values rounded
+/// to 255 steps of its largest magnitude, which changes the text, hence warp.
+pub struct RowQ8x8 {
+    data: Vec<u8>,
+    scale: Vec<f32>,
+    neg_sums: Vec<i32>,
+    groups: usize,
+    nb: usize,
+}
+
+impl RowQ8x8 {
+    /// `rows` Q8_0 rows of `n` values, one after another in `bytes`; `n` is a multiple of 32. Rows
+    /// past the last whole group are not held.
+    pub fn of(bytes: &[u8], rows: usize, n: usize) -> RowQ8x8 {
+        use rayon::prelude::*;
+        let (nb, groups) = (n / 32, rows / 8);
+        let rb = nb * 34;
+        assert!(n % 32 == 0 && bytes.len() >= rows * rb);
+        let mut data = vec![0u8; groups * nb * 256];
+        let mut scale = vec![0f32; groups * 8];
+        let mut neg_sums = vec![0i32; groups * 8];
+        data.par_chunks_mut(nb * 256).zip(scale.par_chunks_mut(8)).zip(neg_sums.par_chunks_mut(8)).enumerate().for_each(|(g, ((grp, sc), ns))| {
+            let mut v = vec![0f32; n];
+            for r in 0..8 {
+                dequant(DType::Q8_0, &bytes[(g * 8 + r) * rb..(g * 8 + r + 1) * rb], &mut v);
+                let (q, s) = round_row(&v);
+                sc[r] = s;
+                ns[r] = -q.iter().map(|&w| w as i32).sum::<i32>();
+                for b in 0..nb {
+                    for j in 0..8 {
+                        for t in 0..4 {
+                            grp[b * 256 + j * 32 + r * 4 + t] = q[b * 32 + 4 * j + t] as u8;
+                        }
+                    }
+                }
+            }
+        });
+        RowQ8x8 { data, scale, neg_sums, groups, nb }
+    }
+
+    /// Whole groups of eight rows held.
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// The bytes held: the rows' bytes, and a scale and a sum for each.
+    pub fn bytes(&self) -> usize {
+        self.data.len() + 4 * self.scale.len() + 4 * self.neg_sums.len()
+    }
+
+    /// The bytes `of` would hold for `rows` rows of `n` values.
+    pub fn bytes_for(rows: usize, n: usize) -> usize {
+        let held = rows / 8 * 8;
+        held * n + 8 * held
+    }
+
+    /// Group `g`'s eight rows against columns `c0..` of `xs`: column `c0 + c`'s eight results in
+    /// `out[c * 8..c * 8 + 8]`, for `out.len() / 8` columns, a multiple of 8. Each column's bits are
+    /// the same whichever columns share its call. Needs `Packed8::available()`.
+    pub fn dot(&self, g: usize, xs: &TokQ8, c0: usize, out: &mut [f32]) {
+        assert!(Packed8::available() && g < self.groups && xs.n == self.nb * 32 && out.len() % 64 == 0);
+        let grp = &self.data[g * self.nb * 256..(g + 1) * self.nb * 256];
+        let (sc, ns) = (&self.scale[g * 8..g * 8 + 8], &self.neg_sums[g * 8..g * 8 + 8]);
+        for c in (0..out.len() / 8).step_by(8) {
+            // SAFETY: `available` was just asserted, so the features the tile is compiled for are here.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                row_tile8(grp, sc, ns, xs, c0 + c, &mut out[c * 8..c * 8 + 64])
+            }
+        }
+    }
+}
+
+/// Values to bytes at one scale, their largest magnitude at ±127, nearest with ties to even: the
+/// rounding of `round_blocks`, over the whole slice.
+fn round_row(v: &[f32]) -> (Vec<i8>, f32) {
+    let amax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let s = amax / 127.0;
+    let id = if s > 0.0 { 1.0 / s } else { 0.0 };
+    (v.iter().map(|x| (x * id).round_ties_even() as i8).collect(), s)
+}
+
+/// Columns of activations rounded to 8 bits at one scale a column (a token), for `RowQ8x8`: the
+/// bytes plus 128 as unsigned bytes, as `Q8Cols::u`, and each column's scale.
+pub struct TokQ8 {
+    pub u: Vec<u8>,
+    pub d: Vec<f32>,
+    pub n: usize,
+}
+
+impl TokQ8 {
+    /// `xs` holds columns of `n` values one after another; `n` is a multiple of 32.
+    pub fn of(xs: &[f32], n: usize) -> TokQ8 {
+        TokQ8::of_on(xs, n, None)
+    }
+
+    /// `of`, its columns shared out over `team` (the rayon pool without one). Each column is
+    /// rounded alone, so the bytes are the same however they are shared out. The columns are
+    /// padded to a whole eight with zeros (scale 0), so `RowQ8x8::dot` can take any column's eight.
+    pub fn of_on(xs: &[f32], n: usize, team: Option<&crate::threads::Team>) -> TokQ8 {
+        use rayon::prelude::*;
+        assert!(n % 32 == 0 && xs.len() % n == 0);
+        let cols = xs.len() / n;
+        let mut u = vec![0x80u8; cols.next_multiple_of(8) * n];
+        let mut d = vec![0f32; cols.next_multiple_of(8)];
+        struct Out(*mut u8, *mut f32);
+        // SAFETY: each task writes its own column of both buffers, which outlive the dispatch.
+        unsafe impl Sync for Out {}
+        let out = Out(u.as_mut_ptr(), d.as_mut_ptr());
+        let one = |c: usize| {
+            let out = &out;
+            // SAFETY: column c's n bytes and its scale are this task's alone, inside both buffers.
+            let (uc, dc) = unsafe { (std::slice::from_raw_parts_mut(out.0.add(c * n), n), &mut *out.1.add(c)) };
+            let xc = &xs[c * n..(c + 1) * n];
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: the feature this function is compiled for was just detected.
+                *dc = unsafe { round_tok_avx2(xc, uc) };
+                return;
+            }
+            let (q, s) = round_row(xc);
+            *dc = s;
+            for (o, w) in uc.iter_mut().zip(q) {
+                *o = w as u8 ^ 0x80;
+            }
+        };
+        match team {
+            Some(team) => team.run(cols, &one),
+            None => (0..cols).into_par_iter().for_each(one),
+        }
+        TokQ8 { u, d, n }
+    }
+}
+
+/// `round_row` of one column straight into its unsigned bytes, eight lanes at a time: the largest
+/// magnitude is the same in any order, and each product is rounded to nearest, ties to even, by the
+/// convert, so every byte and the scale are `round_row`'s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn round_tok_avx2(xs: &[f32], u: &mut [u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let nb = xs.len() / 32;
+    assert!(xs.len() % 32 == 0 && u.len() >= xs.len());
+    // SAFETY: block b spans xs[b*32 .. b*32+32] and u's, in bounds by the assert.
+    unsafe {
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff));
+        let mut m = _mm256_setzero_ps();
+        for k in (0..xs.len()).step_by(8) {
+            m = _mm256_max_ps(m, _mm256_and_ps(_mm256_loadu_ps(xs.as_ptr().add(k)), abs));
+        }
+        let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+        let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_movehdup_ps(m)));
+        let s = amax / 127.0;
+        let id = _mm256_set1_ps(if s > 0.0 { 1.0 / s } else { 0.0 });
+        let flip = _mm256_set1_epi8(0x80u8 as i8);
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for b in 0..nb {
+            let x = xs.as_ptr().add(b * 32);
+            let i = [0, 8, 16, 24].map(|o| _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x.add(o)), id)));
+            let p = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(_mm256_packs_epi32(i[0], i[1]), _mm256_packs_epi32(i[2], i[3])), order);
+            _mm256_storeu_si256(u.as_mut_ptr().add(b * 32) as *mut __m256i, _mm256_xor_si256(p, flip));
+        }
+        s
+    }
+}
+
+/// Eight rows against eight columns: per column one chain of AVX-VNNI steps over every block from the
+/// bias `128 · -Σw`, so the i32 is the row's exact integer dot with the column (within ±127 · 127 · n
+/// plus the bias, far inside an i32 for any row this model has), then one convert and one multiply
+/// by the row's scale times the column's.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn row_tile8(grp: &[u8], sc: &[f32], ns: &[i32], xs: &TokQ8, c0: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    const N: usize = 8;
+    let (n, nb) = (xs.n, xs.n / 32);
+    assert!(grp.len() >= nb * 256 && sc.len() >= 8 && ns.len() >= 8 && xs.u.len() >= (c0 + N) * n && xs.d.len() >= c0 + N && out.len() >= N * 8);
+    // SAFETY: block b is grp[b*256 .. b*256+256]; column c's bytes up[c*n .. c*n + n] and its scale
+    // xs.d[c0 + c]; out holds N groups of 8; all in bounds by the assert.
+    unsafe {
+        let (gp, up) = (grp.as_ptr(), xs.u.as_ptr().add(c0 * n));
+        let bias = _mm256_slli_epi32::<7>(_mm256_loadu_si256(ns.as_ptr() as *const __m256i));
+        let mut s = [bias; N];
+        for b in 0..nb {
+            // A fresh chain of eight steps a block, added into the total: one chain of 8 · nb steps
+            // a column waits on each step's latency, where short chains overlap block to block.
+            let mut blk = [_mm256_setzero_si256(); N];
+            for j in 0..8 {
+                let wj = _mm256_loadu_si256(gp.add(b * 256 + j * 32) as *const __m256i);
+                for (c, st) in blk.iter_mut().enumerate() {
+                    let x = (up.add(c * n + b * 32) as *const i32).add(j).read_unaligned();
+                    *st = _mm256_dpbusd_avx_epi32(*st, _mm256_set1_epi32(x), wj);
+                }
+            }
+            for (st, bk) in s.iter_mut().zip(blk) {
+                *st = _mm256_add_epi32(*st, bk);
+            }
+        }
+        let rs = _mm256_loadu_ps(sc.as_ptr());
+        for (c, st) in s.iter().enumerate() {
+            _mm256_storeu_ps(out.as_mut_ptr().add(c * 8), _mm256_mul_ps(_mm256_cvtepi32_ps(*st), _mm256_mul_ps(rs, _mm256_set1_ps(xs.d[c0 + c]))));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G10's tile gives, for every row and column, the exact integer dot of the row's bytes with the
+    /// column's, turned into f32 once and multiplied by the row's scale times the column's: a scalar
+    /// reference built from `round_row` alone, compared bit for bit. 1024 values a row, as the
+    /// 0.6B's hidden size, so a chain runs over 32 blocks.
+    #[test]
+    fn the_row_tile_is_each_rows_exact_integer_dot_scaled_once() {
+        if !Packed8::available() {
+            return println!("SKIPPED: no AVX-VNNI");
+        }
+        let (rows, cols, n) = (24usize, 1024usize, 16usize);
+        let (w, x) = card_order_case(rows, cols, n, 0x6a09_e667_f3bc_c908);
+        let (pk, xq) = (RowQ8x8::of(&w, rows, cols), TokQ8::of(&x, cols));
+        let mut v = vec![0f32; cols];
+        for g in 0..pk.groups() {
+            let mut got = vec![f32::NAN; n * 8];
+            pk.dot(g, &xq, 0, &mut got);
+            for r in 0..8 {
+                dequant(DType::Q8_0, &w[(g * 8 + r) * cols / 32 * 34..][..cols / 32 * 34], &mut v);
+                let (qw, sw) = round_row(&v);
+                for c in 0..n {
+                    let (qx, sx) = round_row(&x[c * cols..(c + 1) * cols]);
+                    let dot: i32 = qw.iter().zip(&qx).map(|(&a, &b)| a as i32 * b as i32).sum();
+                    let want = dot as f32 * (sw * sx);
+                    assert_eq!(got[c * 8 + r].to_bits(), want.to_bits(), "group {g} row {r} column {c}: {} against {want}", got[c * 8 + r]);
+                }
+            }
+        }
+    }
+
+    /// G04: `matmul_rowtok`, the CPU experts' level-2 matmul, is for every row and column the row's
+    /// exact integer dot with the column, scaled once by the row's scale times the column's: the
+    /// same reference as the tile's, bit for bit, including rows past the last whole eight and a
+    /// column count that is not a multiple of eight, laid out as `matmul_card_order`'s y.
+    #[test]
+    fn matmul_rowtok_is_each_rows_exact_integer_dot_for_every_row_and_column() {
+        if !Packed8::available() {
+            return println!("SKIPPED: no AVX-VNNI");
+        }
+        let (rows, cols, n) = (27usize, 256usize, 5usize);
+        let (w, x) = card_order_case(rows, cols, n, 0x3c6e_f372_fe94_f82b);
+        let mut y = vec![f32::NAN; n * rows];
+        assert_eq!(matmul_rowtok(&w, rows, cols, &x, n, &mut y), Some(()));
+        let mut v = vec![0f32; cols];
+        for r in 0..rows {
+            dequant(DType::Q8_0, &w[r * cols / 32 * 34..][..cols / 32 * 34], &mut v);
+            let (qw, sw) = round_row(&v);
+            for c in 0..n {
+                let (qx, sx) = round_row(&x[c * cols..(c + 1) * cols]);
+                let dot: i32 = qw.iter().zip(&qx).map(|(&a, &b)| a as i32 * b as i32).sum();
+                let want = dot as f32 * (sw * sx);
+                assert_eq!(y[c * rows + r].to_bits(), want.to_bits(), "row {r} column {c}: {} against {want}", y[c * rows + r]);
+            }
+        }
+        assert_eq!(matmul_rowtok(&w[..cols / 32 * 34], 1, cols - 16, &x, 1, &mut y), None, "a width off 32 is refused");
+    }
+
+    /// G04's gear: `matmul_expert` at level 0 is the card's order, at level 1 `matmul_q8_warp`, and
+    /// from level 2 `matmul_rowtok`, bit for bit each, so a CPU expert takes the int8 rows only when
+    /// --warp-speed asks for level 2.
+    #[test]
+    fn matmul_expert_takes_the_card_order_then_q8_then_the_row_tile_by_level() {
+        let (rows, cols, n) = (16usize, 256usize, 3usize);
+        let (w, x) = card_order_case(rows, cols, n, 0xa54f_f53a_5f1d_36f1);
+        let run = |f: &dyn Fn(&mut [f32])| {
+            let mut y = vec![f32::NAN; n * rows];
+            f(&mut y);
+            y.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let card = run(&|y| matmul_card_order(&w, rows, cols, &x, n, y));
+        assert_eq!(run(&|y| matmul_expert(0, &w, rows, cols, &x, n, y)), card, "level 0");
+        if matmul_q8_warp(&w, rows, cols, &x, n, &mut vec![0f32; n * rows]).is_some() {
+            let q8 = run(&|y| matmul_q8_warp(&w, rows, cols, &x, n, y).unwrap());
+            assert_ne!(q8, card, "the case tells the int8 blocks from the card");
+            assert_eq!(run(&|y| matmul_expert(1, &w, rows, cols, &x, n, y)), q8, "level 1");
+        }
+        if !Packed8::available() {
+            return println!("SKIPPED level 2: no AVX-VNNI");
+        }
+        let rt = run(&|y| matmul_rowtok(&w, rows, cols, &x, n, y).unwrap());
+        assert_ne!(rt, run(&|y| matmul_expert(1, &w, rows, cols, &x, n, y)), "the case tells the row tile from level 1");
+        assert_eq!(run(&|y| matmul_expert(2, &w, rows, cols, &x, n, y)), rt, "level 2");
+        assert_eq!(run(&|y| matmul_expert(3, &w, rows, cols, &x, n, y)), rt, "level 3 keeps level 2's");
+    }
+
+    /// G10's falsifier (docs/WARP_GEARBOX.md §6): the int32-over-K tile against today's prompt tile
+    /// (`Packed8`, a convert and a scale a block) on the 0.6B's 3072 x 1024 at 64 columns, both packed
+    /// and rounded beforehand, all groups shared over lemur's pool; then each with its columns'
+    /// rounding inside the clock. Under 1.15x kills G10. Best of 21.
+    /// `cargo test --release -p lemur --lib row_tile_price -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn row_tile_price() {
+        use rayon::prelude::*;
+        crate::threads::init();
+        if !Packed8::available() {
+            return println!("SKIPPED: no AVX-VNNI");
+        }
+        let (rows, cols, n) = (3072usize, 1024usize, 64usize);
+        let (w, x) = card_order_case(rows, cols, n, 0xbb67_ae85_84ca_a73b);
+        let (old, new) = (Packed8::of(&w, rows, cols), RowQ8x8::of(&w, rows, cols));
+        let (oq, nq) = (Q8Cols::of(&x, cols), TokQ8::of(&x, cols));
+        let mut y = vec![0f32; rows * n];
+        println!("row_tile_price: pool {} threads, {rows} x {cols} at {n} columns", rayon::current_num_threads());
+        let mut time = |arm: u8| {
+            let mut best = f64::MAX;
+            for _ in 0..21 {
+                let t = std::time::Instant::now();
+                match arm {
+                    0 => y.par_chunks_mut(n * 8).enumerate().for_each(|(g, o)| old.dot(g, &oq, 0, o)),
+                    1 => y.par_chunks_mut(n * 8).enumerate().for_each(|(g, o)| new.dot(g, &nq, 0, o)),
+                    2 => {
+                        let q = Q8Cols::of(&x, cols);
+                        y.par_chunks_mut(n * 8).enumerate().for_each(|(g, o)| old.dot(g, &q, 0, o))
+                    }
+                    _ => {
+                        let q = TokQ8::of(&x, cols);
+                        y.par_chunks_mut(n * 8).enumerate().for_each(|(g, o)| new.dot(g, &q, 0, o))
+                    }
+                }
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            best * 1e3
+        };
+        let (a, b, c, d) = (time(0), time(1), time(2), time(3));
+        println!("row_tile_price: tile alone: today {a:.3} ms · int32 over K {b:.3} ms · {:.2}x", a / b);
+        println!("row_tile_price: with the columns' rounding: today {c:.3} ms · int32 over K {d:.3} ms · {:.2}x", c / d);
+    }
 
     /// A random Q8_0 matrix (GGUF blocks) and `n` columns, for the card-order checks.
     fn card_order_case(rows: usize, cols: usize, n: usize, mut seed: u64) -> (Vec<u8>, Vec<f32>) {
@@ -824,6 +1382,97 @@ mod tests {
                     assert_eq!(got[b * rows + row].to_bits(), want.to_bits(), "{rows}x{cols}, row {row} column {b}");
                 }
             }
+        }
+    }
+
+    /// --warp's expert matmul, packed (n from WARP_PACK_N) or not, gives every column the bits of that
+    /// column alone, unpacked; and each output is the card order's to within WARP_MATMUL_TOL of the
+    /// sum of its products' magnitudes. Rows of 44 leave four past the last group of eight.
+    #[test]
+    fn the_warp_expert_matmul_is_each_columns_own_and_near_the_card_order() {
+        let mut worst = 0.0f32;
+        for (rows, cols, n) in [(44usize, 256usize, 1usize), (44, 256, 3), (44, 256, 15), (44, 256, 16), (44, 256, 17), (768, 2048, 20), (2048, 768, 64)] {
+            let (w, x) = card_order_case(rows, cols, n, 0x2468_ace0_1357_9bdf ^ (rows * n) as u64);
+            let mut got = vec![f32::NAN; n * rows];
+            matmul_q8_warp(&w, rows, cols, &x, n, &mut got).expect("this CPU has AVX2");
+            let stride = cols / 32 * 34;
+            for b in 0..n {
+                let mut alone = vec![f32::NAN; rows];
+                matmul_q8_warp(&w, rows, cols, &x[b * cols..(b + 1) * cols], 1, &mut alone).unwrap();
+                for row in 0..rows {
+                    let g = got[b * rows + row];
+                    assert_eq!(g.to_bits(), alone[row].to_bits(), "{rows}x{cols}, n {n}: row {row} column {b} differs from the column alone");
+                    let q = &w[row * stride..(row + 1) * stride];
+                    let xc = &x[b * cols..(b + 1) * cols];
+                    let want = dot_card_order(q, xc);
+                    let scale: f32 = q.chunks_exact(34).zip(xc.chunks_exact(32)).map(|(blk, xb)| f16::from_le_bytes([blk[0], blk[1]]).to_f32().abs() * blk[2..].iter().zip(xb).map(|(&v, &xv)| ((v as i8) as f32 * xv).abs()).sum::<f32>()).sum();
+                    let rel = (g - want).abs() / scale;
+                    worst = worst.max(rel);
+                    assert!(rel <= WARP_MATMUL_TOL, "{rows}x{cols}, n {n}: row {row} column {b}: {g} against {want}, {rel} of the scale {scale}");
+                }
+            }
+        }
+        println!("the warp expert matmul: worst {worst} of the scale, bound {WARP_MATMUL_TOL}");
+    }
+
+    /// The bound on the warp matmul's difference from the card order, as a share of the sum of the
+    /// products' magnitudes. Rounding moves each activation by at most half a step, 1/254 of its
+    /// block's largest magnitude: 3.9e-3 at worst. Measured on the cases above: 1.32e-3.
+    /// It catches a wrong row or column, which the bit check cannot where both sides take the
+    /// unpacked path (each row dotted with its neighbour's weights fails it); it does NOT catch a
+    /// small gain error (every activation scale 1% off passes), which `Q8Cols`' own tests hold.
+    const WARP_MATMUL_TOL: f32 = 4e-3;
+
+    /// One 30B expert (gate and up 768 x 2048, down 2048 x 768) at 1 to 256 rows: card order (the
+    /// strict CPU path, whose bits hold the card's only below 32 rows) against --warp's int8 matmul,
+    /// on lemur's CPU pool, best of 5 over 16 experts.
+    /// `cargo test --release -p lemur --lib expert_warp_price -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn expert_warp_price() {
+        crate::threads::init();
+        let experts = 16;
+        let mats: Vec<_> = (0..experts)
+            .map(|e| [card_order_case(768, 2048, 1, 11 + e).0, card_order_case(768, 2048, 1, 23 + e).0, card_order_case(2048, 768, 1, 37 + e).0])
+            .collect();
+        println!("expert_warp_price: pool {} threads", rayon::current_num_threads());
+        for n in [1usize, 4, 16, 64, 256] {
+            let x = card_order_case(1, 2048, n, 5).1;
+            let act = card_order_case(1, 768, n, 7).1;
+            let (mut g, mut u, mut d) = (vec![0.0; n * 768], vec![0.0; n * 768], vec![0.0; n * 2048]);
+            // 0: card order; 1: warp, packed from 1 column; 2: warp, never packed; 3: the packing alone.
+            let mut keep: Option<Packed8> = None;
+            let mut time = |arm: u8| {
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    for [gm, um, dm] in &mats {
+                        match arm {
+                            0 => {
+                                matmul_card_order(gm, 768, 2048, &x, n, &mut g);
+                                matmul_card_order(um, 768, 2048, &x, n, &mut u);
+                                matmul_card_order(dm, 2048, 768, &act, n, &mut d);
+                            }
+                            3 => {
+                                // Into one buffer, refilled, as the warp matmul packs.
+                                let p = keep.take().unwrap_or_else(|| Packed8::of(gm, 768, 2048));
+                                let p = p.refill(gm, 768, 2048).refill(um, 768, 2048).refill(dm, 2048, 768);
+                                keep = Some(std::hint::black_box(p));
+                            }
+                            _ => {
+                                let from = if arm == 1 { 1 } else { usize::MAX };
+                                matmul_q8_packing_from(gm, 768, 2048, &x, n, &mut g, from).unwrap();
+                                matmul_q8_packing_from(um, 768, 2048, &x, n, &mut u, from).unwrap();
+                                matmul_q8_packing_from(dm, 2048, 768, &act, n, &mut d, from).unwrap();
+                            }
+                        }
+                    }
+                    best = best.min(t.elapsed().as_secs_f64() / experts as f64);
+                }
+                best * 1e3
+            };
+            let (card, packed, unpacked, pack) = (time(0), time(1), time(2), time(3));
+            println!("expert_warp_price: n={n}: card order {card:.3} · warp packed {packed:.3} (packing {pack:.3}) · warp unpacked {unpacked:.3} ms per expert");
         }
     }
 

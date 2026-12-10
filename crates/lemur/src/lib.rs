@@ -5,6 +5,8 @@
 
 pub mod gguf;
 pub mod gpu;
+pub mod attn8;
+pub mod head_sketch;
 pub mod prefault;
 pub mod quant;
 pub mod qwen3;
@@ -58,7 +60,7 @@ pub const MOE_PROMPT_CHUNK: usize = 1024;
 pub const DENSE_PROMPT_CHUNK: usize = 1024;
 
 /// The highest warp level built (`Model::warp`); levels run 1 to 10 and the rest are refused.
-pub const WARP_BUILT: u8 = 1;
+pub const WARP_BUILT: u8 = 3;
 
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
@@ -291,18 +293,39 @@ impl Model {
     }
 
     /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
-    /// call after placing the model. True when it took: any model wholly in VRAM, on a card with int8
-    /// tensor cores. A level not built is an error.
+    /// call after placing the model. True when it took: on the card, any model wholly in VRAM on a
+    /// card with int8 tensor cores; with no card, where every layer runs on the CPU (`warp_level`).
+    /// A level not built is an error. The CPU's part
+    /// (`qwen3::set_cpu_warp`, process-wide) follows `cpu_side`: with a card, the level only when the
+    /// card took it; with none, from level 1 the prompt's warp softmax and from level 2 its G10 rows (one scale a weight row and one
+    /// a token), made by `pack_for_cpu`, so call this before it. On the card level 2 is level 1.
     pub fn warp(&mut self, level: u8) -> Result<bool, String> {
         if level == 0 || level > WARP_BUILT {
             return Err(format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}"));
         }
-        self.gpu.as_mut().map_or(Ok(false), |g| g.warp(level))
+        // Whether it took is what `warp_level` reports, so run's "is on" and its warp_level field
+        // never disagree: with no card the CPU side is set from level 1, but it engages only where every
+        // layer runs on the CPU, and G10's rows only where the CPU packs a dense model.
+        warp_on(self.gpu.as_mut(), level).map(|_| self.warp_level() > 0)
     }
 
-    /// The warp level in force: 0 for the exact default, and when `warp` did not take here.
+    /// The warp level in force, on the card and on the experts the CPU runs alike: 0 for the exact
+    /// default, and when `warp` did not take here. The card's level, or where the CPU reads the
+    /// whole prompt: 3 where it has AVX-VNNI for int8 attention scores (G15, the CPU at level 3), 2
+    /// where `pack_for_cpu` will make G10's rows (a dense model the CPU packs, the CPU at level 2),
+    /// 1 for the warp softmax; whichever is higher.
     pub fn warp_level(&self) -> u8 {
-        self.gpu.as_ref().map_or(0, gpu::Gpu::warp_level)
+        let card = self.gpu.as_ref().map_or(0, gpu::Gpu::warp_level);
+        let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
+        // Every layer on the CPU (`read_prompt`'s cpu_only): the prompt's attention takes the warp
+        // softmax from level 1, and G10's rows add level 2 where the packing makes them.
+        let cpu = match qwen3::cpu_warp_level() {
+            l if cpu_only && l >= 3 && quant::Packed8::available() => 3,
+            l if cpu_only && l >= 2 && self.net.cpu_rows_engage() => 2,
+            l if cpu_only && l >= 1 => 1,
+            _ => 0,
+        };
+        card.max(cpu)
     }
 
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in
@@ -328,8 +351,8 @@ impl Model {
     /// Bytes of the buffers the card reads a prompt of `prompt` tokens in, its KV cache reserved for
     /// `positions`: what `gpu::Gpu::prefill` allocates for its largest chunk.
     pub fn prompt_buffer_bytes(&self, prompt: usize, positions: usize) -> usize {
-        let experts = self.net.moe_layers().first().map_or(0, |m| m.experts);
-        gpu::ChunkFloats::of(&self.net.cfg, experts, self.gpu_prompt_chunk(prompt).min(prompt), positions).bytes()
+        let (experts, used) = self.net.moe_layers().first().map_or((0, 0), |m| (m.experts, m.used));
+        gpu::ChunkFloats::of(&self.net.cfg, experts, used, self.gpu_prompt_chunk(prompt).min(prompt), positions).bytes()
     }
 
     /// Greedy generation. `emit` is called once per generated token with its text (possibly empty
@@ -456,4 +479,50 @@ pub(crate) fn page_size() -> usize {
 /// Qwen3's chat template for a single user turn, thinking switched off.
 pub fn chat_prompt(user: &str) -> String {
     format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+}
+
+/// `Model::warp` at an already checked `level`, on the card `gpu` if the model has one: whether warp
+/// took anywhere. With a card, the card's answer; with none, whether the CPU took the level. The CPU's
+/// side is `cpu_side`, so `warp_level` is the whole of what is in force.
+fn warp_on(gpu: Option<&mut gpu::Gpu>, level: u8) -> Result<bool, String> {
+    let card = gpu.map(|g| g.warp(level));
+    let cpu = cpu_side(card.as_ref(), level);
+    qwen3::set_cpu_warp(cpu);
+    card.unwrap_or(Ok(cpu > 0))
+}
+
+/// --warp's CPU level for `level`, given the card's answer to it (None: no card). With a card, the
+/// level only when the card took it: a card that refused leaves the run strict everywhere, as the CLI
+/// says. With none, the levels the CPU has a gear of its own for, from `CPU_ALONE_FROM`.
+fn cpu_side(card: Option<&Result<bool, String>>, level: u8) -> u8 {
+    match card {
+        Some(Ok(true)) => level,
+        Some(_) => 0,
+        None if level >= CPU_ALONE_FROM => level,
+        None => 0,
+    }
+}
+
+/// The lowest --warp level a model with no card takes on the CPU: 1, the prompt's attention taking
+/// `qwen3::softmax_warp` (G10's rows join at 2).
+const CPU_ALONE_FROM: u8 = 1;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_cpu_takes_warp_with_the_card_or_alone_but_never_against_a_card_that_refused() {
+        use super::cpu_side;
+        let (took, refused, failed) = (Ok(true), Ok(false), Err(String::from("alloc")));
+        // A card that took: the CPU's experts take the same level.
+        assert_eq!(cpu_side(Some(&took), 1), 1);
+        assert_eq!(cpu_side(Some(&took), 2), 2);
+        // A card that refused or failed: the CLI says warp does nothing, so the CPU stays strict too.
+        assert_eq!(cpu_side(Some(&refused), 1), 0, "a refusing card at level 1");
+        assert_eq!(cpu_side(Some(&refused), 2), 0, "a refusing card at level 2");
+        assert_eq!(cpu_side(Some(&failed), 2), 0, "a card that failed part-way");
+        // No card: the CPU alone takes every level it has a gear for: the attention's softmax from 1,
+        // G10's rows from 2.
+        assert_eq!(cpu_side(None, 1), 1, "no card at level 1");
+        assert_eq!(cpu_side(None, 2), 2, "no card at level 2");
+    }
 }

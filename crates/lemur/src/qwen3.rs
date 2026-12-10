@@ -62,7 +62,7 @@ pub struct Mat {
     pub rows: usize,
     pub cols: usize,
     pub dtype: DType,
-    row_bytes: usize,
+    pub(crate) row_bytes: usize,
 }
 
 impl Mat {
@@ -79,7 +79,7 @@ impl Mat {
     pub fn rows_slice(&self, from: usize, n: usize) -> Mat {
         Mat { offset: self.offset + from * self.row_bytes, rows: n, ..*self }
     }
-    fn row<'a>(&self, file: &'a [u8], r: usize) -> &'a [u8] {
+    pub(crate) fn row<'a>(&self, file: &'a [u8], r: usize) -> &'a [u8] {
         let s = self.offset + r * self.row_bytes;
         &file[s..s + self.row_bytes]
     }
@@ -430,9 +430,9 @@ impl Qwen3 {
 
         let rope = rope_table_scaled(hd, pos, c.rope_theta, c.yarn.as_ref());
         for (li, l) in self.layers.iter().enumerate().skip(on_gpu) {
-            rmsnorm(&mut h, &x, &vec_of(file, l.attn_norm), c.eps);
+            rmsnorm(&mut h, &x, &norm_of(file, l.attn_norm), c.eps);
             mvg(&mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])]);
-            let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
+            let (qn, kn) = (norm_of(file, l.q_norm), norm_of(file, l.k_norm));
             let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: c.eps };
             let (heads, team) = (Heads { hd, nh, nkv }, crate::threads::active_team());
             s.reserve(li);
@@ -445,7 +445,7 @@ impl Qwen3 {
                 *a += b;
             }
 
-            rmsnorm(&mut h, &x, &vec_of(file, l.ffn_norm), c.eps);
+            rmsnorm(&mut h, &x, &norm_of(file, l.ffn_norm), c.eps);
             let swiglu = |[gm, um, dm]: [Mat; 3], h: &[f32], g: &mut [f32], up: &mut [f32], out: &mut [f32]| {
                 mvg(&mut [(gm, h, &mut *g), (um, h, &mut *up)]);
                 silu_mul_on(g, up, crate::threads::active_team());
@@ -477,6 +477,12 @@ impl Qwen3 {
             }
             return Ok(next);
         }
+        // --warp level 2 (G18): only the argmax is wanted, so the head's sketch picks it.
+        if let (None, Some(sk)) = (&want, packs.and_then(CpuPacks::sketch)) {
+            let h = self.head_input(file, &x);
+            s.pos += 1;
+            return Ok(sk.pick(file, self.lm_head, &h).0);
+        }
         let logits = self.head_logits(file, &x);
         s.pos += 1;
         let next = argmax_on(&logits, crate::threads::active_team());
@@ -486,10 +492,16 @@ impl Qwen3 {
         Ok(next)
     }
 
+    /// What the head multiplies: the hidden state `x` that leaves the last layer, normed.
+    fn head_input(&self, file: &[u8], x: &[f32]) -> Vec<f32> {
+        let mut h = vec![0.0f32; self.cfg.d_model];
+        rmsnorm(&mut h, x, &norm_of(file, self.out_norm), self.cfg.eps);
+        h
+    }
+
     /// The logits of the hidden state `x` that leaves the last layer.
     fn head_logits(&self, file: &[u8], x: &[f32]) -> Vec<f32> {
-        let mut h = vec![0.0f32; self.cfg.d_model];
-        rmsnorm(&mut h, x, &vec_of(file, self.out_norm), self.cfg.eps);
+        let h = self.head_input(file, x);
         let mut logits = vec![0.0f32; self.lm_head.rows];
         matvec(file, self.lm_head, &h, &mut logits);
         logits
@@ -543,8 +555,14 @@ impl Qwen3 {
 
     /// `pack_for_cpu`, calling `packed(offset, length)` with each matrix's bytes in the file as soon
     /// as it is packed, so the caller can let those pages go one matrix at a time.
+    /// At --warp level 2 or more (`set_cpu_warp`, read here once) the packing holds G10's rows too.
     pub fn pack_for_cpu_releasing(&self, file: &[u8], packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), packed)
+        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), cpu_warp_level() >= 2, packed)
+    }
+
+    /// `pack_for_cpu_within` with --warp level 2's rows (G10) as well, whatever the process's level.
+    pub fn pack_for_cpu_with_rows(&self, file: &[u8], limit: usize) -> Option<CpuPacks> {
+        self.pack_where_releasing(file, limit, quant::Packed8::available(), true, &mut |_, _| {})
     }
 
     /// `pack_for_cpu`, packing nothing where the packing would hold more than `limit` bytes.
@@ -554,12 +572,15 @@ impl Qwen3 {
 
     /// `pack_for_cpu_within` on a CPU with AVX-VNNI or without it, as `vnni` says.
     fn pack_where(&self, file: &[u8], limit: usize, vnni: bool) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, limit, vnni, &mut |_, _| {})
+        self.pack_where_releasing(file, limit, vnni, false, &mut |_, _| {})
     }
 
-    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+    /// What `pack_where_releasing` would make within `limit`, decided without making it: the
+    /// matrices it packs, whether it packs at all, and whether G10's rows fit beside the packing.
+    /// The one place the decision is written, so `Model::warp_level` reports what the packing does.
+    fn packing_plan(&self, limit: usize, vnni: bool) -> (Vec<Mat>, bool, bool) {
         if !vnni || !self.moe_layers().is_empty() {
-            return None;
+            return (Vec::new(), false, false);
         }
         let mut mats: Vec<Mat> = Vec::new();
         for l in &self.layers {
@@ -570,19 +591,45 @@ impl Qwen3 {
                 }
             }
         }
-        if mats.iter().map(|m| quant::Packed8::bytes_for(m.rows, m.cols)).sum::<usize>() > limit {
+        let pack_bytes = mats.iter().map(|m| quant::Packed8::bytes_for(m.rows, m.cols)).sum::<usize>();
+        if pack_bytes > limit {
+            return (mats, false, false);
+        }
+        // G10's rows and, with them, G18's head sketch.
+        let row_bytes = mats.iter().map(|m| quant::RowQ8x8::bytes_for(m.rows, m.cols)).sum::<usize>() + crate::head_sketch::HeadSketch::bytes_for(self.lm_head);
+        let rows_fit = !mats.is_empty() && mats.iter().all(|m| m.rows % 8 == 0) && pack_bytes + row_bytes <= limit;
+        (mats, true, rows_fit)
+    }
+
+    /// Whether `pack_for_cpu_releasing` at --warp level 2 makes G10's rows for this model on this CPU.
+    pub fn cpu_rows_engage(&self) -> bool {
+        self.packing_plan(PACK_LIMIT, quant::Packed8::available()).2
+    }
+
+    /// With `rows`, each matrix rounded to one scale a row as well (G10), made from the file before
+    /// `packed` lets its pages go; none where every matrix's rows do not come in eights, or where
+    /// the packing and the rows together would pass `limit` (the prompt then takes the packing).
+    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, rows: bool, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+        let (mats, packs, rows_fit) = self.packing_plan(limit, vnni);
+        if !packs {
             return None;
         }
-        let by_offset = mats
-            .iter()
-            .map(|m| {
-                let p = quant::Packed8::of(&file[m.offset..m.offset + m.bytes()], m.rows, m.cols);
-                packed(m.offset, m.bytes());
-                (m.offset, p)
-            })
-            .collect();
+        let rows = rows && rows_fit;
+        let mut by_offset = std::collections::HashMap::new();
+        let mut by_rows = std::collections::HashMap::new();
+        for m in &mats {
+            let bytes = &file[m.offset..m.offset + m.bytes()];
+            by_offset.insert(m.offset, quant::Packed8::of(bytes, m.rows, m.cols));
+            if rows {
+                by_rows.insert(m.offset, quant::RowQ8x8::of(bytes, m.rows, m.cols));
+            }
+            packed(m.offset, m.bytes());
+        }
         let ranges = mats.iter().map(|m| (m.offset, m.bytes())).collect();
-        Some(CpuPacks { by_offset, ranges })
+        // G18 rides with G10's rows: level 2, and the head is never among the packed matrices, so
+        // its rows stay in the file for the exact rescoring.
+        let sketch = if rows { crate::head_sketch::HeadSketch::of(file, self.lm_head) } else { None };
+        Some(CpuPacks { by_offset, rows: by_rows, sketch, ranges })
     }
 
     /// Feed `tokens` from `s.pos` on with the whole model in VRAM, `chunk` at a time; return the
@@ -646,9 +693,9 @@ impl Qwen3 {
             })
         };
         for (li, l) in self.layers.iter().enumerate() {
-            norm_all(&mut h, &x, &vec_of(file, l.attn_norm));
+            norm_all(&mut h, &x, &norm_of(file, l.attn_norm));
             matmul_group_on(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])], b, q8, packs, team);
-            let (qn, kn) = (vec_of(file, l.q_norm), vec_of(file, l.k_norm));
+            let (qn, kn) = (norm_of(file, l.q_norm), norm_of(file, l.k_norm));
             s.reserve(li);
             match &mut s.cache {
                 Cache::F32 { k: kc, v: vc } => prep_and_put_chunk(&mut q, &mut k, &v, &qn, &kn, &ropes, c.eps, &mut kc[li], &mut vc[li], pos0, heads, team),
@@ -662,7 +709,7 @@ impl Qwen3 {
             matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], b, q8, packs, team);
             add_all(&mut x, &h);
 
-            norm_all(&mut h, &x, &vec_of(file, l.ffn_norm));
+            norm_all(&mut h, &x, &norm_of(file, l.ffn_norm));
             match &l.ffn {
                 Ffn::Dense { gate, up: u, down } => {
                     matmul_group_on(file, &mut [(*gate, &h[..], &mut g[..]), (*u, &h[..], &mut up[..])], b, q8, packs, team);
@@ -704,9 +751,7 @@ pub(crate) fn experts_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], chosen: 
     }
     matvec_group(file, &mut jobs);
     drop(jobs);
-    for (a, b) in g.iter_mut().zip(&up) {
-        *a = *a / (1.0 + (-*a).exp()) * b;
-    }
+    silu_mul(&mut g, &up);
     let mut y = vec![0.0f32; n * d];
     let mut jobs: Vec<(Mat, &[f32], &mut [f32])> =
         chosen.iter().zip(g.chunks(d_ff)).zip(y.chunks_mut(d)).map(|((&(e, _), ge), ye)| (m.expert(e)[2], ge, ye)).collect();
@@ -732,6 +777,18 @@ pub(crate) fn expert_ffn(file: &[u8], m: &Moe, e: usize, d_ff: usize, h: &[f32],
         *a = *a / (1.0 + (-*a).exp()) * b;
     }
     matvec(file, dm, &g, y);
+}
+
+/// A norm's weights (G22 K12): an F32 tensor the file holds aligned is lent as it lies, with no copy
+/// a token; any other is converted (`vec_of`). The same values either way.
+pub(crate) fn norm_of(file: &[u8], m: Mat) -> std::borrow::Cow<'_, [f32]> {
+    let bytes = &file[m.offset..m.offset + m.row_bytes * m.rows];
+    if cfg!(target_endian = "little") && m.dtype == DType::F32 && bytes.as_ptr() as usize % std::mem::align_of::<f32>() == 0 {
+        // SAFETY: the bytes are in bounds (sliced above), aligned for f32 (just checked), every bit
+        // pattern is an f32, and the file is little-endian as this target is; they live as long as file.
+        return std::borrow::Cow::Borrowed(unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4) });
+    }
+    std::borrow::Cow::Owned(vec_of(file, m))
 }
 
 pub(crate) fn vec_of(file: &[u8], m: Mat) -> Vec<f32> {
@@ -834,6 +891,13 @@ pub const PACK_LIMIT: usize = 2 << 30;
 /// found by where it starts in the file.
 pub struct CpuPacks {
     by_offset: std::collections::HashMap<usize, quant::Packed8>,
+    /// Under --warp level 2 (G10), each packed matrix again, rounded to one scale a row: a prompt
+    /// chunk of GEMM_MIN tokens or more multiplies by these, its tokens rounded to one scale each.
+    /// Decode keeps `by_offset`. Empty below level 2.
+    rows: std::collections::HashMap<usize, quant::RowQ8x8>,
+    /// Under --warp level 2 (G18), with the rows: a 4-bit sketch of the head, through which decode
+    /// picks its token when nobody wants the logits. None below level 2.
+    sketch: Option<crate::head_sketch::HeadSketch>,
     /// Each packed matrix's bytes in the file, `(offset, length)`.
     ranges: Vec<(usize, usize)>,
 }
@@ -848,9 +912,25 @@ impl CpuPacks {
         self.by_offset.get(&m.offset)
     }
 
+    fn rows_of(&self, m: &Mat) -> Option<&quant::RowQ8x8> {
+        self.rows.get(&m.offset)
+    }
+
     /// The bytes the packing holds, beside the file's own.
     pub fn bytes(&self) -> usize {
-        self.by_offset.values().map(quant::Packed8::bytes).sum()
+        self.by_offset.values().map(quant::Packed8::bytes).sum::<usize>()
+            + self.rows.values().map(quant::RowQ8x8::bytes).sum::<usize>()
+            + self.sketch.as_ref().map_or(0, crate::head_sketch::HeadSketch::bytes)
+    }
+
+    /// Whether it holds --warp level 2's rows (G10).
+    pub fn has_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    /// --warp level 2's head sketch (G18), when the packing holds one.
+    pub fn sketch(&self) -> Option<&crate::head_sketch::HeadSketch> {
+        self.sketch.as_ref()
     }
 }
 
@@ -863,6 +943,9 @@ struct ColRows<'a> {
     qx: Option<&'a quant::Q8Cols>,
     /// The matrix packed eight rows at a time, where `qx` is and the CPU can run it.
     pk: Option<&'a quant::Packed8>,
+    /// Under --warp level 2, the matrix rounded to one scale a row and its inputs to one a token
+    /// (G10): every whole group of eight rows is read from these, in place of `pk` and `qx`.
+    rows: Option<(&'a quant::RowQ8x8, &'a quant::TokQ8)>,
     r0: usize,
     len: usize,
     out: *mut f32,
@@ -870,6 +953,9 @@ struct ColRows<'a> {
 
 // SAFETY: every task writes its own rows of every column of a `&mut [f32]` borrowed for the dispatch.
 unsafe impl Sync for ColRows<'_> {}
+
+// G10's tile takes eight columns, the width `matmul_group_on` steps by.
+const _: () = assert!(quant::TILE == 8, "matmul_group_on hands RowQ8x8::dot eight columns at a time");
 
 /// Several matrix products in one parallel region, each `(matrix, inputs, outputs)` with `b`
 /// columns: `inputs` holds `b` vectors of `m.cols` one after another, `outputs` `b` of `m.rows`.
@@ -896,14 +982,24 @@ pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
             quants.push((x.as_ptr(), into.refill_on(x, m.cols, team)));
         }
     }
+    // --warp level 2 (G10): a matrix with rows rounded to one scale each takes its input rounded
+    // to one scale a token, once per distinct input, in place of the per-block rounding above.
+    let rows_of = |m: &Mat| packs.and_then(|p| p.rows_of(m)).filter(|_| q8);
+    let mut toks: Vec<(*const f32, quant::TokQ8)> = Vec::new();
+    for (m, x, _) in jobs.iter() {
+        if rows_of(m).is_some() && !toks.iter().any(|(p, _)| *p == x.as_ptr()) {
+            toks.push((x.as_ptr(), quant::TokQ8::of_on(x, m.cols, team)));
+        }
+    }
     let mut tasks: Vec<ColRows> = Vec::new();
     for (m, x, out) in jobs.iter_mut() {
         debug_assert_eq!(x.len(), b * m.cols);
         debug_assert_eq!(out.len(), b * m.rows);
         let qx = if q8 && packed(m) && m.dtype == DType::Q8_0 { quants.iter().find(|(p, _)| *p == x.as_ptr()).map(|(_, q)| q) } else { None };
         let pk = packs.and_then(|p| p.get(m));
+        let rows = rows_of(m).and_then(|r| toks.iter().find(|(p, _)| *p == x.as_ptr()).map(|(_, t)| (r, t)));
         for r0 in (0..m.rows).step_by(16) {
-            tasks.push(ColRows { m: *m, x, qx, pk, r0, len: 16.min(m.rows - r0), out: out.as_mut_ptr() });
+            tasks.push(ColRows { m: *m, x, qx, pk, rows, r0, len: 16.min(m.rows - r0), out: out.as_mut_ptr() });
         }
     }
     let one = |t: &ColRows| {
@@ -916,6 +1012,20 @@ pub(crate) fn matmul_group_on(file: &[u8], jobs: &mut [(Mat, &[f32], &mut [f32])
             // In 8 bits from the columns rounded to bytes; in f32 (a chunk under GEMM_MIN) one column
             // at a time, `quant::dot`'s bits, without reading the file's rows either way.
             let mut from = t.r0;
+            if let Some((rq, tq)) = t.rows {
+                while from + 8 <= t.r0 + t.len && from / 8 < rq.groups() {
+                    // The tile takes eight columns; `tq` is padded to whole eights, so the columns past
+                    // b are zeros, computed and not written.
+                    rq.dot(from / 8, tq, c0, &mut eights[..64]);
+                    for j in 0..cols {
+                        for i in 0..8 {
+                            // SAFETY: row from + i of column c0 + j is this task's alone, inside the output.
+                            unsafe { *t.out.add((c0 + j) * m.rows + from + i) = eights[j * 8 + i] };
+                        }
+                    }
+                    from += 8;
+                }
+            }
             if let Some(p) = t.pk {
                 while from + 8 <= t.r0 + t.len && from / 8 < p.groups() {
                     match t.qx {
@@ -1239,8 +1349,17 @@ pub(crate) fn attention<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos: usize, s:
 /// Bit-identical to `attention` called once per query: each score, softmax and weighted sum is the
 /// same arithmetic in the same order. The difference is the dispatch: three regions for the whole
 /// chunk instead of three per query, so a prompt chunk's attention keeps every thread busy.
+/// At --warp's CPU level (`cpu_warp_level`), as `attention_chunk_at`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+    attention_chunk_at(cpu_warp_level(), q, kc, vc, pos0, b, s, att, team)
+}
+
+/// `attention_chunk` at --warp's CPU level `level`: from 1 the warp softmax; from 3, where the CPU
+/// has AVX-VNNI, int8 scores (`attn8`, G15): the queries rounded to one scale a row, the keys
+/// centred by their mean and rounded to one scale a position a head. Level 0 is the default's bits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
     let Heads { hd, nh, nkv } = s;
     let (grp, kvd, qd) = (nh / nkv, nkv * hd, nh * hd);
     let scale = 1.0 / (hd as f32).sqrt();
@@ -1272,8 +1391,10 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
     // widened in a register on its way to the same multiply, which is exact, so every score and sum
     // is the one it was, without a widened copy of the cache per chunk. Otherwise the chunk's keys
     // and values are widened to f32 once for all its queries (an f32 cache is used as it is).
+    // Level 3's int8 keys are made from the widened keys, so it never reads the cache in place.
+    let int8 = level >= 3 && quant::Packed8::available();
     let in_place = match (E::as_f16(kc), E::as_f16(vc)) {
-        (Some(kh), Some(vh)) if f16_in_place() => Some((kh, vh)),
+        (Some(kh), Some(vh)) if f16_in_place() && !int8 => Some((kh, vh)),
         _ => None,
     };
     let (kf, vf): (&[f32], Vec<&[f32]>) = match in_place {
@@ -1294,10 +1415,31 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
     let fused = b >= FUSE_QUERIES;
     let scs = Shared(sc.as_mut_ptr());
     let k = ScoreArgs { kf, kvd, hd, grp, scale };
+    // Level 3: the chunk's keys and queries rounded once, for every score task.
+    let int8 = int8.then(|| (crate::attn8::KeysQ8::of(kf, total, hd, nkv), quant::TokQ8::of_on(&q[..b * qd], hd, team)));
     // Queries qa..qb's scores for key/value head kvh's heads at span `span`, into their rows.
     let score = |qa: usize, qb: usize, kvh: usize, span: usize| {
         let sc = &scs;
         {
+            if let Some((keys, qs)) = &int8 {
+                for i in qa..qb {
+                    let n = n(i);
+                    let (lo, hi) = (span * SCORE_SPAN, ((span + 1) * SCORE_SPAN).min(n));
+                    if lo >= n {
+                        continue;
+                    }
+                    let rows = Rows8 { dst: sc, row0: off[i], n };
+                    for h in kvh * grp..(kvh + 1) * grp {
+                        for t0 in (lo..hi).step_by(STEPS) {
+                            let lanes = keys.scores(t0 / STEPS, kvh, qs, i * nh + h, scale);
+                            for (l, v) in lanes.iter().enumerate().take(hi - t0) {
+                                rows.put(h, t0 + l, *v);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             if let Some((kh, _)) = in_place {
                 // Tiles of SCORE_ROWS (query, head) rows, so each key is loaded and widened once
                 // for all of them.
@@ -1346,12 +1488,13 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
     // same row, so the same bits as a region of its own, without that region's wait and its pass
     // over every score.
     let rows = Shared(sc.as_mut_ptr());
+    let warp = level >= 1;
     // Query i's head h's row of n(i) scores, its softmax taken; this task's alone (see above).
     let row = |i: usize, h: usize| -> &[f32] {
         // SAFETY: row (i, h) lies inside `sc`, and only the task holding query i and head h's
         // key/value head touches it, here, once.
         let r = unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) };
-        softmax(r);
+        if warp { softmax_warp(r) } else { softmax(r) }
         r
     };
     let out = Shared(att.as_mut_ptr());
@@ -1902,6 +2045,97 @@ pub fn softmax(x: &mut [f32]) {
     }
 }
 
+/// --warp's CPU side, its level, 0 (off) unless set: from level 1 the experts a card-run MoE model
+/// hands the CPU take `quant::matmul_q8_warp` and the prompt's attention takes `softmax_warp`;
+/// from level 2 a dense model's packing also
+/// holds each matrix rounded to one scale a row, which the prompt multiplies by (`CpuPacks`, G10),
+/// and those experts take the same rows, rounded as they stream past (`quant::matmul_expert`, G04);
+/// from level 3, where the CPU has AVX-VNNI, the prompt's attention scores are int8 (`attn8`, G15). So
+/// THE TEXT CAN DIFFER from the default's. `lemur::Model::warp` sets it (`lemur::cpu_side`): with a
+/// card, to its level only when the card took warp; with none, from level 1, where the CPU alone has
+/// a gear. It is never on while `warp_level` reads 0.
+static CPU_WARP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set --warp's CPU side to `level` for this process, 0 for off (see `CPU_WARP`).
+pub(crate) fn set_cpu_warp(level: u8) {
+    CPU_WARP.store(level, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// --warp's CPU side, the level `set_cpu_warp` gave it (see `CPU_WARP`).
+pub(crate) fn cpu_warp_level() -> u8 {
+    CPU_WARP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+
+/// Softmax for --warp, not to `softmax`'s bits: exp as a degree-5 polynomial on 2^k (Cephes'
+/// expf, about an ulp or two, ggml's kind), eight lanes at a time with the sum kept in eight lanes,
+/// and one multiply by 1/sum. Where the CPU has no AVX2 and FMA it is `softmax`.
+pub fn softmax_warp(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: the features the function is compiled for were just detected.
+        return unsafe { softmax_warp_avx2(x) };
+    }
+    softmax(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softmax_warp_avx2(x: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mv = _mm256_set1_ps(m);
+    let mut acc = _mm256_setzero_ps();
+    let mut sum = 0.0f32;
+    let mut chunks = x.chunks_exact_mut(8);
+    for c in &mut chunks {
+        // SAFETY: c holds eight floats.
+        unsafe {
+            let e = exp8_warp(_mm256_sub_ps(_mm256_loadu_ps(c.as_ptr()), mv));
+            _mm256_storeu_ps(c.as_mut_ptr(), e);
+            acc = _mm256_add_ps(acc, e);
+        }
+    }
+    for v in chunks.into_remainder() {
+        *v = (*v - m).exp();
+        sum += *v;
+    }
+    let mut lanes = [0.0f32; 8];
+    // SAFETY: lanes holds eight floats.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+    let inv = _mm256_set1_ps(1.0 / (sum + lanes.iter().sum::<f32>()));
+    let mut chunks = x.chunks_exact_mut(8);
+    for c in &mut chunks {
+        // SAFETY: c holds eight floats.
+        unsafe { _mm256_storeu_ps(c.as_mut_ptr(), _mm256_mul_ps(_mm256_loadu_ps(c.as_ptr()), inv)) };
+    }
+    let inv = 1.0 / (sum + lanes.iter().sum::<f32>());
+    for v in chunks.into_remainder() {
+        *v *= inv;
+    }
+}
+
+/// e^x on eight lanes, Cephes' expf: k = round(x log2 e), r = x - k ln 2 in two parts, then
+/// 1 + r + r^2 p(r) with p of degree 5, times 2^k made in the exponent bits. x is held to
+/// [-87.3, 88.4] first (k from -126 to 127), so the result is never zero, infinite or NaN for a finite x.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn exp8_warp(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.336_54)), _mm256_set1_ps(88.376_26));
+    let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)));
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693_359_4), x);
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(-2.121_944_4e-4), r);
+    let mut p = _mm256_set1_ps(1.987_569_2e-4);
+    for c in [1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
+        p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
+    }
+    let y = _mm256_fmadd_ps(_mm256_mul_ps(p, r), r, _mm256_add_ps(r, _mm256_set1_ps(1.0)));
+    let e = _mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)));
+    _mm256_mul_ps(y, _mm256_castsi256_ps(e))
+}
+
 /// `x[i] = (x[i] - m).exp()`, to glibc expf's bit: four at a time where the CPU has AVX2 and FMA.
 pub fn exp_less(x: &mut [f32], m: f32) {
     #[cfg(target_arch = "x86_64")]
@@ -1911,6 +2145,50 @@ pub fn exp_less(x: &mut [f32], m: f32) {
     }
     for v in x.iter_mut() {
         *v = (*v - m).exp();
+    }
+}
+
+/// `g[i] = g[i] / (1 + exp(-g[i])) * up[i]`, to the scalar loop's bit (G22 K10): four at a time
+/// where the CPU has AVX2 and FMA, each exp glibc's expf (`expf4_avx2`), then the same three f32
+/// steps. A lane whose -g is NaN or at or past |88| takes the scalar loop, as `exp_less`'s do.
+pub(crate) fn silu_mul(g: &mut [f32], up: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: the features the function is compiled for were just detected.
+        return unsafe { silu_mul_avx2(g, up) };
+    }
+    for (a, b) in g.iter_mut().zip(up) {
+        *a = *a / (1.0 + (-*a).exp()) * b;
+    }
+}
+
+/// `silu_mul` four lanes at a time; see there.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_mul_avx2(g: &mut [f32], up: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = g.len().min(up.len());
+    let (g, up) = (&mut g[..n], &up[..n]);
+    let mut chunks = g.chunks_exact_mut(4);
+    let mut ups = up.chunks_exact(4);
+    for (c, u) in (&mut chunks).zip(&mut ups) {
+        // SAFETY: c and u hold four floats each.
+        let (a, b) = unsafe { (_mm_loadu_ps(c.as_ptr()), _mm_loadu_ps(u.as_ptr())) };
+        let v = _mm_xor_ps(a, _mm_set1_ps(-0.0));
+        // Not below 88 in magnitude, NaN included (unordered): glibc's special cases, done scalar.
+        let big = _mm_movemask_ps(_mm_cmp_ps::<_CMP_NLT_UQ>(_mm_andnot_ps(_mm_set1_ps(-0.0), v), _mm_set1_ps(88.0)));
+        // SAFETY: this function's features are the kernel's.
+        let e = unsafe { expf4_avx2::<EXPF_CONTRACT>(v) };
+        let y = _mm_mul_ps(_mm_div_ps(a, _mm_add_ps(_mm_set1_ps(1.0), e)), b);
+        let mut out = [0.0f32; 4];
+        // SAFETY: out holds four floats.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), y) };
+        for (k, (o, b)) in c.iter_mut().zip(u).enumerate() {
+            *o = if big & (1 << k) != 0 { *o / (1.0 + (-*o).exp()) * b } else { out[k] };
+        }
+    }
+    for (a, b) in chunks.into_remainder().iter_mut().zip(ups.remainder()) {
+        *a = *a / (1.0 + (-*a).exp()) * b;
     }
 }
 
@@ -2005,6 +2283,58 @@ pub fn route(score: &mut [f32], k: usize) -> Vec<(usize, f32)> {
     idx.into_iter().map(|e| (e, score[e] / sum)).collect()
 }
 
+/// Tail-expert rerouting, warp's G08: a chunk's least-chosen experts vanish, neither copied nor
+/// computed. `routes` are the chunk's rows as [`route`] gave them and `probs` each row's softmax over
+/// its `ne` experts, as `route` leaves its scores. Experts go fewest rows first (then lowest index)
+/// for as long as the gates of the pairs dropped stay within `budget` times the rows (each row's
+/// gates sum to one, so that is the budget's share of the chunk's gate mass); an expert with any
+/// gate over `keep_gate` is never dropped. Each row that lost a choice takes, in its place, its
+/// highest-probability expert among those the chunk still uses and the row does not, and its gates
+/// are renormalised as `route` does it. Returns the experts that vanished, in the order dropped.
+pub fn reroute_tail(routes: &mut [Vec<(usize, f32)>], probs: &[f32], ne: usize, budget: f32, keep_gate: f32) -> Vec<usize> {
+    let mut rows_of = vec![0usize; ne];
+    let mut mass_of = vec![0.0f32; ne];
+    let mut strong = vec![false; ne];
+    for &(ex, w) in routes.iter().flatten() {
+        rows_of[ex] += 1;
+        mass_of[ex] += w;
+        strong[ex] |= w > keep_gate;
+    }
+    let mut order: Vec<usize> = (0..ne).filter(|&ex| rows_of[ex] > 0 && !strong[ex]).collect();
+    order.sort_by_key(|&ex| (rows_of[ex], ex));
+    let (limit, mut spent) = (budget * routes.len() as f32, 0.0f32);
+    let mut gone = Vec::new();
+    for ex in order {
+        if spent + mass_of[ex] > limit {
+            break;
+        }
+        spent += mass_of[ex];
+        gone.push(ex);
+    }
+    if gone.is_empty() {
+        return gone;
+    }
+    let mut kept = rows_of.iter().map(|&n| n > 0).collect::<Vec<bool>>();
+    for &ex in &gone {
+        kept[ex] = false;
+    }
+    for (r, row) in routes.iter_mut().enumerate() {
+        if row.iter().all(|&(ex, _)| kept[ex]) {
+            continue;
+        }
+        let p = &probs[r * ne..(r + 1) * ne];
+        let mut set: Vec<usize> = row.iter().map(|&(ex, _)| ex).filter(|&ex| kept[ex]).collect();
+        let lost = row.len() - set.len();
+        let mut spare: Vec<usize> = (0..ne).filter(|&ex| kept[ex] && !set.contains(&ex)).collect();
+        spare.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+        set.extend(spare.into_iter().take(lost));
+        set.sort_by(|&a, &b| p[b].total_cmp(&p[a]).then(a.cmp(&b)));
+        let sum: f32 = set.iter().map(|&ex| p[ex]).sum();
+        *row = set.into_iter().map(|ex| (ex, p[ex] / sum)).collect();
+    }
+    gone
+}
+
 pub fn argmax(x: &[f32]) -> u32 {
     best_of(x, 0).0 as u32
 }
@@ -2044,9 +2374,7 @@ pub(crate) fn argmax_on(x: &[f32], team: Option<&Team>) -> u32 {
 pub(crate) fn silu_mul_on(g: &mut [f32], up: &[f32], team: Option<&Team>) {
     const SHARE: usize = 256;
     let one = |s: usize, gs: &mut [f32]| {
-        for (a, b) in gs.iter_mut().zip(&up[s * SHARE..]) {
-            *a = *a / (1.0 + (-*a).exp()) * b;
-        }
+        silu_mul(gs, &up[s * SHARE..]);
     };
     match team {
         Some(team) => team.for_each_chunk(g, SHARE, one),
@@ -2322,6 +2650,81 @@ mod tests {
         let lm_head = q8(&mut file, vocab, d);
         let cfg = Config { n_layer: layers.len(), d_model: d, d_ff, n_head: nh, n_kv: nkv, head_dim: hd, rope_theta: 1e6, eps: 1e-6, vocab, ctx_max: 2048, yarn: None };
         (Qwen3 { cfg, embed, layers, out_norm, lm_head }, file)
+    }
+
+    /// --warp level 2 (G18): a packing with G10's rows holds the head's sketch, and decode picks every
+    /// token through it, the same tokens as the full head's argmax; asked for the logits, decode
+    /// still reads the whole head. Without the rows there is no sketch.
+    #[test]
+    fn warp_two_decode_picks_each_token_through_the_head_sketch() {
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the packing");
+        }
+        let mut rnd = xorshift(0x9e18_0002_5ce7_c400);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false]);
+        let plain = net.pack_for_cpu_within(&file, PACK_LIMIT).expect("a dense model packs");
+        assert!(plain.sketch().is_none(), "no sketch below level 2");
+        let packs = net.pack_for_cpu_with_rows(&file, PACK_LIMIT).expect("a dense model packs");
+        let sk = packs.sketch().expect("a sketch with the rows");
+        let (mut a, mut b) = (net.session(64, KvType::F32), net.session(64, KvType::F32));
+        let (mut ta, mut tb) = (3u32, 3u32);
+        for i in 0..24 {
+            ta = net.next_token_packed(&file, None, &mut a, ta, Some(&plain)).unwrap();
+            tb = net.next_token_packed(&file, None, &mut b, tb, Some(&packs)).unwrap();
+            assert_eq!(tb, ta, "token {i}");
+        }
+        assert_eq!(sk.stats().0, 24, "every token picked through the sketch");
+        let mut logits = Vec::new();
+        net.next_token_logits(&file, None, &mut b, tb, Some(&packs), Some(&mut logits)).unwrap();
+        assert_eq!((logits.len(), sk.stats().0), (net.cfg.vocab, 24), "logits asked for: the whole head, not the sketch");
+    }
+
+    /// --warp level 2 (G10): with rows in the packing, a prompt chunk's every packed matrix is G10's
+    /// tile, column for column and to the bit, at a width that leaves a part-filled last eight; the
+    /// rows are made only when asked for and only within the limit; and a whole prompt reads them.
+    #[test]
+    fn warp_two_reads_every_packed_matrix_through_the_row_tile() {
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the packing or the tile");
+        }
+        let mut rnd = xorshift(0x9e10_0002_0a7b_5eed);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false]);
+        let plain = net.pack_for_cpu_within(&file, PACK_LIMIT).expect("a dense model packs");
+        assert!(!plain.has_rows(), "no rows unless asked for");
+        let packs = net.pack_for_cpu_with_rows(&file, PACK_LIMIT).expect("a dense model packs");
+        assert!(packs.has_rows(), "rows when asked for, within the limit");
+        assert!(!net.pack_for_cpu_with_rows(&file, packs.bytes() - 1).expect("the packing alone fits").has_rows(), "rows past the limit are not made");
+        let b = 37;
+        let l = &net.layers[1];
+        let Ffn::Dense { gate, up, down } = &l.ffn else { unreachable!("dense") };
+        for m in [l.q, l.k, l.v, l.o, *gate, *up, *down] {
+            let x: Vec<f32> = (0..b * m.cols).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
+            let mut got = vec![0.0f32; b * m.rows];
+            matmul_group_on(&file, &mut [(m, &x[..], &mut got[..])], b, true, Some(&packs), None);
+            let (rq, tq) = (quant::RowQ8x8::of(&file[m.offset..m.offset + m.bytes()], m.rows, m.cols), quant::TokQ8::of(&x, m.cols));
+            assert_eq!(rq.groups() * 8, m.rows, "every row in a group");
+            let mut e = [0.0f32; 64];
+            for g in 0..rq.groups() {
+                for c0 in (0..b).step_by(8) {
+                    rq.dot(g, &tq, c0, &mut e);
+                    for c in 0..8.min(b - c0) {
+                        for i in 0..8 {
+                            let (want, have) = (e[c * 8 + i], got[(c0 + c) * m.rows + g * 8 + i]);
+                            assert!(want.to_bits() == have.to_bits(), "{}x{}: row {} column {}: {have} from the prompt, {want} from the tile", m.rows, m.cols, g * 8 + i, c0 + c);
+                        }
+                    }
+                }
+            }
+        }
+        // A whole 37-token prompt reads them: its logits leave the packing's.
+        let tokens: Vec<u32> = (0..b).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let read = |p: &CpuPacks| {
+            let mut s = net.session(64, KvType::F32);
+            net.prefill_packed(&file, &mut s, &tokens, 64, Some(p)).unwrap()
+        };
+        let (a, r) = (read(&plain), read(&packs));
+        assert!(r.iter().all(|v| v.is_finite()), "the rows' logits are finite");
+        assert!(a.iter().zip(&r).any(|(x, y)| x.to_bits() != y.to_bits()), "a prompt with rows reads them, not the packing");
     }
 
     /// The largest |a - b| over the largest |b|: how far a chunked read lands from a token at a time.
@@ -2604,6 +3007,81 @@ mod tests {
     }
 
     #[test]
+    fn a_decoded_token_has_the_same_bits_whether_its_experts_run_on_the_cpu_or_the_card() {
+        let _card = crate::gpu::card_shared();
+        // Decode with no VRAM for experts runs every chosen expert on the CPU; with room for all of
+        // them, each is copied to the card the first time it is chosen and runs there. Which experts
+        // sit where must not reach the text: the logits of every step are the same bits both ways.
+        // Matrices 128 wide, as a real model's are, so the CPU can repeat the card's order.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0005);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128);
+        let tokens: Vec<u32> = (0..12).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut runs = Vec::new();
+        for budget in [0, u64::MAX / 2] {
+            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(budget, None).unwrap();
+            // A long run, so a copy repays itself (fill_pays) and every chosen expert is copied in.
+            gpu.begin(4096).unwrap();
+            let mut s = net.session(4096, KvType::F32);
+            let mut steps = Vec::new();
+            for &t in &tokens {
+                let mut l = Vec::new();
+                net.next_token_logits(&file, Some(&gpu), &mut s, t, None, Some(&mut l)).unwrap();
+                steps.push(l.iter().map(|x| x.to_bits()).collect::<Vec<u32>>());
+            }
+            let st = gpu.expert_stats();
+            println!("budget {budget}: {} of {} choices on the CPU, {} copied in", st.on_cpu, st.chosen, st.copied_in);
+            if budget == 0 {
+                assert!(st.on_cpu > 0, "no expert ran on the CPU, so the CPU's path is not under test");
+            } else {
+                assert_eq!(st.on_cpu, 0, "with room for every expert one still ran on the CPU");
+            }
+            runs.push(steps);
+        }
+        let first = runs[0].iter().zip(&runs[1]).position(|(a, b)| a != b);
+        assert_eq!(first, None, "step {first:?}: the logits differ between experts on the CPU and on the card");
+    }
+
+    #[test]
+    fn a_model_with_experts_decodes_its_host_free_spans_as_graphs_to_the_same_bits() {
+        let _card = crate::gpu::card_alone();
+        // The host chooses where each MoE layer's experts run, so a token is cut there into spans the
+        // card runs alone; each is captured at the first token and replayed after it. Every step's
+        // logits are the same bits as decoding without graphs, with experts on the CPU and on the card.
+        let mut rnd = xorshift(0x9a4f_0c12_dec0_0012);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128);
+        let tokens: Vec<u32> = (0..12).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let moe_layers = net.moe_layers().len();
+        for budget in [0, u64::MAX / 2] {
+            let mut runs = Vec::new();
+            for graphs in [false, true] {
+                let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                    Ok(g) => g,
+                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                };
+                gpu.moe_graph(graphs);
+                gpu.cache_experts(budget, None).unwrap();
+                gpu.begin(4096).unwrap();
+                let mut s = net.session(4096, KvType::F32);
+                let mut steps = Vec::new();
+                for &t in &tokens {
+                    let mut l = Vec::new();
+                    net.next_token_logits(&file, Some(&gpu), &mut s, t, None, Some(&mut l)).unwrap();
+                    steps.push(l.iter().map(|x| x.to_bits()).collect::<Vec<u32>>());
+                }
+                let want = if graphs { moe_layers + 1 } else { 0 };
+                assert_eq!(gpu.moe_graph_spans(), want, "budget {budget}, graphs {graphs}: spans held as graphs");
+                runs.push(steps);
+            }
+            let first = runs[0].iter().zip(&runs[1]).position(|(a, b)| a != b);
+            assert_eq!(first, None, "budget {budget}: step {first:?}'s logits differ between graphs and none");
+        }
+    }
+
+    #[test]
     fn under_warp_a_model_with_experts_reads_its_prompt_in_int8_as_near_a_token_at_a_time_as_a_dense_one() {
         let _card = crate::gpu::card_shared();
         // Warp waives text identity for every model: the experts and the attention multiply in int8
@@ -2626,6 +3104,7 @@ mod tests {
         assert!(gpu.warp(1).unwrap(), "warp takes on a model with experts wholly in VRAM");
         assert_eq!(gpu.warp_level(), 1, "the level asked for is the level in force");
         assert!(gpu.int8_prompt(), "under warp a model with experts reads its prompt in int8");
+        assert!(gpu.tensor_prompt_attn(), "under warp a model with experts attends on the tensor cores");
         let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         gpu.begin(384).unwrap();
         let mut one = net.session(384, KvType::F32);
@@ -2666,6 +3145,7 @@ mod tests {
         };
         assert!(gpu.can_prefill(), "a Q8_0 model with experts wholly in VRAM");
         assert!(!gpu.int8_prompt(), "a model with experts reads its prompt in f32");
+        assert!(!gpu.tensor_prompt_attn(), "a model with experts attends in f32 unless warp is on: its text stays the default's");
         let tokens: Vec<u32> = (0..2000).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         let run = |chunk: usize| {
@@ -2764,6 +3244,42 @@ mod tests {
             let full = net.cfg.n_layer * (k_cache_len(64, kvd) + 64 * kvd) * bytes;
             assert_eq!(s.cache_bytes(), full, "{kv:?}: every layer read on the CPU holds its whole cache");
         }
+    }
+
+    /// --warp level 3 (G15): a prompt chunk's scores come from int8 queries and centred int8 keys.
+    /// With either cache, its attention is the same bits on the pool and on a team; it differs from
+    /// level 1's (the int8 scores are in use) by no more than int8's noise on the weights.
+    #[test]
+    fn warp_three_scores_a_chunk_in_int8_close_to_level_one() {
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the int8 scores");
+        }
+        let mut rnd = xorshift(0x0015_c0a1_e5ce_0003);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        let s = Heads { hd: 128, nh: 16, nkv: 8 };
+        let (kvd, qd, cap, pos0, b) = (s.nkv * s.hd, s.nh * s.hd, 300, 71, 64);
+        let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f() + 2.0).collect();
+        let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+        let q: Vec<f32> = (0..b * qd).map(|_| 6.0 * f()).collect();
+        fn check<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, team: &crate::threads::Team) {
+            let qd = s.nh * s.hd;
+            let run = |level: u8, t: Option<&crate::threads::Team>| {
+                let mut att = vec![f32::NAN; b * qd];
+                attention_chunk_at(level, q, kc, vc, pos0, b, s, &mut att, t);
+                att
+            };
+            let (one, three, three_team) = (run(1, None), run(3, None), run(3, Some(team)));
+            let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let name = std::any::type_name::<E>();
+            assert!(bits(&three) == bits(&three_team), "{name}: level 3 on the pool and on a team differ");
+            assert!(bits(&three) != bits(&one), "{name}: level 3 gave level 1's bits, so its int8 scores are not in use");
+            let worst = one.iter().zip(&three).map(|(a, c)| (a - c).abs()).fold(0f32, f32::max);
+            assert!(worst < 0.05, "{name}: level 3 is {worst} off level 1 at worst");
+        }
+        check::<f32>(&q, &kf, &vf, pos0, b, s, &team);
+        let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+        check::<f16>(&q, &kh, &vh, pos0, b, s, &team);
     }
 
     #[test]
@@ -3200,6 +3716,50 @@ mod tests {
         assert!((r[0].1 - e / (e + 1.0)).abs() < 1e-6);
     }
 
+    /// Eight rows over four experts, two chosen a row. Rows 0 to 6 choose experts 0 and 1; row 7
+    /// has probabilities `last` and chooses 0 and 3, so expert 3 is chosen by row 7 alone.
+    fn tail_chunk(last: [f32; 4]) -> (Vec<Vec<(usize, f32)>>, Vec<f32>) {
+        let mut probs = Vec::new();
+        let mut routes = Vec::new();
+        for r in 0..8 {
+            let p = if r == 7 { last } else { [0.5, 0.3, 0.15, 0.05] };
+            let mut s: Vec<f32> = p.iter().map(|x| x.ln()).collect();
+            routes.push(route(&mut s, 2));
+            probs.extend_from_slice(&s);
+        }
+        (routes, probs)
+    }
+
+    #[test]
+    fn a_tail_expert_under_the_budget_vanishes_and_its_row_takes_the_best_expert_the_chunk_keeps() {
+        // Row 7's gate for expert 3 is 0.15 / 0.85, about 0.18: under 0.2.
+        let (mut routes, probs) = tail_chunk([0.7, 0.1, 0.05, 0.15]);
+        assert_eq!(routes[7].iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 3], "the fixture: row 7 chose 0 and 3");
+        let before = routes.clone();
+        let gone = reroute_tail(&mut routes, &probs, 4, 0.06, 0.2);
+        assert_eq!(gone, vec![3], "expert 3, chosen by one row with a gate under 0.2, vanishes");
+        assert!(routes.iter().flatten().all(|&(e, _)| e != 3), "no row still chooses expert 3");
+        // Row 7's best remaining expert the chunk keeps is 1 (0.1 against 2's 0.05).
+        assert_eq!(routes[7].iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 1]);
+        let (p0, p1) = (probs[7 * 4], probs[7 * 4 + 1]);
+        assert!((routes[7][0].1 - p0 / (p0 + p1)).abs() < 1e-6 && (routes[7][1].1 - p1 / (p0 + p1)).abs() < 1e-6, "renormalised: {:?}", routes[7]);
+        assert_eq!(routes[..7], before[..7], "rows that never chose expert 3 are untouched");
+    }
+
+    #[test]
+    fn a_tail_expert_over_the_budget_or_with_a_strong_gate_stays() {
+        let (mut routes, probs) = tail_chunk([0.7, 0.1, 0.05, 0.15]);
+        let before = routes.clone();
+        // Its pair weighs about 0.18; a budget of 1% of 8 rows' gate mass is 0.08.
+        assert!(reroute_tail(&mut routes, &probs, 4, 0.01, 0.2).is_empty());
+        assert_eq!(routes, before);
+        // Row 7's gate for expert 3 is 0.35 / 0.85, about 0.41: over 0.2, never dropped, at any budget.
+        let (mut routes, probs) = tail_chunk([0.5, 0.1, 0.05, 0.35]);
+        let before = routes.clone();
+        assert!(reroute_tail(&mut routes, &probs, 4, 0.5, 0.2).is_empty());
+        assert_eq!(routes, before);
+    }
+
     #[test]
     fn softmax_sums_to_one_and_argmax_finds_the_peak() {
         let mut v = vec![1.0, 3.0, 2.0];
@@ -3231,6 +3791,54 @@ mod tests {
             }
         }
         bad
+    }
+
+    /// G22 K10: `silu_mul` is the scalar SiLU-times-up loop to the bit, on a sample of every float
+    /// exp can be given (as -g), NaN and infinities among them, at every offset into the lanes.
+    #[test]
+    fn silu_mul_gives_the_scalar_loops_bits() {
+        let mut gs: Vec<f32> = exp_inputs(4099).iter().map(|x| -x).collect();
+        // and the two floats whose exp an unfused r puts an ulp off glibc's (see EXPF_CONTRACT)
+        gs.extend([f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 88.0, -88.0, 1e-40, -1e-40, 63.09946, -32.564632]);
+        let ups: Vec<f32> = (0..gs.len()).map(|i| ((i * 104_729) % 1999) as f32 / 1000.0 - 1.0).collect();
+        for shift in 0..4 {
+            let (g0, up) = (&gs[shift..], &ups[shift..]);
+            let mut want = g0.to_vec();
+            for (a, b) in want.iter_mut().zip(up) {
+                *a = *a / (1.0 + (-*a).exp()) * b;
+            }
+            let mut got = g0.to_vec();
+            silu_mul(&mut got, up);
+            let bad: Vec<(f32, u32, u32)> = g0.iter().zip(got.iter().zip(&want)).filter(|(_, (g, w))| g.to_bits() != w.to_bits()).map(|(x, (g, w))| (*x, g.to_bits(), w.to_bits())).collect();
+            assert!(bad.is_empty(), "offset {shift}: {} of {} differ, first (g, got, want) {:?}", bad.len(), g0.len(), &bad[..bad.len().min(4)]);
+        }
+    }
+
+    /// G22 K12: `norm_of` lends an aligned F32 tensor's own floats from the file, and copies only
+    /// one it cannot lend (misaligned, or not F32), the same values either way.
+    #[test]
+    fn norm_of_lends_an_aligned_f32_tensor_and_copies_any_other() {
+        let n = 24usize;
+        let mut file = vec![0u8; 8 + 4 * n + 2 * n];
+        let lend_at = (file.as_ptr() as usize).next_multiple_of(4) - file.as_ptr() as usize;
+        let odd_at = lend_at + 1;
+        let vals: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin() + 1.0).collect();
+        let put = |file: &mut [u8], at: usize| file[at..at + 4 * n].copy_from_slice(&vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let f32_at = |offset| Mat { offset, rows: 1, cols: n, dtype: DType::F32, row_bytes: 4 * n };
+        put(&mut file, lend_at);
+        let lent = norm_of(&file, f32_at(lend_at));
+        assert!(matches!(lent, std::borrow::Cow::Borrowed(_)), "an aligned F32 tensor is lent");
+        assert_eq!(lent.as_ptr() as usize, file.as_ptr() as usize + lend_at, "from the file itself");
+        assert_eq!(&*lent, &vals[..]);
+        put(&mut file, odd_at);
+        let copied = norm_of(&file, f32_at(odd_at));
+        assert!(matches!(copied, std::borrow::Cow::Owned(_)), "a misaligned one is copied");
+        assert_eq!(&*copied, &vals[..]);
+        let h = Mat { offset: 0, rows: 1, cols: n, dtype: DType::F16, row_bytes: 2 * n };
+        let halves: Vec<u8> = vals.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect();
+        let copied = norm_of(&halves, h);
+        assert!(matches!(copied, std::borrow::Cow::Owned(_)), "an F16 one is converted");
+        assert_eq!(&*copied, &vec_of(&halves, h)[..]);
     }
 
     /// `exp_less` gives the scalar expf's bits, softmax's rows being its use: a sample of every float
@@ -3278,6 +3886,60 @@ mod tests {
             });
             let vector = time(&|row| exp_less(row, 10.0));
             println!("exp_less_price: rows of {len}: scalar {:.2} ns/score · exp_less {:.2} ns/score · scalar/vector {:.2}", scalar / rows.len() as f64 * 1e9, vector / rows.len() as f64 * 1e9, scalar / vector);
+        }
+    }
+
+    /// The bound on the warp softmax's relative difference, from two populations (the rows
+    /// below): as written the worst is 1.36e-6; with the r^3 coefficient 1/6 bent to 0.1667 it is
+    /// 3.0e-6, and with ln 2's low part dropped 4.3e-3. Dropping the degree-5 term gives 1.40e-6,
+    /// which f32 cannot tell from the full polynomial, so the bound does not try to.
+    const WARP_SOFTMAX_TOL: f32 = 2e-6;
+
+    /// --warp's softmax is `softmax` to within two millionths of each weight, on rows of every
+    /// length from 1 to 600 (each remainder of eight), of scores as spread as a prompt's, and as
+    /// close as -100 apart; and its weights sum to one as closely.
+    #[test]
+    fn the_warp_softmax_is_the_strict_one_to_a_few_millionths() {
+        let mut rnd = xorshift(0x5eed_0000_cafe_0001);
+        let mut overall = 0.0f32;
+        for len in 1..=600usize {
+            let spread = [0.5f32, 8.0, 100.0][len % 3];
+            let x: Vec<f32> = (0..len).map(|_| ((rnd() % 2_000_001) as f32 / 1e6 - 1.0) * spread).collect();
+            let (mut want, mut got) = (x.clone(), x.clone());
+            softmax(&mut want);
+            softmax_warp(&mut got);
+            // Relative to the weight, for the weights that matter (over a millionth of the row).
+            let worst = want.iter().zip(&got).filter(|(w, _)| **w > 1e-6).map(|(w, g)| (w - g).abs() / w).fold(0.0f32, f32::max);
+            overall = overall.max(worst);
+            assert!(worst <= WARP_SOFTMAX_TOL, "len {len}, spread {spread}: worst relative difference {worst}");
+            let sum: f32 = got.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "len {len}: the weights sum to {sum}");
+        }
+        println!("the warp softmax: worst relative difference {overall} of the bound {WARP_SOFTMAX_TOL}");
+    }
+
+    /// What --warp's softmax saves on a prompt's rows, one thread: `softmax` against `softmax_warp`
+    /// on rows of 264 and 528 scores, best of 7 passes over 4M scores each.
+    /// `cargo test --release -p lemur --lib softmax_warp_price -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn softmax_warp_price() {
+        let mut rnd = xorshift(0x5eed_0000_cafe_0002);
+        for len in [264usize, 528] {
+            let rows: Vec<f32> = (0..(4 << 20) / len * len).map(|_| ((rnd() % 2_000_001) as f32 / 1e6 - 1.0) * 8.0).collect();
+            let time = |f: &dyn Fn(&mut [f32])| {
+                (0..7).map(|_| {
+                    let mut v = rows.clone();
+                    let t = std::time::Instant::now();
+                    for row in v.chunks_mut(len) {
+                        f(row);
+                    }
+                    std::hint::black_box(&v);
+                    t.elapsed().as_secs_f64()
+                }).fold(f64::INFINITY, f64::min)
+            };
+            let (strict, warp) = (time(&|r| softmax(r)), time(&|r| softmax_warp(r)));
+            println!("softmax_warp_price: rows of {len}: softmax {:.2} ns/score · softmax_warp {:.2} ns/score · strict/warp {:.2}", strict / rows.len() as f64 * 1e9, warp / rows.len() as f64 * 1e9, strict / warp);
         }
     }
 
