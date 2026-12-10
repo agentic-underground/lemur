@@ -1186,10 +1186,7 @@ extern "C" __global__ void moe_down_q4(const float* act, float* slots, int rows,
 // then a warp a row, lane l summing blocks l, l + 32, ... in order, each block's 32 products fused
 // in index order and scaled once, the lanes' sums added by xor shuffle. Column blockIdx.y of x and y,
 // each column alone: a chunk's columns have one token's bits.
-extern "C" __global__ void q4h_matvec(const unsigned char* w, const float* x, float* y, int rows, int cols, float hs) {
-    extern __shared__ float xs[];
-    x += (size_t)blockIdx.y * cols;
-    y += (size_t)blockIdx.y * rows;
+__device__ __forceinline__ void q4h_turn(const float* x, float* xs, int cols, float hs) {
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     for (int hb = warp; hb < cols / 128; hb += nw) {
         const float* xp = x + hb * 128 + lane * 4;
@@ -1208,8 +1205,9 @@ extern "C" __global__ void q4h_matvec(const unsigned char* w, const float* x, fl
         for (int i = 0; i < 4; i++) xs[hb * 128 + lane * 4 + i] = __fmul_rn(v[i], hs);
     }
     __syncthreads();
-    int r = blockIdx.x * nw + warp;
-    if (r >= rows) return;
+}
+// Row r of w (card_rows' layout) times the turned token xs, summed by the warp; every lane gets it.
+__device__ __forceinline__ float q4h_dot(const unsigned char* w, const float* xs, int rows, int cols, int r, int lane) {
     size_t rb = cols / 2;
     const unsigned char* wr = w + (size_t)r * rb;
     const unsigned short* sc = (const unsigned short*)(w + (size_t)rows * rb) + (size_t)r * (cols / 32);
@@ -1227,32 +1225,73 @@ extern "C" __global__ void q4h_matvec(const unsigned char* w, const float* x, fl
         acc = fmaf(h2f(sc[blk]), s, acc);
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+extern "C" __global__ void q4h_matvec(const unsigned char* w, const float* x, float* y, int rows, int cols, float hs) {
+    extern __shared__ float xs[];
+    x += (size_t)blockIdx.y * cols;
+    y += (size_t)blockIdx.y * rows;
+    q4h_turn(x, xs, cols, hs);
+    int lane = threadIdx.x & 31, r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    float acc = q4h_dot(w, xs, rows, cols, r, lane);
     if (lane == 0) y[r] = acc;
 }
 // moe_gate_up and moe_down as the card routes them itself: rank k's expert is ids[k], as moe_route
 // wrote it, and its gate, up and down are tab[3 ids[k] ..], the layer's table of what the card
 // holds; 0 where it holds none, which this skips and the host runs. Each rank's act row and slot are
 // its own, and each value is the same operations as moe_gate_up's and moe_down's, so the same bits.
-extern "C" __global__ void moe_gate_up_routed(const float* x, float* act, int rows, int cols, const int* ids, const unsigned long long* tab) {
+// W is the layer's gate and up: 0 Q8_0, 1 Q4_0 (split_q4_0), 2 rotated 4-bit rows (card_rows), the
+// last turning the token into shared memory first as moe_gate_up_q4h does. An expert the card does
+// not hold has t[0] 0 for every thread of its block (k is the block's), so the return before the
+// turn's barrier is the whole block's.
+template <int W>
+__device__ __forceinline__ void moe_gate_up_routed_t(const float* x, float* act, int rows, int cols, const int* ids, const unsigned long long* tab, float hs) {
+    extern __shared__ float xs[];
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31, k = blockIdx.y;
-    if (row >= rows) return;
     const unsigned long long* t = tab + 3 * (size_t)ids[k];
     if (t[0] == 0) return;
-    float g = q8_0_dot<false>((const unsigned char*)t[0], x, rows, cols, row, lane);
-    float u = q8_0_dot<false>((const unsigned char*)t[1], x, rows, cols, row, lane);
+    float g, u;
+    if (W == 2) {
+        q4h_turn(x, xs, cols, hs);
+        if (row >= rows) return;
+        g = q4h_dot((const unsigned char*)t[0], xs, rows, cols, row, lane);
+        u = q4h_dot((const unsigned char*)t[1], xs, rows, cols, row, lane);
+    } else {
+        if (row >= rows) return;
+        g = q8_0_dot<W == 1>((const unsigned char*)t[0], x, rows, cols, row, lane);
+        u = q8_0_dot<W == 1>((const unsigned char*)t[1], x, rows, cols, row, lane);
+    }
     if (lane == 0) act[(size_t)k * rows + row] = LX_DIV(g, 1.0f + LX_EXP(-g)) * u;
 }
-extern "C" __global__ void moe_down_routed(const float* act, float* slots, int rows, int cols, int K, const int* ids, const unsigned long long* tab) {
+template <bool Q4>
+__device__ __forceinline__ void moe_down_routed_t(const float* act, float* slots, int rows, int cols, int K, const int* ids, const unsigned long long* tab) {
     int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31;
     if (row >= rows) return;
     for (int k = 0; k < K; k++) {
         const unsigned long long* t = tab + 3 * (size_t)ids[k];
         if (t[0] == 0) continue;
-        float y = q8_0_dot<false>((const unsigned char*)t[2], act + (size_t)k * cols, rows, cols, row, lane);
+        float y = q8_0_dot<Q4>((const unsigned char*)t[2], act + (size_t)k * cols, rows, cols, row, lane);
         if (lane == 0) slots[(size_t)k * rows + row] = y;
     }
+}
+extern "C" __global__ void moe_gate_up_routed(const float* x, float* act, int rows, int cols, const int* ids, const unsigned long long* tab) { moe_gate_up_routed_t<0>(x, act, rows, cols, ids, tab, 0.0f); }
+extern "C" __global__ void moe_gate_up_routed_q4(const float* x, float* act, int rows, int cols, const int* ids, const unsigned long long* tab) { moe_gate_up_routed_t<1>(x, act, rows, cols, ids, tab, 0.0f); }
+extern "C" __global__ void moe_gate_up_routed_q4h(const float* x, float* act, int rows, int cols, const int* ids, const unsigned long long* tab, float hs) { moe_gate_up_routed_t<2>(x, act, rows, cols, ids, tab, hs); }
+extern "C" __global__ void moe_down_routed(const float* act, float* slots, int rows, int cols, int K, const int* ids, const unsigned long long* tab) { moe_down_routed_t<false>(act, slots, rows, cols, K, ids, tab); }
+extern "C" __global__ void moe_down_routed_q4(const float* act, float* slots, int rows, int cols, int K, const int* ids, const unsigned long long* tab) { moe_down_routed_t<true>(act, slots, rows, cols, K, ids, tab); }
+// Level 10's experts (G23, W4A16): moe_gate_up over each expert's gate and up as rotated 4-bit rows
+// (p's pointers at card_rows' layout), the token turned once a block as q4h_matvec turns it.
+extern "C" __global__ void moe_gate_up_q4h(const float* x, float* act, int rows, int cols, MoePairs p, float hs) {
+    extern __shared__ float xs[];
+    q4h_turn(x, xs, cols, hs);
+    int lane = threadIdx.x & 31, k = blockIdx.y, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    float g = q4h_dot(p.g[k], xs, rows, cols, row, lane);
+    float u = q4h_dot(p.u[k], xs, rows, cols, row, lane);
+    if (lane == 0) act[(size_t)k * rows + row] = LX_DIV(g, 1.0f + LX_EXP(-g)) * u;
 }
 "#);
 
@@ -1837,23 +1876,46 @@ __device__ __forceinline__ void round_head(const float (&v)[4], signed char* q, 
     if (lane == 0) *d = s;
 }
 
+// attn8::turn on one warp's head of 128, lane l holding dims 4l..4l+3: q4h::hadamard's butterflies in
+// its order (pairs 1 and 2 apart in the lane, 4 to 64 apart across lanes), each the lower index's
+// a + c and the upper's a - c, then times hs (1 / sqrt(128), from the host).
+__device__ __forceinline__ void turn_head(float (&v)[4], int lane, float hs) {
+    float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    v[0] = a0 + a1; v[1] = a0 - a1; v[2] = a2 + a3; v[3] = a2 - a3;
+    a0 = v[0]; a1 = v[1]; a2 = v[2]; a3 = v[3];
+    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        bool up = lane & o;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float p = __shfl_xor_sync(0xffffffffu, v[j], o);
+            v[j] = up ? p - v[j] : v[j] + p;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; j++) v[j] *= hs;
+}
+
 // Positions 0..top-1 of every KV head: block (t, kvh) of one warp. kq is laid out as the cache is
-// (t * kvd + kvh * 128 + d), ks one scale per (t, kvh).
-extern "C" __global__ void keys_q8(const unsigned short* kc, const float* centre, signed char* kq, float* ks, int nkv) {
+// (t * kvd + kvh * 128 + d), ks one scale per (t, kvh). Each centred head is turned before it rounds.
+extern "C" __global__ void keys_q8(const unsigned short* kc, const float* centre, signed char* kq, float* ks, int nkv, float hs) {
     int t = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x, kvd = nkv * 128;
     size_t at = (size_t)t * kvd + kvh * 128 + 4 * lane;
     float v[4];
     #pragma unroll
     for (int j = 0; j < 4; j++) v[j] = f16f(kc[at + j]) - centre[kvh * 128 + 4 * lane + j];
+    turn_head(v, lane, hs);
     round_head(v, kq + at - 4 * lane, ks + (size_t)t * nkv + kvh, lane);
 }
 
-// n query heads of 128, one warp each.
-extern "C" __global__ void queries_q8(const float* q, signed char* qq, float* qd, int n) {
+// n query heads of 128, one warp each, each turned before it rounds.
+extern "C" __global__ void queries_q8(const float* q, signed char* qq, float* qd, int n, float hs) {
     int i = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (i >= n) return;
     float4 x = *(const float4*)&q[(size_t)i * 128 + 4 * lane];
     float v[4] = {x.x, x.y, x.z, x.w};
+    turn_head(v, lane, hs);
     round_head(v, qq + (size_t)i * 128, qd + i, lane);
 }
 
@@ -2073,7 +2135,7 @@ fn dev_alloc(stream: &Arc<CudaStream>, m: Mat) -> Result<DevMat, String> {
     }
     // SAFETY: filled by a staged copy before any kernel reads it.
     let w = unsafe { stream.alloc::<u8>(m.bytes()) }.map_err(e("copy weights"))?;
-    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, q4: false, fast: None, q4h: None })
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, q4: false, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false })
 }
 
 fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, String> {
@@ -2086,7 +2148,7 @@ fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, Stri
     } else {
         stream.clone_htod(raw).map_err(e("copy weights"))?
     };
-    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, q4: false, fast: None, q4h: None })
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, q4: false, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false })
 }
 
 /// A 4-bit matrix of `m`'s shape on the card from its Q4_0 blocks `raw` (an expert's matrix in a
@@ -2096,7 +2158,7 @@ fn dev_mat_q4(stream: &Arc<CudaStream>, raw: &[u8], m: &Mat) -> Result<DevMat, S
         return Err(format!("GPU: a 4-bit expert matrix of {} x {} needs {} bytes of Q4_0; its record holds {}", m.rows, m.cols, m.rows * m.cols / 32 * 18, raw.len()));
     }
     let w = stream.clone_htod(&split_q4_0(raw)).map_err(e("copy weights"))?;
-    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: false, q4: true, fast: None, q4h: None })
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: false, q4: true, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false })
 }
 
 /// A Q8_0 matrix's GGUF blocks (an f16 scale then 32 quants, 34 bytes) split into the layout the
@@ -2182,7 +2244,7 @@ impl Stager {
             for x in &shapes {
                 // SAFETY: filled by a staged copy before any kernel reads it.
                 let w = unsafe { compute.alloc::<u8>(x.bytes()) }.map_err(e("spare expert"))?;
-                mats.push(DevMat { w, rows: x.rows as i32, cols: x.cols as i32, f32: x.dtype == DType::F32, q4: false, fast: None, q4h: None });
+                mats.push(DevMat { w, rows: x.rows as i32, cols: x.cols as i32, f32: x.dtype == DType::F32, q4: false, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false });
             }
             let mats = <[DevMat; 3]>::try_from(mats).map_err(|_| "GPU: three expert matrices".to_string())?;
             spares.push((mats, compute.record_event(None).map_err(e("staging event"))?));
@@ -2441,7 +2503,7 @@ fn dev_mat_staged(stream: &Arc<CudaStream>, staging: &mut Staging, file: &[u8], 
     };
     let w = stream.clone_htod(&staging.slots[i].0).map_err(e("copy weights"))?;
     staging.copied(i, stream).map_err(e("copy weights"))?;
-    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: false, q4: false, fast: None, q4h: None })
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: false, q4: false, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false })
 }
 
 fn e(what: &'static str) -> impl Fn(cudarc::driver::DriverError) -> String {
@@ -2485,13 +2547,50 @@ struct DevMat {
     fast: Option<CudaSlice<u8>>,
     /// G23 (`Gpu::rotated`): the matrix's rotated 4-bit rows as `q4h::card_rows` lays them out.
     q4h: Option<CudaSlice<u8>>,
+    /// `w` holds nothing (one byte): the matrix is its rotated rows in `q4h` alone, as a level-10
+    /// expert's gate and up are in the 4-bit stream (`Gpu::experts_q4h`). Nothing may read `w`.
+    only_q4h: bool,
+    /// Level 10's body (`Gpu::q4_body`, a dense layer's down): `q4h` is decode's alone (and a chunk's
+    /// under GEMM_MIN, which multiplies as decode does); a prompt's GEMM keeps the matrix's own copy.
+    q4h_decode_only: bool,
 }
 
-/// Whether decode's card runs this resident expert from its own routing (G12): its kernels read
-/// Q8_0, so not an F32 expert, nor a 4-bit one the sidecar streamed (`DevMat::q4`). The table
+/// Whether rotated rows `r` fit matrix `m` (layer `li`'s `name`): its shape, whole Hadamard blocks,
+/// and a turned token within decode's 48 KiB of shared memory (12,288 columns).
+fn rotated_fits(r: &crate::q4h::RotatedQ4, m: &DevMat, li: usize, name: &str) -> Result<(), String> {
+    if (r.rows, r.cols) != (m.rows as usize, m.cols as usize) || !r.cols.is_multiple_of(crate::q4h::HAD) || r.cols * 4 > 48 * 1024 {
+        return Err(format!("GPU: layer {li}'s rotated {name} is {} x {}, the matrix {} x {}", r.rows, r.cols, m.rows, m.cols));
+    }
+    Ok(())
+}
+
+/// The format decode's routed kernels (G12) read every expert of a layer in, set by the cache's
+/// gears: gate and up as Q8_0, as Q4_0 (G05, `ExpertCache::q4`) or as rotated 4-bit rows (level 10,
+/// `ExpertCache::q4h`, with or without G05); down as Q4_0 under G05, else Q8_0.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Routed {
+    Q8,
+    Q4,
+    /// Gate and up as rotated rows; whether down is Q4_0.
+    Rotated { down_q4: bool },
+}
+
+impl Routed {
+    fn down_q4(self) -> bool {
+        matches!(self, Routed::Q4 | Routed::Rotated { down_q4: true })
+    }
+}
+
+/// Whether decode's card runs this resident expert from its own routing (G12): it is in the
+/// layer's routed format `r` — not F32, and gate, up and down each as `r` reads them. The table
 /// `Gpu::write_tables` writes and the host step's record of what the card ran both ask this.
-fn card_routable(ms: &[DevMat; 3]) -> bool {
-    ms.iter().all(|m| !m.f32 && !m.q4)
+fn card_routable(ms: &[DevMat; 3], r: Routed) -> bool {
+    let gate_up = ms[..2].iter().all(|m| match r {
+        Routed::Rotated { .. } => m.q4h.is_some(),
+        Routed::Q4 => m.q4 && m.q4h.is_none(),
+        Routed::Q8 => !m.q4 && m.q4h.is_none(),
+    });
+    ms.iter().all(|m| !m.f32) && gate_up && ms[2].q4 == r.down_q4()
 }
 
 /// A chunk's activations rounded to Q8_0 for the int8 GEMM: 32 values a block, one scale. With the
@@ -2577,6 +2676,7 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         },
         f32_matvec: k("f32_matvec")?,
         q4h_matvec: k("q4h_matvec")?,
+        moe_gate_up_q4h: k("moe_gate_up_q4h")?,
         rmsnorm: k("rmsnorm")?,
         add_rmsnorm: k("add_rmsnorm")?,
         argmax_part: k("argmax_part")?,
@@ -2612,6 +2712,9 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         },
         moe_gate_up_routed: k("moe_gate_up_routed")?,
         moe_down_routed: k("moe_down_routed")?,
+        moe_gate_up_routed_q4: k("moe_gate_up_routed_q4")?,
+        moe_gate_up_routed_q4h: k("moe_gate_up_routed_q4h")?,
+        moe_down_routed_q4: k("moe_down_routed_q4")?,
         gather_rows: k("gather_rows")?,
         qk_rope_store_h: k("qk_rope_store_h")?,
         attn_partial_h: k("attn_partial_h")?,
@@ -2652,6 +2755,7 @@ struct Kernels {
     f32_matvec: CudaFunction,
     /// Level 8's decode: one token at a time over G23's rotated 4-bit rows.
     q4h_matvec: CudaFunction,
+    moe_gate_up_q4h: CudaFunction,
     rmsnorm: CudaFunction,
     add_rmsnorm: CudaFunction,
     argmax_part: CudaFunction,
@@ -2680,6 +2784,9 @@ struct Kernels {
     q4: Q4Kernels,
     moe_gate_up_routed: CudaFunction,
     moe_down_routed: CudaFunction,
+    moe_gate_up_routed_q4: CudaFunction,
+    moe_gate_up_routed_q4h: CudaFunction,
+    moe_down_routed_q4: CudaFunction,
     gather_rows: CudaFunction,
     /// The cache kernels over an f16 cache, the default; those above read an f32 one (`--kv-f32`).
     qk_rope_store_h: CudaFunction,
@@ -2709,6 +2816,13 @@ pub trait Q4Source: Send + Sync {
     /// Expert `expert` of layer `layer` (the model's own layer index), None when the source has no
     /// record of it.
     fn expert_q4(&self, layer: usize, expert: usize) -> Option<(&[u8], [std::ops::Range<usize>; 3])>;
+}
+
+/// Where level 10's experts take their rotated 4-bit gate and up from (G23): the `.warp` sidecar's
+/// `expert.q4h` section, each matrix's rows as `q4h::rotate_and_round` writes them.
+pub trait Q4hSource: Send + Sync {
+    /// Layer `layer`'s expert `expert`'s gate (`matrix` 0) or up (1), or None.
+    fn expert_q4h(&self, layer: usize, expert: usize, matrix: usize) -> Option<crate::q4h::RotatedQ4<'_>>;
 }
 
 /// Experts held in VRAM, keyed by (layer, expert), within `budget` bytes; and how many times each
@@ -2750,6 +2864,9 @@ struct ExpertCache {
     /// expert is then streamed to the card the first time it is chosen and kept: nothing is evicted,
     /// nothing runs on the CPU while the card has room, and the records are all that is copied.
     q4: Option<Arc<dyn Q4Source>>,
+    /// At warp level 10 ([`Gpu::experts_q4h`]): where each admitted expert's gate and up take a
+    /// copy of their rotated 4-bit rows from, which decode multiplies in place of their Q8_0.
+    q4h: Option<Arc<dyn Q4hSource>>,
     /// Residents [`ExpertCache::prefetch`] queued on the copy stream ahead of their layer, each with
     /// the event that fires once it has landed: a kernel reading one must wait on it first.
     landed: HashMap<(usize, usize), CudaEvent>,
@@ -2909,6 +3026,8 @@ pub struct ExpertStats {
     /// Decode's choices of experts the card already held, which the card ran from its own routing
     /// inside the captured span, with no launch from the host (a subset of `in_vram`).
     pub card_routed: u64,
+    /// Experts decode ran with gate and up as their rotated 4-bit rows (level 10, `Gpu::experts_q4h`).
+    pub q4h_runs: u64,
 }
 
 impl ExpertStats {
@@ -2924,6 +3043,7 @@ impl ExpertStats {
             evicted: self.evicted - earlier.evicted,
             prefetched: self.prefetched - earlier.prefetched,
             card_routed: self.card_routed - earlier.card_routed,
+            q4h_runs: self.q4h_runs - earlier.q4h_runs,
             ..*self
         }
     }
@@ -2970,13 +3090,46 @@ const ROOM_LEFT_FREE: u64 = 256 << 20;
 const PROMPT_WEIGHT_TOKENS: usize = 256;
 
 impl ExpertCache {
+    /// The format decode's routed kernels read this cache's experts in, from its gears.
+    fn routed(&self) -> Routed {
+        match (&self.q4h, &self.q4) {
+            (Some(_), q4) => Routed::Rotated { down_q4: q4.is_some() },
+            (None, Some(_)) => Routed::Q4,
+            (None, None) => Routed::Q8,
+        }
+    }
+
     /// The VRAM expert `ex` of layer `li` takes: its 4-bit record's bytes with the 4-bit gear, its
     /// Q8_0 matrices' otherwise.
     fn expert_bytes(&self, li: usize, ex: usize, m: &crate::qwen3::Moe) -> u64 {
-        match self.q4.as_ref().and_then(|s| s.expert_q4(li, ex)) {
-            Some((_, r)) => r.iter().map(|r| r.len() as u64).sum(),
-            None => m.expert(ex).iter().map(|x| x.bytes() as u64).sum(),
+        let rotated: u64 = match &self.q4h {
+            Some(_) => m.expert(ex)[..2].iter().map(|x| crate::q4::matrix_bytes(x.rows, x.cols) as u64).sum(),
+            None => 0,
+        };
+        // With the 4-bit gear and rotated rows (level 10) gate and up are their rotated rows alone,
+        // so only down's Q4_0 is added; Q4_0 and rotated rows both take 18 bytes a block of 32.
+        let own: u64 = match (self.q4.as_ref().and_then(|s| s.expert_q4(li, ex)), &self.q4h) {
+            (Some((_, r)), Some(_)) => r[2].len() as u64,
+            (Some((_, r)), None) => r.iter().map(|r| r.len() as u64).sum(),
+            (None, _) => m.expert(ex).iter().map(|x| x.bytes() as u64).sum(),
+        };
+        rotated + own
+    }
+
+    /// Expert `ex` of layer `li`'s gate and up as their rotated rows on the card (`q4h`), each laid
+    /// out by `q4h::card_rows`; None when the card has no room for them.
+    fn upload_rotated(&self, stream: &Arc<CudaStream>, li: usize, ex: usize) -> Result<Option<[CudaSlice<u8>; 2]>, String> {
+        let Some(src) = &self.q4h else { return Err("GPU: no rotated experts to upload".into()) };
+        let mut out = Vec::with_capacity(2);
+        for j in 0..2 {
+            let r = src.expert_q4h(li, ex, j).ok_or_else(|| format!("GPU: the rotated experts have no matrix {j} of expert {ex} of layer {li}"))?;
+            match stream.clone_htod(&crate::q4h::card_rows(&r)) {
+                Ok(w) => out.push(w),
+                Err(err) if err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") => return Ok(None),
+                Err(err) => return Err(format!("GPU: upload rotated expert rows: {err}")),
+            }
         }
+        Ok(out.try_into().ok())
     }
 
     /// Start copying expert `ex` of layer `li` to the card ahead of its layer, on `st`'s copy stream,
@@ -3048,13 +3201,41 @@ impl ExpertCache {
 
     /// Expert `ex`'s three matrices on the card; None when the card has no room for them, with the
     /// budget left as it is. Any other failure is an error.
+    /// With rotated experts ([`Gpu::experts_q4h`]) each copy's gate and up carry their rotated rows
+    /// too: in the 4-bit stream, in place of their Q4_0 (`DevMat::only_q4h`); otherwise beside it.
     fn try_upload(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<Option<[DevMat; 3]>, String> {
+        let Some(mut mats) = self.try_upload_own(stream, file, li, ex, m)? else { return Ok(None) };
+        if self.q4h.is_some() && !mats[0].only_q4h {
+            let Some([g, u]) = self.upload_rotated(stream, li, ex)? else { return Ok(None) };
+            (mats[0].q4h, mats[1].q4h) = (Some(g), Some(u));
+        }
+        Ok(Some(mats))
+    }
+
+    fn try_upload_own(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<Option<[DevMat; 3]>, String> {
         if let Some(src) = self.q4.clone() {
             let (rec, ranges) = src.expert_q4(li, ex).ok_or_else(|| format!("GPU: the 4-bit experts have no record of expert {ex} of layer {li}"))?;
             let shapes = m.expert(ex);
             self.stats.mats_copied += 3;
             let mut out = Vec::with_capacity(3);
-            for (shape, r) in shapes.iter().zip(ranges) {
+            // Level 10: gate and up are their rotated rows alone, down G05's Q4_0.
+            let rotated = match self.q4h.is_some() {
+                true => match self.upload_rotated(stream, li, ex)? {
+                    Some(r) => Some(r),
+                    None => return Ok(None),
+                },
+                false => None,
+            };
+            if let Some([g, u]) = rotated {
+                for (shape, q) in shapes[..2].iter().zip([g, u]) {
+                    match stream.alloc_zeros::<u8>(1) {
+                        Ok(w) => out.push(DevMat { w, rows: shape.rows as i32, cols: shape.cols as i32, f32: false, q4: true, fast: None, q4h: Some(q), only_q4h: true, q4h_decode_only: false }),
+                        Err(err) if err.to_string().contains("CUDA_ERROR_OUT_OF_MEMORY") => return Ok(None),
+                        Err(err) => return Err(format!("GPU: a rotated expert's empty rows: {err}")),
+                    }
+                }
+            }
+            for (shape, r) in shapes.iter().zip(ranges).skip(out.len()) {
                 match dev_mat_q4(stream, rec.get(r.clone()).ok_or("GPU: a 4-bit expert's range is past its record")?, shape) {
                     Ok(d) => out.push(d),
                     Err(err) if err.contains("CUDA_ERROR_OUT_OF_MEMORY") => return Ok(None),
@@ -3452,6 +3633,9 @@ pub struct Gpu {
     f: Kernels,
     cfg: Config,
     layers: Vec<DevLayer>,
+    /// G24's dropped layer (--warp level 10, `Qwen3::drop_layer`), as the model had it when placed:
+    /// skipped in the prompt and decode, and each step into "the next layer" goes to the next that runs.
+    dropped: Option<usize>,
     head: Option<DevHead>,
     /// Experts per MoE layer; 0 for a dense model.
     experts: usize,
@@ -3478,6 +3662,20 @@ fn yarn_args(y: Option<&crate::qwen3::Yarn>) -> (f32, f32, f32, f32) {
 }
 
 impl Gpu {
+    /// Whether placed layer `li` runs (it is not the dropped one, G24).
+    fn runs(&self, li: usize) -> bool {
+        self.dropped != Some(li)
+    }
+
+    /// The first placed layer after `li` that runs; None past the last.
+    fn next_run(&self, li: usize) -> Option<usize> {
+        (li + 1..self.layers.len()).find(|&j| self.runs(j))
+    }
+
+    /// The first placed layer that runs; None where none is placed.
+    fn first_run(&self) -> Option<usize> {
+        (0..self.layers.len()).find(|&j| self.runs(j))
+    }
     /// Warp speed at `level`, 1 to `crate::WARP_BUILT`, which CHANGES THE TEXT; a level past it is
     /// refused and leaves warp off. Level 1: from now on a prompt chunk's matrices multiply as int8
     /// with one scale per weight row and one per token, summed in int32 over the whole row, instead
@@ -3572,15 +3770,36 @@ impl Gpu {
             }
             for (name, m) in ms {
                 let Some(r) = get(li, name) else { continue };
-                // Decode's kernel holds a turned token in 48 KiB of shared memory: 12,288 columns.
-                if (r.rows, r.cols) != (m.rows as usize, m.cols as usize) || r.cols % crate::q4h::HAD != 0 || r.cols * 4 > 48 * 1024 {
-                    return Err(format!("GPU: layer {li}'s rotated {name} is {} x {}, the matrix {} x {}", r.rows, r.cols, m.rows, m.cols));
-                }
+                rotated_fits(&r, m, li, name)?;
                 let bytes = crate::q4h::card_rows(&r);
                 self.placed_bytes += bytes.len() as u64;
                 m.q4h = Some(self.stream.clone_htod(&bytes).map_err(e("upload rotated rows"))?);
                 took += 1;
             }
+        }
+        self.stream.synchronize().map_err(e("sync"))?;
+        Ok(took)
+    }
+
+    /// Level 10's 4-bit decode body for the 0.6B (G23, docs/WARP_GEARBOX.md level 10): `rotated` with
+    /// the body's q, k, v, o, gate and up (level 8, the prompt's and decode's), and then each dense
+    /// layer's down as rotated 4-bit rows for decode alone (`q4h_matvec`); a prompt's GEMM keeps down's
+    /// int8 copy, and a chunk under GEMM_MIN multiplies it as decode does. Needs what `rotated` needs:
+    /// 0 without it. How many matrices took their rows.
+    pub fn q4_body(&mut self, body: &crate::q4_body::Q4Body) -> Result<usize, String> {
+        let mut took = self.rotated(|li, name| body.matrix(li, name))?;
+        if took == 0 {
+            return Ok(0);
+        }
+        for li in 0..self.layers.len() {
+            let DevFfn::Dense { down, .. } = &mut self.layers[li].ffn else { continue };
+            let Some(r) = body.matrix(li, "down") else { continue };
+            rotated_fits(&r, down, li, "down")?;
+            let bytes = crate::q4h::card_rows(&r);
+            self.placed_bytes += bytes.len() as u64;
+            down.q4h = Some(self.stream.clone_htod(&bytes).map_err(e("upload rotated rows"))?);
+            down.q4h_decode_only = true;
+            took += 1;
         }
         self.stream.synchronize().map_err(e("sync"))?;
         Ok(took)
@@ -3634,11 +3853,17 @@ impl Gpu {
     /// The warp level in force, 0 when off.
     /// The warp level the card runs: as asked, except that level 8 with no rotated 4-bit rows on the
     /// card (`rotated`) runs level 7's arithmetic, and says 7.
+    /// Level 7's gear on the card is REAP's masks (G24): without a MoE layer whose keep-list drops
+    /// experts (a dense model such as the 0.6B, or an unpruned MoE), level 7 runs level 6's arithmetic
+    /// and says 6, and so does level 8 without its rows. The level said is the highest whose gear runs.
     pub fn warp_level(&self) -> u8 {
-        if self.warp >= 8 && !self.layers.iter().any(|l| l.q.q4h.is_some()) {
-            return 7;
+        let masked = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Moe { drop: Some(_), .. }));
+        let seven = if masked { 7 } else { 6 };
+        match self.warp {
+            8.. if !self.layers.iter().any(|l| l.q.q4h.is_some()) => seven,
+            7 => seven,
+            w => w,
         }
-        self.warp
     }
 
     /// Whether a model with experts decodes as graphs: each run of kernels between two points where
@@ -3775,7 +4000,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new() })
+        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new() })
     }
 
     /// The 4-bit gear of warp level 5 (G05), which CHANGES THE TEXT: from now on every expert of the
@@ -3807,6 +4032,39 @@ impl Gpu {
         cache.budget = total;
         cache.stats.asked_bytes = total;
         Ok(total)
+    }
+
+    /// G23 at warp level 10: from now on each expert the card copies in takes its gate's and up's
+    /// rotated 4-bit rows from `src`, and gate and up multiply as those rows: decode and a chunk
+    /// below GEMM_MIN one f32 token at a time (W4A16), a chunk from GEMM_MIN on int4 tensor cores.
+    /// With the 4-bit gear (G05, `experts_q4`; levels stack) the rows REPLACE gate's and up's Q4_0,
+    /// so an expert is its rotated gate and up and G05's down, the bytes G05 alone held; without it
+    /// they sit beside the Q8_0. Down multiplies as before. Needs warp on and set before any expert
+    /// is on the card. How many matrices `src` gives.
+    pub fn experts_q4h(&self, net: &Qwen3, src: Arc<dyn Q4hSource>) -> Result<usize, String> {
+        if self.warp == 0 {
+            return Err("the rotated 4-bit experts need warp on".into());
+        }
+        let mut took = 0;
+        for (li, l) in self.layers.iter().enumerate() {
+            let (DevFfn::Moe { .. }, crate::qwen3::Ffn::Moe(m)) = (&l.ffn, &net.layers[li].ffn) else { continue };
+            for ex in 0..m.experts {
+                for (j, shape) in m.expert(ex)[..2].iter().enumerate() {
+                    let r = src.expert_q4h(li, ex, j).ok_or_else(|| format!("the rotated experts have no matrix {j} of expert {ex} of layer {li}"))?;
+                    // The kernel holds a turned token in 48 KiB of shared memory: 12,288 columns.
+                    if (r.rows, r.cols) != (shape.rows, shape.cols) || r.cols % crate::q4h::HAD != 0 || r.cols * 4 > 48 * 1024 || r.bytes.len() != crate::q4::matrix_bytes(r.rows, r.cols) {
+                        return Err(format!("the rotated matrix {j} of expert {ex} of layer {li} is {} x {} in {} bytes; the expert's is {} x {}", r.rows, r.cols, r.bytes.len(), shape.rows, shape.cols));
+                    }
+                    took += 1;
+                }
+            }
+        }
+        let mut cache = self.cache.lock().unwrap();
+        if !cache.mats.is_empty() {
+            return Err("the rotated 4-bit experts must be set before any expert is on the card".into());
+        }
+        cache.q4h = Some(src);
+        Ok(took)
     }
 
     /// Give MoE experts up to `bytes` of VRAM, filled as tokens choose them. `prior`, the use counts
@@ -4217,6 +4475,11 @@ impl Gpu {
     /// one buffer for every matrix a layer multiplies in turn) and the fast GEMM reads that, x rounded
     /// with a scale a token. Otherwise `matmul`.
     fn matmul_expert(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize, qx: &mut Q8x, rows_buf: &mut Option<CudaSlice<u8>>) -> Result<(), String> {
+        // Level 10: a matrix with rotated rows on the card multiplies those (the int4 GEMM from
+        // GEMM_MIN columns, decode's matvec below), as a dense one does; its .w is never read.
+        if m.q4h.is_some() {
+            return self.matmul(m, x, y, b, qx);
+        }
         // A 4-bit expert (G05) is widened to its int8 rows by q4_rows, q8_rows' twin.
         let rows_kernel = if m.q4 { &self.f.q4.rows } else { &self.f.fast_rows };
         let (Some(rows_k), Some(f), true) = (rows_kernel, &self.f.fast, b >= GEMM_MIN && self.fast() && !m.f32) else {
@@ -4323,7 +4586,8 @@ impl Gpu {
 
     fn matmul_q(&self, m: &DevMat, x: &CudaSlice<f32>, y: &mut CudaSlice<f32>, b: usize, qx: &mut Q8x, round: bool) -> Result<(), String> {
         let bi = b as i32;
-        if let Some(w) = &m.q4h {
+        // Level 10's decode-only rows (down) leave a GEMM to the matrix's own copy.
+        if let (Some(w), false) = (&m.q4h, m.q4h_decode_only && b >= GEMM_MIN) {
             // Below GEMM_MIN (a small chunk, a speculation's verify) each column as decode takes it.
             if b >= GEMM_MIN && self.int8_prompt() {
                 return self.matmul_q4h(w, m, x, y, b, qx);
@@ -4571,13 +4835,15 @@ impl Gpu {
             None => None,
         };
         let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, .. } = st;
-        self.rmsnorm_rows(&mut h, &x, &self.layers[0].attn_norm, d, rows)?;
+        // The first layer that runs (G24: past a dropped first layer) norms the embeddings.
+        let first = self.first_run().ok_or("GPU: no placed layer runs")?;
+        self.rmsnorm_rows(&mut h, &x, &self.layers[first].attn_norm, d, rows)?;
         // Whether qx holds h rounded by the norm that wrote it, so the next matmul need not round it.
         let mut rounded = false;
         // Past its K and V, the last layer of a dense model feeds only the last row's logits, so it
         // runs on the chunk's last TAIL_ROWS rows: as many as keep every kernel the one the whole
         // chunk would take (GEMM_MIN), each row's bits its own. The rows' positions start at tail_pos.
-        let last = self.layers.len() - 1;
+        let last = (0..self.layers.len()).rev().find(|&j| self.runs(j)).ok_or("GPU: no placed layer runs")?;
         let tail = (flash && self.experts == 0 && b > TAIL_ROWS && c.d_ff >= c.d_model).then_some(TAIL_ROWS);
         let tail_pos = match tail {
             Some(t) => Some(self.stream.clone_htod(&[(pos0 + b - t) as i32]).map_err(e("upload tail position"))?),
@@ -4585,7 +4851,8 @@ impl Gpu {
         };
         // The rows the layer's work after attention runs on: b, or the tail in the last layer.
         let mut live = b;
-        for (li, l) in self.layers.iter().enumerate() {
+        // G24: the dropped layer is skipped, and each layer hands on to the next that runs.
+        for (li, l) in self.layers.iter().enumerate().filter(|(li, _)| self.runs(*li)) {
             self.matmul_group(&mut [(&l.q, &mut q), (&l.k, &mut k), (&l.v, &mut v)], &h, b, &mut qx, !rounded)?;
             {
                 let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
@@ -4616,12 +4883,13 @@ impl Gpu {
                     // SAFETY: the cache holds positions 0..top of kvd halves each; centre kvd floats.
                     unsafe { l2.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("key_centre"))?;
                     let mut l2 = self.stream.launch_builder(keys_f);
-                    l2.arg(&kc[li]).arg(&*centre).arg(&mut *kq).arg(&mut *ks).arg(&nkv);
+                    let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
+                    l2.arg(&kc[li]).arg(&*centre).arg(&mut *kq).arg(&mut *ks).arg(&nkv).arg(&hs);
                     // SAFETY: one warp a (position, KV head) below top; kq holds top*kvd bytes, ks
                     // top*nkv floats; hd == 128 here.
                     unsafe { l2.launch(LaunchConfig { grid_dim: (top as u32, c.n_kv as u32, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("keys_q8"))?;
                     let mut l2 = self.stream.launch_builder(queries_f);
-                    l2.arg(&qv).arg(&mut *qq).arg(&mut *qd).arg(&heads);
+                    l2.arg(&qv).arg(&mut *qq).arg(&mut *qd).arg(&heads).arg(&hs);
                     // SAFETY: qv holds rows_q*nh heads of 128 floats; qq and qd room for b*nh of them.
                     unsafe { l2.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("queries_q8"))?;
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
@@ -4767,7 +5035,9 @@ impl Gpu {
                     let mut stage = stage_held.as_mut().and_then(|g| g.as_mut()).and_then(|r| r.as_mut().ok());
                     // The next layer's routing, guessed from this layer's input and queued ahead of
                     // this layer's experts, so its scores are down before the last of them is run.
-                    let next_moe = match (self.layers.get(li + 1).map(|n| &n.ffn), net.layers.get(li + 1).map(|n| &n.ffn)) {
+                    // The next layer is the next that runs (G24), as the loop takes it.
+                    let nl = self.next_run(li).unwrap_or(self.layers.len());
+                    let next_moe = match (self.layers.get(nl).map(|n| &n.ffn), net.layers.get(nl).map(|n| &n.ffn)) {
                         (Some(DevFfn::Moe { router: nr, .. }), Some(crate::qwen3::Ffn::Moe(nm))) if stage.is_some() => Some((nr, nm)),
                         _ => None,
                     };
@@ -4781,7 +5051,7 @@ impl Gpu {
                             guess = Some((z(b * c.d_model)?, z(n.scores)?, host));
                         }
                         let (gh, gs, host) = guess.as_mut().expect("made above");
-                        self.rmsnorm_rows(gh, &x, &self.layers[li + 1].ffn_norm, d, rows)?;
+                        self.rmsnorm_rows(gh, &x, &self.layers[nl].ffn_norm, d, rows)?;
                         self.mat_rows(nr, gh, gs, b)?;
                         self.stream.memcpy_dtoh(&gs.slice(0..b * ne), host).map_err(e("download the guess"))?;
                         guessed = Some(self.stream.record_event(None).map_err(e("guess event"))?);
@@ -4813,13 +5083,13 @@ impl Gpu {
                         let mut s = host.as_slice().map_err(e("read the guess"))?[..b * ne].to_vec();
                         // A pruned layer's dropped experts are never fetched (G24).
                         nm.mask(&mut s);
-                        let held = |ex: usize| cache.mats.contains_key(&(li + 1, ex));
+                        let held = |ex: usize| cache.mats.contains_key(&(nl, ex));
                         // The next layer's CPU rule only where its loop applies one: columns in 128s.
                         let rule = if nm.expert(0).iter().all(|w| w.cols.is_multiple_of(128)) { cache.prompt_rows } else { None };
                         // A verify's next layer runs every expert the card lacks on the CPU: nothing to fetch.
                         let fetch = if every { Vec::new() } else { prefetch_set(&mut s, ne, nm.used, held, rule, price) };
                         for ex in fetch {
-                            cache.prefetch(st, &self.stream, file, li + 1, ex, nm)?;
+                            cache.prefetch(st, &self.stream, file, nl, ex, nm)?;
                         }
                     }
                     // The CPU's experts run on a thread of their own, their card work on a stream forked
@@ -4975,6 +5245,7 @@ impl Gpu {
                         l2.arg(&mut hg).arg(&h).arg(&ri).arg(&d);
                         // SAFETY: ri holds n row indices below b; h holds b rows of d, hg at least n.
                         unsafe { l2.launch(cfg) }.map_err(e("gather_rows"))?;
+                        let rotated = gm.q4h.is_some() && um.q4h.is_some();
                         self.matmul_expert(gm, &hg, &mut g, n, &mut qx, &mut rows_buf)?;
                         self.matmul_expert(um, &hg, &mut u, n, &mut qx, &mut rows_buf)?;
                         self.elementwise(&self.f.swiglu, &mut g, &u, n as i32 * dff)?;
@@ -4983,6 +5254,7 @@ impl Gpu {
                         l2.arg(&mut *slots_buf).arg(&ey).arg(&si).arg(&d);
                         // SAFETY: ey holds n rows of d, slots b*used rows of d; si holds n slots below b*used.
                         unsafe { l2.launch(cfg) }.map_err(e("scatter_rows"))?;
+                        cache.stats.q4h_runs += rotated as u64;
                         if let (Some(st), Some((Some(s), _))) = (stage.as_mut(), staged.get(i)) {
                             st.spares[*s].1.record(&self.stream).map_err(e("staging event"))?;
                         }
@@ -5027,8 +5299,8 @@ impl Gpu {
                 }
             }
             // The last layer's norm feeds the head, which reads f32.
-            rounded = match self.layers.get(li + 1) {
-                Some(next) => self.add_rmsnorm_rounding(&mut x, &mut h, &next.attn_norm, d, lr, &mut qx, self.clip_at(li + 1, 0))?,
+            rounded = match self.next_run(li) {
+                Some(n) => self.add_rmsnorm_rounding(&mut x, &mut h, &self.layers[n].attn_norm, d, lr, &mut qx, self.clip_at(n, 0))?,
                 None => self.add_rmsnorm_rows(&mut x, &mut h, &head.norm, d, lr).map(|_| false)?,
             };
         }
@@ -5063,9 +5335,6 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("f32_matvec")).map(|_| ())
     }
 
-    /// Up to MOE_MAX of layer `li`'s resident Q8_0 experts, each with its slot, run on `x`, each
-    /// one's output unweighted into its slot of `slots`: gate and up in one launch into `act`, down
-    /// in one.
     /// Whether decode's card runs the experts it holds from its own routing, inside the captured
     /// span (G12): with graphs, for a layer choosing at most MOE_MAX. Its span and its host step
     /// both ask this, so they agree on which choices the card ran.
@@ -5088,10 +5357,16 @@ impl Gpu {
                 continue;
             }
             let mut row = vec![0u64; 3 * self.experts];
+            let r = cache.routed();
             for ex in 0..self.experts {
-                if let Some((ms, _)) = cache.mats.get(&(li, ex)).filter(|(ms, _)| card_routable(ms)) {
+                if let Some((ms, _)) = cache.mats.get(&(li, ex)).filter(|(ms, _)| card_routable(ms, r)) {
                     for (j, m) in ms.iter().enumerate() {
-                        let (p, held) = m.w.device_ptr(&self.stream);
+                        // Gate and up as rotated rows where that is the layer's format.
+                        let w = match (&m.q4h, r) {
+                            (Some(q), Routed::Rotated { .. }) if j < 2 => q,
+                            _ => &m.w,
+                        };
+                        let (p, held) = w.device_ptr(&self.stream);
                         row[3 * ex + j] = p;
                         drop(held);
                     }
@@ -5103,7 +5378,11 @@ impl Gpu {
         Ok(())
     }
 
-    fn moe_fused(&self, mats: &HashMap<(usize, usize), ([DevMat; 3], u64)>, li: usize, grp: &[(usize, usize)], x: &CudaSlice<f32>, act: &mut CudaSlice<f32>, slots: &mut CudaSlice<f32>) -> Result<(), String> {
+    /// Up to MOE_MAX of layer `li`'s resident Q8_0 experts, each with its slot, run on `x`, each
+    /// one's output unweighted into its slot of `slots`: gate and up in one launch into `act`, down
+    /// in one. With every one's rotated rows on the card (level 10), gate and up multiply those.
+    /// How many ran so.
+    fn moe_fused(&self, mats: &HashMap<(usize, usize), ([DevMat; 3], u64)>, li: usize, grp: &[(usize, usize)], x: &CudaSlice<f32>, act: &mut CudaSlice<f32>, slots: &mut CudaSlice<f32>) -> Result<u64, String> {
         use cudarc::driver::DevicePtr;
         let ms: Vec<&[DevMat; 3]> = grp.iter().map(|(ex, _)| &mats[&(li, *ex)].0).collect();
         let (dff, d, n) = (ms[0][0].rows, ms[0][0].cols, grp.len() as i32);
@@ -5112,23 +5391,43 @@ impl Gpu {
         if ms.iter().any(|m| m.iter().any(|x| x.q4 != q4)) {
             return Err(format!("GPU: layer {li}'s experts mix 4-bit and Q8_0 in one launch"));
         }
+        // Level 10 (`experts_q4h`): every admitted expert's gate and up carry their rotated rows.
+        let q4h = ms.iter().all(|m| m[0].q4h.is_some() && m[1].q4h.is_some());
+        if !q4h && ms.iter().any(|m| m[0].only_q4h || m[1].only_q4h) {
+            return Err(format!("GPU: layer {li}'s experts mix rotated-only and stored gate and up rows in one launch"));
+        }
         let (gate_up, down) = if q4 { (&self.f.q4.moe_gate_up, &self.f.q4.moe_down) } else { (&self.f.moe_gate_up, &self.f.moe_down) };
         let (mut pairs, mut downs, mut a) = (MoePairs { g: [0; MOE_MAX], u: [0; MOE_MAX] }, MoePtrs { w: [0; MOE_MAX] }, MoeSlots { s: [0; MOE_MAX] });
         let mut held = Vec::with_capacity(3 * ms.len());
         for (k, m) in ms.iter().enumerate() {
-            let (pg, sg) = m[0].w.device_ptr(&self.stream);
-            let (pu, su) = m[1].w.device_ptr(&self.stream);
+            let (gw, uw) = match (&m[0].q4h, &m[1].q4h) {
+                (Some(g), Some(u)) if q4h => (g, u),
+                _ => (&m[0].w, &m[1].w),
+            };
+            let (pg, sg) = gw.device_ptr(&self.stream);
+            let (pu, su) = uw.device_ptr(&self.stream);
             let (pd, sd) = m[2].w.device_ptr(&self.stream);
             (pairs.g[k], pairs.u[k], downs.w[k], a.s[k]) = (pg, pu, pd, grp[k].1 as i32);
             held.extend([sg, su, sd]);
         }
         let wpb = 4u32;
-        let cfg = LaunchConfig { grid_dim: ((dff as u32).div_ceil(wpb), n as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(gate_up);
-        l.arg(x).arg(&mut *act).arg(&dff).arg(&d).arg(&pairs);
-        // SAFETY: each gate and up holds dff rows of d as Q8_0 (or Q4_0, all alike: checked above);
-        // x has d floats; act holds MOE_MAX*dff.
-        unsafe { l.launch(cfg) }.map_err(e("moe_gate_up"))?;
+        if q4h {
+            let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
+            let cfg = LaunchConfig { grid_dim: ((dff as u32).div_ceil(wpb), n as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: d as u32 * 4 };
+            let mut l = self.stream.launch_builder(&self.f.moe_gate_up_q4h);
+            l.arg(x).arg(&mut *act).arg(&dff).arg(&d).arg(&pairs).arg(&hs);
+            // SAFETY: each gate and up is dff rows of d in card_rows' layout, d a multiple of HAD and
+            // d*4 bytes within 48 KiB of shared memory (checked by experts_q4h); x has d floats; act
+            // holds MOE_MAX*dff.
+            unsafe { l.launch(cfg) }.map_err(e("moe_gate_up_q4h"))?;
+        } else {
+            let cfg = LaunchConfig { grid_dim: ((dff as u32).div_ceil(wpb), n as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
+            let mut l = self.stream.launch_builder(gate_up);
+            l.arg(x).arg(&mut *act).arg(&dff).arg(&d).arg(&pairs);
+            // SAFETY: each gate and up holds dff rows of d as Q8_0 (or Q4_0, all alike: checked
+            // above); x has d floats; act holds MOE_MAX*dff.
+            unsafe { l.launch(cfg) }.map_err(e("moe_gate_up"))?;
+        }
         let cfg = LaunchConfig { grid_dim: ((d as u32).div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
         let mut l = self.stream.launch_builder(down);
         l.arg(&*act).arg(&mut *slots).arg(&d).arg(&dff).arg(&n).arg(&downs).arg(&a);
@@ -5136,7 +5435,7 @@ impl Gpu {
         // n rows of dff; slots holds a row of d for every slot index in a.
         unsafe { l.launch(cfg) }.map_err(e("moe_down"))?;
         drop(held);
-        Ok(())
+        Ok(if q4h { grp.len() as u64 } else { 0 })
     }
 
     /// A decoded token's experts the card does not hold, each `(expert, slot)`, run on `hv` (h on the
@@ -5278,6 +5577,11 @@ impl Gpu {
         out: &mut CudaSlice<f32>,
     ) -> Result<(), String> {
         use cudarc::driver::DevicePtr;
+        // Rotated experts come only with warp, whose prompt multiplies each expert alone
+        // (matmul_expert); a fused run reads .w, which such an expert's gate and up do not hold.
+        if run.iter().any(|r| r.0[0].only_q4h || r.0[1].only_q4h) {
+            return Err("GPU: a fused run of experts would read rotated-only gate and up rows as Q4_0".into());
+        }
         let (fr, dm) = (run[0].0[0].rows as usize, self.cfg.d_model);
         let d = dm as i32;
         let total: usize = run.iter().map(|r| r.2).sum();
@@ -5495,14 +5799,16 @@ impl Gpu {
                 li + 1
             }
             // Each residual add is folded into the norm after it; the first layer's norm has none before it.
+            // The first layer that runs (G24: past a dropped first layer).
             None => {
-                if let Some(l0) = self.layers.first() {
+                if let Some(l0) = self.first_run().map(|f| &self.layers[f]) {
                     self.rmsnorm(h, dx, &l0.attn_norm, d)?;
                 }
                 0
             }
         };
-        for (li, l) in self.layers.iter().enumerate().skip(start) {
+        // G24: the dropped layer is skipped, and after_layer hands on to the next that runs.
+        for (li, l) in self.layers.iter().enumerate().skip(start).filter(|(li, _)| self.runs(*li)) {
             self.matvec_group(h, &mut [(&l.q, &mut *q), (&l.k, &mut *k), (&l.v, &mut *v)])?;
             {
                 let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
@@ -5558,15 +5864,30 @@ impl Gpu {
                         let (dffe, de, used_n) = (ge.rows as i32, ge.cols as i32, m.used as i32);
                         let wpb = 4u32;
                         let tab = &tables[li];
-                        let cfg = LaunchConfig { grid_dim: ((dffe as u32).div_ceil(wpb), m.used as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
-                        let mut l = self.stream.launch_builder(&self.f.moe_gate_up_routed);
+                        // The cache's gears are set before any expert is on the card, so every
+                        // capture of this span reads the format write_tables wrote.
+                        let r = self.cache.lock().unwrap().routed();
+                        let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
+                        let (gate_up, shared) = match r {
+                            Routed::Q8 => (&self.f.moe_gate_up_routed, 0),
+                            Routed::Q4 => (&self.f.moe_gate_up_routed_q4, 0),
+                            Routed::Rotated { .. } => (&self.f.moe_gate_up_routed_q4h, de as u32 * 4),
+                        };
+                        let cfg = LaunchConfig { grid_dim: ((dffe as u32).div_ceil(wpb), m.used as u32, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: shared };
+                        let mut l = self.stream.launch_builder(gate_up);
                         l.arg(&*h).arg(&mut *ey).arg(&dffe).arg(&de).arg(&*route_ids).arg(tab);
+                        if shared > 0 {
+                            l.arg(&hs);
+                        }
                         // SAFETY: tab holds 3 addresses for each of the layer's experts, each 0 or a
-                        // resident Q8_0 matrix (gate and up dffe rows of de); route_ids holds used
-                        // experts below self.experts; ey holds MOE_MAX*dffe ≥ used*dffe.
+                        // resident matrix in the format r (gate and up dffe rows of de; rotated rows
+                        // with de a multiple of HAD and de*4 bytes of shared memory, checked by
+                        // experts_q4h); route_ids holds used experts below self.experts; ey holds
+                        // MOE_MAX*dffe ≥ used*dffe.
                         unsafe { l.launch(cfg) }.map_err(e("moe_gate_up_routed"))?;
                         let cfg = LaunchConfig { grid_dim: ((de as u32).div_ceil(wpb), 1, 1), block_dim: (32 * wpb, 1, 1), shared_mem_bytes: 0 };
-                        let mut l = self.stream.launch_builder(&self.f.moe_down_routed);
+                        let down = if r.down_q4() { &self.f.moe_down_routed_q4 } else { &self.f.moe_down_routed };
+                        let mut l = self.stream.launch_builder(down);
                         l.arg(&*ey).arg(&mut *slots).arg(&de).arg(&dffe).arg(&used_n).arg(&*route_ids).arg(tab);
                         // SAFETY: as above, down de rows of dffe; slots holds used rows of de.
                         unsafe { l.launch(cfg) }.map_err(e("moe_down_routed"))?;
@@ -5585,7 +5906,7 @@ impl Gpu {
     /// The residual add after layer `li`, folded into the norm of whatever reads it next.
     fn after_layer(&self, dx: &mut CudaSlice<f32>, h: &mut CudaSlice<f32>, li: usize, head: Option<&DevHead>) -> Result<(), String> {
         let d = self.cfg.d_model as i32;
-        match (self.layers.get(li + 1), head) {
+        match (self.next_run(li).map(|n| &self.layers[n]), head) {
             (Some(next), _) => self.add_rmsnorm(dx, h, &next.attn_norm, d),
             (None, Some(hd_)) => self.add_rmsnorm(dx, h, &hd_.norm, d),
             (None, None) => self.elementwise(&self.f.add, dx, h, d),
@@ -5607,10 +5928,11 @@ impl Gpu {
         let mut ids = vec![0i32; m.used];
         self.stream.memcpy_dtoh(&route_ids.slice(0..m.used), &mut ids).map_err(e("download chosen experts"))?;
         self.stream.synchronize().map_err(e("sync"))?;
-        // The choices the span's routed kernels already ran: those of experts the card held as Q8_0
-        // when its table was last written, which is cache.mats as it stands now (`write_tables`).
+        // The choices the span's routed kernels already ran: those of experts the card held in the
+        // layer's routed format when its table was last written, which is cache.mats as it stands now (`write_tables`).
         let card = self.card_routes(m.used);
-        let ran: Vec<bool> = ids.iter().map(|&x| card && cache.mats.get(&(li, x as usize)).is_some_and(|(ms, _)| card_routable(ms))).collect();
+        let r = cache.routed();
+        let ran: Vec<bool> = ids.iter().map(|&x| card && cache.mats.get(&(li, x as usize)).is_some_and(|(ms, _)| card_routable(ms, r))).collect();
         // h is read on the host only by an expert the CPU may run.
         if !ran.iter().all(|&r| r) {
             self.stream.memcpy_dtoh(&*h, &mut hv).map_err(e("download h"))?;
@@ -5637,13 +5959,17 @@ impl Gpu {
                     cache.count(li, ex);
                     cache.stats.in_vram += 1;
                     cache.stats.card_routed += 1;
+                    if matches!(r, Routed::Rotated { .. }) {
+                        cache.stats.q4h_runs += 1;
+                    }
                     continue;
                 }
                 if !cache.mats.contains_key(&(li, ex)) && !grp.is_empty() {
-                    self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
+                    cache.stats.q4h_runs += self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
                     grp.clear();
                 }
-                let left = Some(cache.left);
+                // A prompt read a token at a time copies its misses in as a chunked prompt does.
+                let left = if cache.prompt_rows.is_some() { None } else { Some(cache.left) };
                 cache.chosen(&self.stream, file, li, ex, m, left)?;
                 match cache.mats.get(&(li, ex)) {
                     Some(([gm, um, dm], _)) if gm.f32 || um.f32 || dm.f32 => {
@@ -5657,7 +5983,7 @@ impl Gpu {
                     Some(_) => {
                         grp.push((ex, rank));
                         if grp.len() == MOE_MAX {
-                            self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
+                            cache.stats.q4h_runs += self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
                             grp.clear();
                         }
                     }
@@ -5671,7 +5997,7 @@ impl Gpu {
                 }
             }
             if !grp.is_empty() {
-                self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
+                cache.stats.q4h_runs += self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
             }
             Ok(())
         })?;
@@ -6842,11 +7168,12 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         // SAFETY: kc holds top*kvd halves; centre kvd floats.
         unsafe { l.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
         let mut l = stream.launch_builder(&keys_f);
-        l.arg(&kc).arg(&centre).arg(&mut kq).arg(&mut ks).arg(&nkvi);
+        let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
+        l.arg(&kc).arg(&centre).arg(&mut kq).arg(&mut ks).arg(&nkvi).arg(&hs);
         // SAFETY: kc holds top*kvd halves, kq top*kvd bytes, ks top*nkv floats; one warp a (t, kvh).
         unsafe { l.launch(LaunchConfig { grid_dim: (top as u32, nkv as u32, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
         let mut l = stream.launch_builder(&q_f);
-        l.arg(&qg).arg(&mut qq).arg(&mut qd).arg(&nq);
+        l.arg(&qg).arg(&mut qq).arg(&mut qd).arg(&nq).arg(&hs);
         // SAFETY: q holds b*nh heads of 128 floats, qq as many bytes, qd one float each.
         unsafe { l.launch(LaunchConfig { grid_dim: (((b * nh) as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
         let (kq_h, ks_h, qq_h, qd_h) = (stream.clone_dtoh(&kq).unwrap(), stream.clone_dtoh(&ks).unwrap(), stream.clone_dtoh(&qq).unwrap(), stream.clone_dtoh(&qd).unwrap());
@@ -6859,7 +7186,7 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
             }
         }
         let keys = crate::attn8::KeysQ8::of(&kf, top, hd, nkv);
-        let toks = crate::quant::TokQ8::of(&q, hd);
+        let toks = crate::attn8::queries(&q, hd, None);
         let card_score = |i: usize, t: usize| -> f32 {
             let kvh = (i % nh) / g;
             let dot: i32 = (0..hd).map(|d| qq_h[i * hd + d] as i32 * kq_h[t * kvd + kvh * hd + d] as i32).sum();

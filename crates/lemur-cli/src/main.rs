@@ -233,11 +233,13 @@ struct RunArgs {
     #[arg(long, hide = true)]
     kv_f16: bool,
     /// How many prompt tokens a run reads at once, each layer's weights read once per chunk: on the
-    /// CPU, or with every layer and the head in VRAM; 1 reads them one at a time. A model in VRAM
-    /// reads at least 512 at once, a MoE model 1024. Chunks of 32 rows or more sum in a different
-    /// order, so the text can differ from one-token-at-a-time at a near-tie.
-    #[arg(long, default_value_t = lemur::DEFAULT_PROMPT_CHUNK, value_parser = clap::value_parser!(u32).range(1..))]
-    prompt_chunk: u32,
+    /// CPU, or with every layer and the head in VRAM; 1 reads them one at a time. A chunk asked for
+    /// is the chunk read, on the card below its floor too. Unset, the CPU reads 64 at once and a
+    /// model in VRAM at least 1024. Under 32 rows the numbers are the bits of one token at a time.
+    /// Chunks of 32 rows or more sum in a different order, so the text can differ from
+    /// one-token-at-a-time at a near-tie.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    prompt_chunk: Option<u32>,
     /// Witness the run with lemur-trace and print its report on stderr.
     #[arg(long)]
     trace: bool,
@@ -385,7 +387,9 @@ fn prepare(args: &mut RunArgs, answer: impl FnOnce(&lemur::Model) -> Option<usiz
     // fit and the witness each read it, and each open costs ~0.1 s on a 30B.
     // At the run's prompt chunk, so the fit sizes the prompt buffers the run will read in.
     let opened = resolve(&args.model).ok().and_then(|p| lemur::Model::open(&p).ok()).map(|mut m| {
-        m.set_prompt_chunk(args.prompt_chunk as usize);
+        if let Some(n) = args.prompt_chunk {
+            m.set_prompt_chunk(n as usize);
+        }
         m
     });
     if let Some(n) = opened.as_ref().and_then(answer) {
@@ -784,6 +788,9 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 if p.layers > 0 {
                     eprintln!("lemur: --warp-speed={level}: pruned — {} MoE layers route among the {} of {} experts their keep-lists keep (REAP)", p.layers, p.kept, p.experts);
                 }
+                if let Some(li) = p.dropped_layer {
+                    eprintln!("lemur: --warp-speed={level}: layer {li} dropped — the sidecar's least influential layer, its residual passed straight through");
+                }
                 if p.teal {
                     eprintln!("lemur: --warp-speed={level}: TEAL — CPU decode zeroes each matrix input under its 25% threshold and reads the columns left");
                 }
@@ -833,9 +840,13 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 return Err(ExitCode::from(EXIT_NO_VRAM));
             }
         }
-        match model.warp_rotated(level) {
+        // From level 10 the 4-bit body (G23) takes warp_rotated's place: the same projections and each
+        // dense layer's down, for decode. Never both: each would upload the same rows to the card.
+        let rotated = if level >= 10 { model.warp_q4_body(level) } else { model.warp_rotated(level) };
+        match rotated {
             Ok(None) => {}
             Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: the projections stay int8 (no proj.q4h in a .warp sidecar: warp-pack writes one)"),
+            Ok(Some(n)) if level >= 10 => eprintln!("lemur: --warp-speed={level}: {n} matrices of the dense body, down included, decode as rotated 4-bit rows; the prompt reads each down as int8"),
             Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} projections read the prompt and decode as rotated 4-bit rows (the prompt on int4 tensor cores); each down stays int8"),
             Err(e) => {
                 eprintln!("lemur: {e}");
@@ -843,7 +854,9 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             }
         }
     }
-    model.set_prompt_chunk(a.prompt_chunk as usize);
+    if let Some(n) = a.prompt_chunk {
+        model.set_prompt_chunk(n as usize);
+    }
     match a.experts_file.as_deref() {
         Some("none") => model.set_experts_file(None),
         Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
@@ -862,6 +875,16 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             Ok(Some((side, bytes))) => eprintln!("lemur: --warp-speed={level}: the 4-bit experts ({:.1} GiB) stream from {} onto the card as they are chosen, and stay", bytes as f64 / f64::from(1u32 << 30), side.display()),
             Ok(None) => {}
             Err(e) => eprintln!("lemur: --warp-speed={level}: no 4-bit experts: {e}"),
+        }
+        // From level 10 each expert's gate and up are the sidecar's rotated 4-bit rows (G23).
+        match model.warp_rotated_experts(level) {
+            Ok(None) => {}
+            Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: the experts' gate and up stay as they were (no expert.q4h in a .warp sidecar: warp-pack writes one)"),
+            Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} expert matrices, every expert's gate and up, read the prompt and decode as rotated 4-bit rows; each down stays as it was"),
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
         }
     }
     // The level in force, as one field a script reads whatever the sentences above it say.
@@ -980,7 +1003,9 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     if let Some(WarpSpeed(level)) = a.warp_speed {
         cmd.arg(format!("--warp-speed={level}"));
     }
-    cmd.args(["--prompt-chunk", &a.prompt_chunk.to_string()]);
+    if let Some(n) = a.prompt_chunk {
+        cmd.args(["--prompt-chunk", &n.to_string()]);
+    }
     if let Some(c) = a.ctx {
         cmd.args(["--ctx", &c.to_string()]);
     }

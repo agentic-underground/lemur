@@ -44,8 +44,8 @@ Those rows are the work list. [bench](docs/bench.md) has every run behind every 
 ## Features
 
 - **Runs models bigger than your card.** Layers, the output head and the hottest experts go in VRAM. The rest stays in RAM, or on the SSD. You choose, or lemur measures and chooses.
-- **STRICT by default.** Every optimisation in the default mode leaves the text identical. Not close. Identical.
-- **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 and 2 ship, and 3 to 8 are built but held until they pass the sense rail. More speed, slightly different wording, and a rail that checks each level before it ships.
+- **STRICT by default.** Every optimisation in the default mode leaves the text identical. Not close. Identical. One known exception, on Qwen3-30B-A3B, is listed under [known issues](#strict-the-guarantee), with the flag that avoids it.
+- **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 and 8 are built but held until they pass the sense rail. More speed, slightly different wording, and a rail that checks each level before it ships.
 - **It shows its working.** `--trace` reports speed, VRAM, RAM residency and SSD reads, taken from the driver and the kernel rather than from lemur's own bookkeeping.
 - **It tunes itself.** `lemur tune` times real placements on your machine and keeps the best.
 - **It scores text.** `lemur score` gives the log-probability of any text, token by token.
@@ -97,7 +97,7 @@ Now each task scores its rows, normalises them and uses them while they are stil
 ## Two modes: STRICT and WARP_SPEED
 
 <p align="center">
-  <img src="docs/strict-warp.svg" alt="lemur's two modes. STRICT, the default, is faster with identical text, witnessed by 0 of 29 prompts changing. WARP_SPEED is opt-in with levels 1 to 10; levels 1 and 2 ship, levels 3 to 8 are built but held, and levels 9 and 10 are coming. A sense rail of four checks decides whether a level ships." width="100%">
+  <img src="docs/strict-warp.svg" alt="lemur's two modes. STRICT, the default, is faster with identical text, witnessed by 0 of 29 prompts changing. WARP_SPEED is opt-in with levels 1 to 10; levels 1 to 6 ship, levels 7 and 8 are built but held, and levels 9 and 10 are coming. A sense rail of four checks decides whether a level ships." width="100%">
 </p>
 
 ### STRICT: the guarantee
@@ -109,20 +109,32 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 **Known issues:**
 
 - On Qwen3-30B-A3B, a prompt read in chunks can answer slightly differently from the same prompt read one token at a time: a chunk's sums run in a different order, so at a near-tie the next word can differ. This is by design.
+- On Qwen3-30B-A3B, a plain run drafts a few tokens ahead and checks them in one pass, and on some prompts that changes the text from what one token at a time would say. `--no-speculate` keeps it exact. A fix is in progress. Measured on the previous release, on a 231-character test prompt: the text differs at its 309th byte, three runs in three, and with `--no-speculate` it is identical to one token at a time, three runs in three.
 - On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk could run out of card memory, and the run stopped with `CUDA_ERROR_OUT_OF_MEMORY`. **Fixed:** a card that runs out of expert room now frees 256 MiB for the chunk's own buffers, so the run goes on.
 
 ### WARP_SPEED: the gearbox
 
 `--warp-speed` trades exact wording for speed. Levels run from 1 to 10. Each level is the one below plus a few more shortcuts.
 
-**Levels 1 and 2 ship.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. Under any level, decode can draft a few tokens ahead and check them in one pass.
+**Levels 1 to 6 ship.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. Under any level, decode can draft a few tokens ahead and check them in one pass.
 
 - At level 1, on Qwen3-0.6B it reads prompts 1.07× and 1.09× faster, fastest of every runtime raced. It changed the text on 7 of 29 test prompts.
 - On Qwen3-30B-A3B it reached the first token 1.24× sooner on a 1,064-token prompt. Three answers came out byte for byte the same.
 
-**Levels 3–8 are held.** They are built and reachable with `--warp-speed`, but they are held: on Qwen3-0.6B on the card, level 3 ends 1 of 69 sense prompts with a repeated "Answer:" line, and levels 6 and up end 2 of 69 that way. They ship when a fix brings that to 0. Levels 4 and 5 change nothing on a dense model. None of this was measured on Qwen3-30B-A3B.
+Levels 3 to 6 pass the sense rail on Qwen3-0.6B on the card, measured with this release's level-3 fix (one RTX 3090, every layer on the card, greedy, 69 prompts, perplexity over 17,841 tokens):
 
-Level 3 scores attention in 8 bits, on the card and on the CPU. Level 4 runs each token of a MoE model through three quarters of its experts (6 of 8 on Qwen3-30B-A3B), with a correction for the ones it skips. Level 5 runs the card's experts in 4 bits. Level 6 takes attention's exponentials in integers. Level 7 routes a MoE model among its most salient experts, and skips the smallest activations in the 0.6B's CPU decode. Level 8 multiplies the projections as rotated 4-bit rows; that has not been measured on the sense rail. Levels 4, 5, 7 and 8 use what `lemur warp-pack` writes into a `.warp` file beside the model.
+| level | AGREE | perplexity change (judged, bar) | EXACT | DEGENERATE |
+|---|---|---|---|---|
+| 3 | 99.46% | +0.51% (+0.77%, bar +1.50%) | 40 of 40 | 0 of 69 |
+| 4 | 99.46% | +0.51% (+0.77%, bar +2.50%) | 40 of 40 | 0 of 69 |
+| 5 | 99.46% | +0.51% (+0.77%, bar +4.00%) | 40 of 40 | 0 of 69 |
+| 6 | 99.57% | +0.57% (+0.85%, bar +6.00%) | 40 of 40 | 0 of 69 |
+
+Levels 4 and 5 add nothing on a dense model: on Qwen3-0.6B their text is byte-identical to level 3's on 69 of 69 prompts. On the CPU, level 3 misses the rail by one prompt, where STRICT's own first word is a near-tie (0.2 to 0.3 nats) that any lossy level can flip; whether that should count against a level is an open question. Level 6 on the CPU, and levels 3 to 6 on Qwen3-30B-A3B, have not been measured.
+
+**Levels 7 and 8 are held.** They are built and reachable with `--warp-speed`, but they have not passed the sense rail.
+
+Level 3 scores attention in 8 bits, on the card and on the CPU. Level 4 runs each token of a MoE model through three quarters of its experts (6 of 8 on Qwen3-30B-A3B), with a correction for the ones it skips. Level 5 runs the card's experts in 4 bits. Level 6 takes attention's exponentials in integers. Level 7 routes a MoE model among its most salient experts, and skips the smallest activations in the 0.6B's CPU decode. Level 8 multiplies the projections as rotated 4-bit rows. Levels 4, 5, 7 and 8 use what `lemur warp-pack` writes into a `.warp` file beside the model.
 
 **Levels 9 and 10 are coming.** Ask for a level that is not built and lemur refuses by name.
 

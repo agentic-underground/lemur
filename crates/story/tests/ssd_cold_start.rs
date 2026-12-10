@@ -7,7 +7,8 @@ use story::{lemur_bin, model, Run};
 
 const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
-fn traced(extra: &[&str], tag: &str) -> serde_json::Value {
+/// The run's trace, or why `--cold` refused to start it (see `cold_refused`).
+fn traced(extra: &[&str], tag: &str) -> Result<serde_json::Value, String> {
     let out_file = std::env::temp_dir().join(format!("lemur-ssd-{}-{tag}.json", std::process::id()));
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
@@ -21,12 +22,36 @@ fn traced(extra: &[&str], tag: &str) -> serde_json::Value {
     .wait();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(why) = cold_refused(out.status.success(), &stderr) {
+        let _ = std::fs::remove_file(&out_file);
+        return Err(why);
+    }
     assert!(out.status.success(), "lemur {extra:?} exited {:?}\n{stdout}\n{stderr}", out.status);
     assert!(stdout.contains("Paris"), "{tag}: the answer did not name Paris:\n{stdout}");
     assert!(stderr.contains("page cache before"), "{tag}: no before-reading in the report:\n{stderr}");
     let v = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
     let _ = std::fs::remove_file(&out_file);
-    v
+    Ok(v)
+}
+
+/// Why `--cold` refused, when it did: lemur will not call a start cold while another process maps the
+/// model file. That is the machine being busy, not the story failing. Repeated from
+/// `integration/tests/moe.rs` on purpose — two test binaries, no shared crate between them.
+fn cold_refused(succeeded: bool, stderr: &str) -> Option<String> {
+    const REFUSAL: &str = "cold start FAILED: ";
+    if succeeded {
+        return None;
+    }
+    stderr.lines().find_map(|l| l.split_once(REFUSAL).map(|(_, why)| why.trim().to_owned()))
+}
+
+#[test]
+fn a_cold_start_refused_by_a_busy_page_cache_is_a_skip_and_nothing_else_is() {
+    let refused = "lemur-trace: cold start FAILED: 27.4% of the model file is still in the page cache after eviction — another process maps it. Stop it, or run without --cold\n";
+    let why = cold_refused(false, refused).expect("the refusal is a skip");
+    assert!(why.starts_with("27.4% of the model file is still in the page cache"), "{why}");
+    assert_eq!(cold_refused(true, refused), None, "a run that succeeded is not skipped");
+    assert_eq!(cold_refused(false, "Error: no such model\n"), None, "another failure is not skipped");
 }
 
 fn n(v: &serde_json::Value, k: &str) -> f64 {
@@ -45,8 +70,11 @@ fn a_person_starts_qwen3_from_the_ssd_and_reads_what_it_cost() {
     };
     let size = std::fs::metadata(&path).unwrap().len() as f64;
 
-    let cold = traced(&["--cold", "--vram", "0"], "cold");
-    let warm = traced(&["--vram", "0"], "warm");
+    let cold = match traced(&["--cold", "--vram", "0"], "cold") {
+        Ok(v) => v,
+        Err(why) => return println!("SKIPPED — --cold refused: {why}"),
+    };
+    let warm = traced(&["--vram", "0"], "warm").unwrap_or_else(|why| panic!("a warm run cannot refuse a cold start: {why}"));
 
     // Cold: the file started (almost) out of RAM, and the run pulled it off the SSD.
     let before = n(&cold, "/weights/page_cache_before_bytes");

@@ -285,6 +285,33 @@ mod tests {
         assert_eq!(dropped, 0, "pruned, the card chose a dropped expert {dropped} times of {all}");
     }
 
+    /// The card says the highest warp level whose gear it runs. Level 7's gear on the card is REAP's
+    /// masks: asked for 7, a dense model (the 0.6B) or an unpruned MoE runs level 6's arithmetic and
+    /// says 6, and a pruned MoE says 7. Asked for 8 with no rotated rows (9adf120's rule), each says
+    /// the level below that it does run. Levels 5 and 6 say themselves (the control).
+    #[test]
+    fn the_card_says_level_7_only_where_a_keep_list_masks_its_experts() {
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0024_0eef_ca1b_0077);
+        let (dense, dfile) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 64, 96);
+        let (mut moe, mfile, tokens) = silent_and_loud(&mut rnd);
+        let keep = keep_of(&moe, &mfile, &tokens, 77);
+        let said = |net: &Qwen3, file: &[u8], level: u8| -> Option<u8> {
+            let mut g = crate::gpu::Gpu::place(file, net, net.cfg.n_layer, true).ok()?;
+            g.warp(level).unwrap().then(|| g.warp_level())
+        };
+        let Some(five) = said(&dense, &dfile, 5) else {
+            return println!("SKIPPED — no GPU that takes warp");
+        };
+        assert_eq!((five, said(&dense, &dfile, 6)), (5, Some(6)), "levels 5 and 6 say themselves");
+        assert_eq!(said(&dense, &dfile, 7), Some(6), "a dense model asked for 7 runs level 6");
+        assert_eq!(said(&dense, &dfile, 8), Some(6), "a dense model asked for 8 with no rotated rows runs level 6");
+        assert_eq!(said(&moe, &mfile, 7), Some(6), "an unpruned MoE asked for 7 runs level 6");
+        assert_eq!(moe.prune(&keep), 2);
+        assert_eq!(said(&moe, &mfile, 7), Some(7), "a pruned MoE runs level 7");
+        assert_eq!(said(&moe, &mfile, 8), Some(7), "a pruned MoE asked for 8 with no rotated rows runs level 7");
+    }
+
     #[test]
     fn the_keep_list_drops_an_expert_with_no_output_and_keeps_the_loudest() {
         let mut rnd = xorshift(0x0024_0eef_ca1b_0002);

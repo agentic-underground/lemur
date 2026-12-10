@@ -50,7 +50,7 @@ pub fn hadamard(x: &mut [f32]) {
 }
 
 /// A layer's matrices this pack covers, with their index in `MATRICES`.
-fn matrices(l: &crate::qwen3::Layer) -> Vec<(usize, Mat)> {
+pub(crate) fn matrices(l: &crate::qwen3::Layer) -> Vec<(usize, Mat)> {
     let mut m = vec![(0, l.q), (1, l.k), (2, l.v), (3, l.o)];
     if let Ffn::Dense { gate, up, down } = &l.ffn {
         m.extend([(4, *gate), (5, *up), (6, *down)]);
@@ -203,6 +203,99 @@ pub fn card_rows(m: &RotatedQ4) -> Vec<u8> {
     out
 }
 
+/// The experts' sidecar section (G23 at level 10): every MoE layer's experts' gate and up, each row
+/// turned by `hadamard` and rounded to Q4_0 as `rotate_and_round` does the projections. Down stays
+/// int8: its 4-bit GEMM measured 1.27x the int8 one with its rounding, under G23's 1.4x bar.
+pub const EXPERT_SECTION: &str = "expert.q4h";
+
+/// An expert's matrices the experts' section holds, by their index in a record.
+pub const EXPERT_MATRICES: [&str; 2] = ["gate", "up"];
+
+/// Why `net` gets no rotated 4-bit experts, or None.
+pub fn expert_skip(net: &Qwen3) -> Option<String> {
+    let mut any = false;
+    for (li, l) in net.layers.iter().enumerate() {
+        let Ffn::Moe(m) = &l.ffn else { continue };
+        any = true;
+        for (name, s) in [("gate", m.gate), ("up", m.up)] {
+            if s.cols % HAD != 0 {
+                return Some(format!("layer {li}'s experts' {name} is {} wide, not a multiple of {HAD}", s.cols));
+            }
+            if !matches!(s.dtype, DType::Q8_0 | DType::F16 | DType::BF16 | DType::F32) {
+                return Some(format!("layer {li}'s experts' {name} is {:?}, which this pack does not read", s.dtype));
+            }
+        }
+    }
+    (!any).then(|| "the model has no experts".to_string())
+}
+
+/// Write every MoE layer's experts' gate and up to `s`, rotated and rounded, a record each on a
+/// 64-byte boundary. Meta: `{block: "q4_0", hadamard, matrices, records: [[layer, expert, matrix,
+/// offset, rows, cols]...]}`, a matrix by its index in `matrices`.
+pub fn expert_fill(net: &Qwen3, file: &[u8], s: &mut Section) -> Result<serde_json::Value, String> {
+    let mut records = Vec::new();
+    for (li, l) in net.layers.iter().enumerate() {
+        let Ffn::Moe(m) = &l.ffn else { continue };
+        for ex in 0..m.experts {
+            let [gate, up, _] = m.expert(ex);
+            for (j, mat) in [gate, up].iter().enumerate() {
+                let bytes = rotate_and_round(mat, file);
+                s.align(RECORD_ALIGN)?;
+                let at = s.position();
+                s.write(&bytes)?;
+                records.push(serde_json::json!([li, ex, j, at, mat.rows, mat.cols]));
+            }
+        }
+    }
+    Ok(serde_json::json!({ "block": "q4_0", "hadamard": HAD, "matrices": EXPERT_MATRICES, "records": records }))
+}
+
+/// The rotated 4-bit expert matrices a sidecar holds.
+pub struct ExpertsQ4H<'a> {
+    records: BTreeMap<(usize, usize, usize), RotatedQ4<'a>>,
+}
+
+impl<'a> ExpertsQ4H<'a> {
+    /// The experts' matrices in `sidecar`: None where it has no such section.
+    pub fn read(sidecar: &'a Sidecar) -> Result<Option<ExpertsQ4H<'a>>, String> {
+        let Some((data, meta)) = sidecar.section(EXPERT_SECTION) else { return Ok(None) };
+        let bad = |why: &str| format!("{}: {EXPERT_SECTION}: {why}", sidecar.path().display());
+        if meta.get("block").and_then(|b| b.as_str()) != Some("q4_0") || meta.get("hadamard").and_then(|h| h.as_u64()) != Some(HAD as u64) {
+            return Err(bad(&format!("not q4_0 blocks turned in Hadamard blocks of {HAD}")));
+        }
+        let names: Vec<serde_json::Value> = meta.get("matrices").and_then(|m| m.as_array()).cloned().ok_or_else(|| bad("no matrix names"))?;
+        if names.iter().map(|v| v.as_str()).ne(EXPERT_MATRICES.iter().map(|n| Some(*n))) {
+            return Err(bad(&format!("matrices are not {EXPERT_MATRICES:?}")));
+        }
+        let num = |v: &serde_json::Value| v.as_u64().map(|n| n as usize);
+        let mut records = BTreeMap::new();
+        for r in meta.get("records").and_then(|r| r.as_array()).ok_or_else(|| bad("no records"))? {
+            let f: Vec<usize> = r.as_array().ok_or_else(|| bad("a record is not a list"))?.iter().map(num).collect::<Option<_>>().ok_or_else(|| bad("a record holds a non-number"))?;
+            let [layer, expert, m, at, rows, cols] = f[..] else { return Err(bad("a record is not 6 numbers")) };
+            if m >= EXPERT_MATRICES.len() || cols % HAD != 0 {
+                return Err(bad(&format!("layer {layer} expert {expert}: matrix {m}, {cols} wide")));
+            }
+            let bytes = at.checked_add(matrix_bytes(rows, cols)).and_then(|end| data.get(at..end)).ok_or_else(|| bad(&format!("layer {layer} expert {expert} does not fit its section")))?;
+            records.insert((layer, expert, m), RotatedQ4 { bytes, rows, cols });
+        }
+        Ok(Some(ExpertsQ4H { records }))
+    }
+
+    /// Layer `layer`'s expert `expert`'s gate (`matrix` 0) or up (1), or None.
+    pub fn get(&self, layer: usize, expert: usize, matrix: usize) -> Option<&RotatedQ4<'a>> {
+        self.records.get(&(layer, expert, matrix))
+    }
+
+    /// How many matrices the section holds.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +318,45 @@ mod tests {
     fn q4_matvec(a: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
         let rb = cols / 32 * 18;
         (0..rows).map(|r| a[r * rb..(r + 1) * rb].chunks_exact(18).zip(x.chunks_exact(32)).map(|(b, xs)| dequant_block(b).iter().zip(xs).map(|(w, x)| w * x).sum::<f32>()).sum()).collect()
+    }
+
+    /// The experts' section holds every MoE layer's every expert's gate and up as `rotate_and_round`
+    /// rounds that expert's own rows, and nothing for a dense layer; a dense model gets no section.
+    #[test]
+    fn the_experts_section_holds_each_experts_gate_and_up_rotated_and_rounded() {
+        use crate::warp_pack::{Fingerprint, Sidecar, Writer};
+        let mut rnd = xorshift(0x0023_4ada_e4e4_0010);
+        let (dense, _) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 128, 256);
+        assert!(expert_skip(&dense).is_some(), "a dense model has no experts to pack");
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[true, false, true], 4, 128, 256);
+        assert_eq!(expert_skip(&net), None, "a MoE model 128 wide packs");
+        let dir = std::env::temp_dir().join(format!("lemur-eq4h-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.warp");
+        let fp = Fingerprint { bytes: file.len() as u64, hash: 10 };
+        let mut w = Writer::create(&path, fp).unwrap();
+        w.section(EXPERT_SECTION, |s| expert_fill(&net, &file, s)).unwrap();
+        w.finish().unwrap();
+        let side = Sidecar::open(&path, fp).unwrap();
+        let e = ExpertsQ4H::read(&side).unwrap().expect("the section is there");
+        let mut want = 0;
+        for (li, l) in net.layers.iter().enumerate() {
+            let Ffn::Moe(m) = &l.ffn else {
+                assert!(e.get(li, 0, 0).is_none(), "layer {li} is dense and has no experts' record");
+                continue;
+            };
+            for ex in 0..m.experts {
+                let [g, u, _] = m.expert(ex);
+                for (j, mat) in [g, u].iter().enumerate() {
+                    let r = e.get(li, ex, j).unwrap_or_else(|| panic!("layer {li} expert {ex}: no {}", EXPERT_MATRICES[j]));
+                    assert_eq!((r.rows, r.cols), (mat.rows, mat.cols), "layer {li} expert {ex} {}: shape", EXPERT_MATRICES[j]);
+                    assert!(r.bytes == rotate_and_round(mat, &file), "layer {li} expert {ex} {}: other bytes", EXPERT_MATRICES[j]);
+                    want += 1;
+                }
+            }
+        }
+        assert_eq!(e.len(), want, "a record for every expert's gate and up, and no more");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The transform keeps a vector's length, is its own inverse, and turns a unit spike into a flat

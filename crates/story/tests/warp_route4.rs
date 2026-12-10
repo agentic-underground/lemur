@@ -38,10 +38,12 @@ fn a_person_packs_the_0_6b_and_its_card_reads_prompt_and_decode_as_4_bit_rows_at
 
     let (_, bare) = run(&ask);
     assert!(bare.contains("the projections stay int8 (no proj.q4h in a .warp sidecar"), "without a sidecar the run names the missing section:\n{bare}");
-    // Without the rows the card runs level 7's arithmetic, and the field a script reads says so.
+    // Without the rows the card runs the level below whose gear runs, and the field a script reads
+    // says so: for the dense 0.6B that is level 6 (level 7's gear on the card is REAP's masks, which
+    // a dense model has none of).
     if !bare.contains("lemur: warp_level=0") {
         let levels: Vec<&str> = bare.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
-        assert_eq!(levels, vec!["7"], "level 8 asked for without its rows reports the level that ran:\n{bare}");
+        assert_eq!(levels, vec!["6"], "level 8 asked for without its rows reports the level that ran:\n{bare}");
     }
 
     let (_, packed) = run(&["warp-pack", "--model", m]);

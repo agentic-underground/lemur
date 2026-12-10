@@ -128,6 +128,7 @@ pub struct Producer {
 pub const PRODUCERS: &[Producer] = &[
     Producer { name: crate::q4::SECTION, skip: q4_skip, fill: q4_fill },
     Producer { name: crate::q4h::SECTION, skip: q4h_skip, fill: q4h_fill },
+    Producer { name: crate::q4h::EXPERT_SECTION, skip: expert_q4h_skip, fill: expert_q4h_fill },
     Producer { name: crate::lda::SECTION, skip: lda_skip, fill: lda_fill },
     Producer { name: crate::reap::SECTION, skip: reap_skip, fill: reap_fill },
     Producer { name: crate::teal::SECTION, skip: teal_skip, fill: teal_fill },
@@ -149,6 +150,14 @@ fn q4h_skip(m: &crate::Model, _: &Inputs) -> Option<String> {
 
 fn q4h_fill(m: &crate::Model, _: &Inputs, s: &mut Section) -> Result<serde_json::Value, String> {
     crate::q4h::fill(&m.net, &m.map, s)
+}
+
+fn expert_q4h_skip(m: &crate::Model, _: &Inputs) -> Option<String> {
+    crate::q4h::expert_skip(&m.net)
+}
+
+fn expert_q4h_fill(m: &crate::Model, _: &Inputs, s: &mut Section) -> Result<serde_json::Value, String> {
+    crate::q4h::expert_fill(&m.net, &m.map, s)
 }
 
 fn teal_skip(m: &crate::Model, i: &Inputs) -> Option<String> {

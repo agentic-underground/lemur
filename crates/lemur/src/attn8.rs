@@ -23,6 +23,24 @@ use crate::quant::TokQ8;
 /// Positions a block holds, as the key cache's blocks (`qwen3::STEPS`).
 pub const LANES: usize = 8;
 
+/// A head turned by the normalised Walsh-Hadamard transform before it rounds, keys and queries alike
+/// (`q4h::hadamard`, a block of `q4h::HAD` at a time): orthonormal, so every dot is unchanged, while a
+/// few large dimensions (Qwen3's keys have them) spread over the head instead of setting its one scale
+/// and rounding the rest to nothing. A head that is not whole blocks is left as it is.
+pub fn turn(head: &mut [f32]) {
+    if head.len().is_multiple_of(crate::q4h::HAD) {
+        crate::q4h::hadamard(head);
+    }
+}
+
+/// A chunk's query heads of `hd` for level 3's scores: each turned (`turn`), then rounded to one
+/// scale a head (`TokQ8`), its heads shared out over `team` (the rayon pool without one).
+pub fn queries(q: &[f32], hd: usize, team: Option<&crate::threads::Team>) -> TokQ8 {
+    let mut t = q.to_vec();
+    t.chunks_exact_mut(hd).for_each(turn);
+    TokQ8::of_on(&t, hd, team)
+}
+
 /// A chunk's keys for level 3: for each block of LANES positions and each key/value head, the head's
 /// `hd` centred values of each position rounded to i8, four dims of all LANES positions to a 32-byte
 /// group (`data[((blk * nkv + kvh) * hd / 4 + d / 4) * 32 + lane * 4 + d % 4]`), with each position's
@@ -57,7 +75,8 @@ impl KeysQ8 {
                 if p >= total {
                     continue;
                 }
-                let v: Vec<f32> = (0..hd).map(|d| at(p, kvh * hd + d) - centre[kvh * hd + d]).collect();
+                let mut v: Vec<f32> = (0..hd).map(|d| at(p, kvh * hd + d) - centre[kvh * hd + d]).collect();
+                turn(&mut v);
                 let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
                 let s = amax / 127.0;
                 let id = if s > 0.0 { 1.0 / s } else { 0.0 };
@@ -352,14 +371,15 @@ mod tests {
         let (total, hd, nkv, rows) = (37usize, 128usize, 2usize, 3usize);
         let (kf, q) = case(&mut rnd, total, hd, nkv, rows);
         let keys = KeysQ8::of(&kf, total, hd, nkv);
-        let qs = TokQ8::of(&q, hd);
+        let qs = queries(&q, hd, None);
         let kvd = hd * nkv;
         let at = |p: usize, e: usize| kf[p / LANES * kvd * LANES + e * LANES + p % LANES];
         let scale = 1.0 / (hd as f32).sqrt();
         for kvh in 0..nkv {
             let centre: Vec<f32> = (0..hd).map(|d| (0..total).fold(0f32, |s, p| s + at(p, kvh * hd + d)) / total as f32).collect();
             for p in 0..total {
-                let v: Vec<f32> = (0..hd).map(|d| at(p, kvh * hd + d) - centre[d]).collect();
+                let mut v: Vec<f32> = (0..hd).map(|d| at(p, kvh * hd + d) - centre[d]).collect();
+                crate::q4h::hadamard(&mut v);
                 let s = v.iter().fold(0f32, |m, x| m.max(x.abs())) / 127.0;
                 let kq: Vec<i32> = v.iter().map(|x| (x * (1.0 / s)).round_ties_even() as i8 as i32).collect();
                 for row in 0..rows {
@@ -483,7 +503,7 @@ mod tests {
         let (total, hd, nkv) = (200usize, 128usize, 1usize);
         let (kf, q) = case(&mut rnd, total, hd, nkv, 1);
         let keys = KeysQ8::of(&kf, total, hd, nkv);
-        let qs = TokQ8::of(&q, hd);
+        let qs = queries(&q, hd, None);
         let scale = 1.0 / (hd as f32).sqrt();
         let exact: Vec<f32> = (0..total).map(|p| (0..hd).map(|d| q[d] * kf[p / LANES * hd * LANES + d * LANES + p % LANES]).sum::<f32>() * scale).collect();
         let int8: Vec<f32> = (0..total).map(|p| keys.scores(p / LANES, 0, &qs, 0, scale)[p % LANES]).collect();

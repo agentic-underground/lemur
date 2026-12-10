@@ -15,6 +15,7 @@ pub mod reap;
 pub mod teal;
 pub mod q4;
 pub mod q4h;
+pub mod q4_body;
 pub mod q4_stream;
 pub mod quant;
 pub mod qwen3;
@@ -49,8 +50,8 @@ pub struct Model {
     ssd_ranges: Vec<(usize, usize)>,
     /// What the CPU layers' KV cache stores.
     kv: qwen3::KvType,
-    /// How many prompt tokens a run reads at once, on the CPU or wholly in VRAM.
-    prompt_chunk: usize,
+    /// How many prompt tokens a run was told to read at once (`set_prompt_chunk`); None is the default.
+    prompt_chunk: Option<usize>,
     /// The dense matrices packed for the CPU's 8-bit prompt, once a run reads its prompt there.
     packs: std::sync::OnceLock<Option<qwen3::CpuPacks>>,
     /// Greedy generation drafts by prompt lookup and verifies on the card (`set_speculate`); off.
@@ -67,6 +68,12 @@ pub struct Model {
     draft: Option<Box<Model>>,
 }
 
+/// Positions the card reads a prompt at once: what the run was told, or else the larger of the
+/// default and the card's `floor`.
+fn card_chunk(told: Option<usize>, floor: usize) -> usize {
+    told.unwrap_or_else(|| (DEFAULT_PROMPT_CHUNK as usize).max(floor))
+}
+
 /// What `Model::warp_prune` did: G24 at --warp level 7.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Pruned {
@@ -79,6 +86,8 @@ pub struct Pruned {
     pub teal: bool,
     /// What a sidecar lacked, for the run to say: the sections `warp-pack --calib` writes.
     pub missing: Vec<&'static str>,
+    /// From level 10, the layer dropped (the sidecar's least influential one), if it took.
+    pub dropped_layer: Option<usize>,
 }
 
 /// How many prompt tokens a run reads at once unless told otherwise.
@@ -133,7 +142,7 @@ impl Model {
             pin_experts: false,
             ssd_ranges: Vec::new(),
             kv: qwen3::KvType::default(),
-            prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
+            prompt_chunk: None,
             packs: std::sync::OnceLock::new(),
             speculate: false,
             routed: None,
@@ -275,6 +284,15 @@ impl Model {
             return Ok(None);
         }
         warp_pack::Sidecar::open(&p, self.fingerprint()).map(Some)
+    }
+
+    /// Level 10's 4-bit decode body from this model's `.warp` sidecar ([`q4_body::Q4Body`]): every
+    /// layer's rotated 4-bit matrices from its `proj.q4h` section, checked against this model and
+    /// mapped for as long as the result lives. Ok(None) with no sidecar or no such section; an error
+    /// naming the first matrix the section lacks or holds at another shape.
+    pub fn q4_body(&self) -> Result<Option<q4_body::Q4Body>, String> {
+        let Some(side) = self.warp_sidecar()? else { return Ok(None) };
+        q4_body::Q4Body::new(side, &self.net)
     }
 
     /// Write this model's `.warp` sidecar to `out` (default: beside the model): every section a
@@ -445,6 +463,35 @@ impl Model {
         self.gpu.as_mut().map(|g| g.rotated_from(&p)).transpose()
     }
 
+    /// G23 for the experts, warp level 10, after `warp` took on the card and before any expert is on
+    /// it (call after `warp_experts`): each expert the card copies in takes its gate's and up's
+    /// rotated 4-bit rows from the `.warp` sidecar's `expert.q4h` section, in place of G05's Q4_0
+    /// where the 4-bit gear streams the experts (`gpu::Gpu::experts_q4h`). How many matrices the
+    /// section gives (0 with no such section); None below level 10, with no card, or no MoE layer on
+    /// it.
+    pub fn warp_rotated_experts(&mut self, level: u8) -> Result<Option<usize>, String> {
+        if level < 10 || self.net.moe_layers().is_empty() || !self.gpu.as_ref().is_some_and(|g| g.n_layers() > 0) {
+            return Ok(None);
+        }
+        let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
+        let Some(src) = q4_stream::SidecarExpertsQ4H::new(side, &self.net)? else { return Ok(Some(0)) };
+        let net = &self.net;
+        self.gpu.as_ref().map(|g| g.experts_q4h(net, std::sync::Arc::new(src))).transpose()
+    }
+
+    /// Level 10's 4-bit decode body (G23, the 0.6B), after `warp` took on the card: `warp_rotated`'s
+    /// six matrices a layer and each dense layer's down too, for decode alone (`gpu::Gpu::q4_body`),
+    /// from the sidecar's `proj.q4h` as `q4_body` checks it (every matrix at the model's shape, or
+    /// refused by name). How many matrices took their rows (0 with no `proj.q4h` section); None
+    /// below level 10 and with no card.
+    pub fn warp_q4_body(&mut self, level: u8) -> Result<Option<usize>, String> {
+        if level < 10 || self.gpu.is_none() {
+            return Ok(None);
+        }
+        let Some(body) = self.q4_body()? else { return Ok(Some(0)) };
+        self.gpu.as_mut().map(|g| g.q4_body(&body)).transpose()
+    }
+
     /// G09, warp's top-k gear: from `level` 4 every MoE layer runs three quarters of its experts a
     /// token (the 30B: 6 of 8), their weights renormalised (`qwen3::Qwen3::warp_k`), on the card and
     /// the CPU alike, which CHANGES THE TEXT. Call before placing the model, which sizes its buffers
@@ -475,6 +522,8 @@ impl Model {
     /// the CPU alike (`qwen3::Qwen3::prune`: call before placing the model), and a dense model's CPU
     /// decode takes the sidecar's TEAL 25% thresholds (`pack_for_cpu`). Both are written by
     /// `warp-pack --calib FILE`; what the sidecar lacks is reported, not refused. Once.
+    /// From level 10 the sidecar's one calibrated layer (`layer_drop`) is dropped too, on any model
+    /// (`qwen3::Qwen3::drop_layer`): its residual passes straight through on the CPU and the card.
     pub fn warp_prune(&mut self, level: u8) -> Result<Pruned, String> {
         if !warp_is_built(level) {
             return Err(not_built(level));
@@ -486,8 +535,21 @@ impl Model {
         let moe = !self.net.moe_layers().is_empty();
         let Some(side) = self.warp_sidecar()? else {
             done.missing.push(if moe { reap::SECTION } else { teal::SECTION });
+            if level >= 10 {
+                done.missing.push(layer_drop::SECTION);
+            }
             return Ok(done);
         };
+        // From level 10 the sidecar's one calibrated layer is dropped (G24), on any model.
+        if level >= 10 {
+            match layer_drop::LayerDrop::read(&side)? {
+                Some(ld) => {
+                    self.net.drop_layer(ld.drop)?;
+                    done.dropped_layer = Some(ld.drop);
+                }
+                None => done.missing.push(layer_drop::SECTION),
+            }
+        }
         if moe {
             match reap::Keep::read(&side)? {
                 Some(keep) => {
@@ -583,13 +645,23 @@ impl Model {
         let q4 = if self.q4 { 5 } else { 0 };
         // A MoE model pruned by its keep-lists (`warp_prune`) is level 7 wherever the experts run.
         let pruned = if self.pruned > 0 { 7 } else { 0 };
-        card.max(cpu).max(routed).max(q4).max(pruned)
+        // A dropped layer (`warp_prune` from level 10) is level 10 wherever the layers run.
+        let dropped = if self.net.dropped_layer().is_some() { 10 } else { 0 };
+        card.max(cpu).max(routed).max(q4).max(pruned).max(dropped)
     }
 
-    /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in
-    /// VRAM. The answer is the same at every `n`.
+    /// Read the prompt `n` tokens at a time (at least 1), on the CPU or wholly in VRAM, as told: the
+    /// card's floor (`gpu_prompt_chunk`) is for a run that was not told. A chunk under GEMM_MIN (32)
+    /// tokens leaves the bits of one token at a time, on the CPU and on the card, dense or with
+    /// experts. From 32 a chunk multiplies in another order (a dense model on the CPU in 8 bits), so
+    /// its numbers can differ in their last bits and its text at a near-tie.
     pub fn set_prompt_chunk(&mut self, n: usize) {
-        self.prompt_chunk = n.max(1);
+        self.prompt_chunk = Some(n.max(1));
+    }
+
+    /// Positions the CPU reads a prompt at once: as told, or DEFAULT_PROMPT_CHUNK.
+    fn cpu_prompt_chunk(&self) -> usize {
+        self.prompt_chunk.unwrap_or(DEFAULT_PROMPT_CHUNK as usize)
     }
 
     /// Positions the card reads a `prompt`-token prompt at once when the whole model is in VRAM.
@@ -603,7 +675,7 @@ impl Model {
         } else {
             gpu::moe_prompt_chunk(MOE_PROMPT_CHUNK, prompt, gpu::sm_count(), c.n_head, c.n_kv)
         };
-        self.prompt_chunk.max(floor)
+        card_chunk(self.prompt_chunk, floor)
     }
 
     /// Bytes of the buffers the card reads a prompt of `prompt` tokens in, its KV cache reserved for
@@ -686,12 +758,12 @@ impl Model {
         let packs = self.packs.get().and_then(Option::as_ref).filter(|_| cpu_only);
         if cpu_only && !prompt_ids.is_empty() {
             // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
-            let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.prompt_chunk, packs)?;
+            let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.cpu_prompt_chunk(), packs)?;
             next = qwen3::argmax_on(&logits, threads::active_team());
             if let Some(w) = want.as_deref_mut() {
                 *w = logits;
             }
-        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
+        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.cpu_prompt_chunk() > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
             g.prompt_begins(prompt_ids.len());
             next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk(prompt_ids.len()))?;
@@ -699,6 +771,9 @@ impl Model {
                 *w = g.logits()?.ok_or("the card read the prompt without its head")?;
             }
         } else {
+            if let Some(g) = self.gpu.as_ref().filter(|_| !prompt_ids.is_empty()) {
+                g.prompt_begins(prompt_ids.len());
+            }
             for &t in prompt_ids {
                 next = self.net.next_token_logits(&self.map, self.gpu.as_ref(), &mut s, t, None, want.as_deref_mut())?;
                 self.release_ssd_layers();
@@ -779,6 +854,18 @@ const CPU_ALONE_FROM: u8 = 1;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_prompt_chunk_the_run_was_told_is_the_chunk_the_card_reads_below_its_floor_too() {
+        use super::card_chunk;
+        // Told 31, a MoE model on the card reads 31-row chunks: the floor is for the default alone.
+        assert_eq!(card_chunk(Some(31), 1024), 31, "told 31 under a floor of 1024");
+        assert_eq!(card_chunk(Some(1), 1312), 1, "told 1");
+        assert_eq!(card_chunk(Some(2048), 1024), 2048, "told more than the floor");
+        // Not told: the floor, which pays for each chunk's copies.
+        assert_eq!(card_chunk(None, 1024), 1024, "the default under a floor of 1024");
+        assert_eq!(card_chunk(None, 1312), 1312, "the default under a floor of 1312");
+    }
+
     #[test]
     fn the_cpu_takes_warp_with_the_card_or_alone_but_never_against_a_card_that_refused() {
         use super::cpu_side;
