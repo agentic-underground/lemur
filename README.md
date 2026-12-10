@@ -109,7 +109,7 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 **Known issues:**
 
 - On Qwen3-30B-A3B with its experts split between the card and the CPU, a long document read in chunks can answer slightly differently from reading it token by token. A fix is in progress.
-- On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk can run out of card memory, and the run stops with `CUDA_ERROR_OUT_OF_MEMORY`. Workaround: a smaller `--vram-experts`. In testing, the default fit (no `--vram` or `--vram-experts`) did not reach it: the same prompt on an RTX 3090 finished. A fix is coming.
+- On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk could run out of card memory, and the run stopped with `CUDA_ERROR_OUT_OF_MEMORY`. **Fixed:** a card that runs out of expert room now frees 256 MiB for the chunk's own buffers, so the run goes on.
 
 ### WARP_SPEED: the gearbox
 

@@ -451,11 +451,14 @@ fn a_person_pins_more_experts_than_the_card_holds_and_the_answer_still_comes() {
     if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
-    // 30 GiB is past what a 24 GiB card has free beside the layers, and this prompt copies more than
-    // that free room: on the 3090 the room ran out at 21 563 MiB of 21 639 copied. At 20 GiB the
-    // budget, not the card, ran out first, and nothing here was tested.
+    // 30 GiB is past what a 24 GiB card has free beside the layers. At 20 GiB the budget, not the
+    // card, ran out first, and nothing here was tested. The prompt must also CHOOSE more experts
+    // than that room: a sentence repeated 300 times routes narrowly and, now that an expert a few
+    // rows choose runs on the CPU instead of being copied, copied only ~13.6 GiB. Varied text does:
+    // this repository's docs and gpu.rs (18 024 tokens on the 3090) ran out at 20 353 MiB of 25 211
+    // copied. The text moves as the tree does; the line asserted below says when it stops reaching.
     let asked_mib = 30 * 1024;
-    let (run, text, err) = prompt_run_err(&prompt_of(300), &["--vram-experts", "30"], 32, "overfull");
+    let (run, text, err) = prompt_run_err(&varied_text(28_000), &["--vram-experts", "30"], 32, "overfull");
     let v = run.unwrap_or_else(|status| panic!("a run pinned to 30 GiB of experts died with {status}:\n{err}"));
     let generated = v.pointer("/tokens/generated").and_then(|x| x.as_f64()).unwrap_or(0.0);
     assert_eq!(generated, 32.0, "the answer stopped at {generated} of 32 tokens:\n{err}");
@@ -489,6 +492,30 @@ fn a_person_pins_the_30b_experts_in_ram_only_when_they_ask() {
     asked.unwrap_or_else(|status| panic!("a --pin-experts run died with {status}:\n{asked_err}"));
     assert!(tried(&asked_err), "--pin-experts neither pinned the experts nor said why not:\n{asked_err}");
     assert_eq!(asked_text, plain_text, "pinning the experts changed the answer");
+}
+
+/// Prose and code that route widely: the first `bytes` of this repository's docs (every `.md` under
+/// docs, in path order), then the first `bytes` of crates/lemur/src/gpu.rs.
+fn varied_text(bytes: usize) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    fn mds(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("read docs").map(|e| e.expect("a docs entry").path()) {
+            if e.is_dir() {
+                mds(&e, out);
+            } else if e.extension().is_some_and(|x| x == "md") {
+                out.push(e);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    mds(&root.join("docs"), &mut files);
+    files.sort();
+    let mut docs: Vec<u8> = files.iter().flat_map(|f| std::fs::read(f).expect("read a doc")).collect();
+    docs.truncate(bytes);
+    let mut code = std::fs::read(root.join("crates/lemur/src/gpu.rs")).expect("read gpu.rs");
+    code.truncate(bytes);
+    docs.extend(code);
+    String::from_utf8_lossy(&docs).into_owned()
 }
 
 /// `prompt_run` at `--vram 48` and the given expert flags, returning a failed run rather than

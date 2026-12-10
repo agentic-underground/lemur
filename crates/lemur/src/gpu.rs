@@ -2343,6 +2343,11 @@ fn coldest(residents: impl Iterator<Item = (usize, usize)>, heat: impl Fn((usize
     residents.min_by_key(|&k| (heat(k), k))
 }
 
+/// What the expert cache frees when the card runs out of room, for the buffers a prompt chunk
+/// allocates as it runs. The largest on the 30B are its CPU experts' gate, up and output: 1024 rows
+/// x 8 experts x (2 x 768 + 2048) f32 = 117 MiB, by arithmetic; twice that leaves room for the rest.
+const ROOM_LEFT_FREE: u64 = 256 << 20;
+
 /// At the end of a prompt, its counts weigh against decode's as if it were at most this many tokens.
 const PROMPT_WEIGHT_TOKENS: usize = 256;
 
@@ -2374,7 +2379,7 @@ impl ExpertCache {
     fn upload(&mut self, stream: &Arc<CudaStream>, file: &[u8], ex: usize, m: &crate::qwen3::Moe) -> Result<Option<[DevMat; 3]>, String> {
         let mats = self.try_upload(stream, file, ex, m)?;
         if mats.is_none() {
-            self.out_of_room();
+            self.out_of_room(stream)?;
         }
         Ok(mats)
     }
@@ -2410,11 +2415,22 @@ impl ExpertCache {
         }
     }
 
-    /// The card has no room for another expert: the budget becomes what is held, so the run goes
-    /// on with its misses on the CPU, and the first time is recorded for the run's report.
-    fn out_of_room(&mut self) {
+    /// The card has no room for another expert: the coldest residents are freed until
+    /// [`ROOM_LEFT_FREE`] is, and the budget becomes what is still held, so the run goes on with its
+    /// misses on the CPU and the card keeps room for the buffers a chunk allocates as it runs (a
+    /// card filled to its last byte failed the next chunk's upload of its CPU experts' output, and
+    /// the run died). The frees are stream-ordered: every stream is waited on before this returns. The
+    /// first time is recorded for the run's report.
+    fn out_of_room(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
         self.stats.ran_out_at.get_or_insert(self.held);
+        let floor = self.held.saturating_sub(ROOM_LEFT_FREE);
+        while self.held > floor {
+            let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { break };
+            self.evict(k);
+        }
         self.budget = self.held;
+        // The frees run on the compute stream, whichever stream asked: wait for every stream.
+        stream.context().synchronize().map_err(e("sync after freeing expert room"))
     }
 
     /// Free the coldest resident, for a copy that must reach the card; false with none held.
