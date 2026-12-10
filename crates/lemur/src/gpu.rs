@@ -1987,6 +1987,17 @@ fn cpu_us(rows: usize) -> f64 {
     t0 + (r - n0) * (t1 - t0) / (n1 - n0)
 }
 
+/// `cpu_us` for an expert the CPU runs under warp, in int8 (`quant::matmul_q8_warp`, G04): measured
+/// at 1, 4, 16, 64 and 256 rows on the desktop's pool (0.114, 0.156, 0.392, 1.089, 3.946 ms, the
+/// best of its packed and unpacked arms), straight between them and on at the last slope past 256.
+fn cpu_warp_us(rows: usize) -> f64 {
+    const AT: [(f64, f64); 5] = [(1.0, 114.0), (4.0, 156.0), (16.0, 392.0), (64.0, 1089.0), (256.0, 3946.0)];
+    let r = rows as f64;
+    let i = AT.iter().position(|&(n, _)| n >= r).unwrap_or(AT.len() - 1).max(1);
+    let ((n0, t0), (n1, t1)) = (AT[i - 1], AT[i]);
+    t0 + (r - n0) * (t1 - t0) / (n1 - n0)
+}
+
 /// An expert the CPU runs is chosen by at most one row in this many of the prompt. Decode leaves
 /// it off the card until it earns a copy, so the prompt's own common experts stay on the card: in a
 /// six-token prompt every expert is common, and running them on the CPU only moved their copies
@@ -2019,12 +2030,30 @@ fn cpu_expert_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// A decoded token's gate and up for expert `ex` on `hv`, in q8_0's warp order, so the card's swiglu
+/// and the CPU's down after it give the bits the card would have. None when the expert is not Q8_0
+/// with columns in 128s: it then runs whole in the CPU's own arithmetic.
+fn decode_gate_up(m: &crate::qwen3::Moe, file: &[u8], hv: &[f32], ex: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    let [gm, um, dm] = m.expert(ex);
+    if ![gm, um, dm].iter().all(|w| w.dtype == crate::gguf::DType::Q8_0 && w.cols.is_multiple_of(128)) {
+        return None;
+    }
+    let mat = |w: crate::qwen3::Mat| &file[w.offset..w.offset + w.bytes()];
+    let (mut g, mut u) = (vec![0.0f32; gm.rows], vec![0.0f32; um.rows]);
+    rayon::join(
+        || crate::quant::matmul_card_order(mat(gm), gm.rows, gm.cols, hv, 1, &mut g),
+        || crate::quant::matmul_card_order(mat(um), um.rows, um.cols, hv, 1, &mut u),
+    );
+    Some((g, u))
+}
+
 /// Which of a layer's experts a prompt of `prompt_rows` rows runs on the CPU, given how many of a
 /// chunk's rows chose each (`rows_of`) and which the card holds (`resident`). The candidates are the
 /// experts the card would copy in, below GEMM_MIN rows and a small share of the prompt; they go to
 /// the CPU fewest rows first for as long as that shortens the longer queue, the CPU's runs or the
-/// link's copies of the rest. Ties keep the expert on the link.
-fn cpu_runs(rows_of: &[usize], resident: impl Fn(usize) -> bool, prompt_rows: Option<usize>) -> Vec<bool> {
+/// link's copies of the rest, an expert's run priced by `price` (`cpu_us`, or `cpu_warp_us` when the
+/// CPU multiplies in int8). Ties keep the expert on the link.
+fn cpu_runs(rows_of: &[usize], resident: impl Fn(usize) -> bool, prompt_rows: Option<usize>, price: fn(usize) -> f64) -> Vec<bool> {
     let mut cpu = vec![false; rows_of.len()];
     let Some(rows) = prompt_rows else { return cpu };
     let copies = (0..rows_of.len()).filter(|&ex| rows_of[ex] > 0 && !resident(ex)).count();
@@ -2033,7 +2062,7 @@ fn cpu_runs(rows_of: &[usize], resident: impl Fn(usize) -> bool, prompt_rows: Op
     cand.sort_by_key(|&ex| rows_of[ex]);
     let (mut on_cpu, mut best) = (0.0, copies as f64 * COPY_US);
     for (k, &ex) in cand.iter().enumerate() {
-        on_cpu += cpu_us(rows_of[ex]);
+        on_cpu += price(rows_of[ex]);
         let span = on_cpu.max((copies - k - 1) as f64 * COPY_US);
         if span >= best {
             break;
@@ -3500,7 +3529,9 @@ impl Gpu {
                     }
                     // The CPU repeats the card's order only for columns in 128s (matmul_card_order).
                     let in_128s = m.expert(0).iter().all(|w| w.cols.is_multiple_of(128));
-                    let cpu = if in_128s { cpu_runs(&rows_of, |ex| cache.mats.contains_key(&(li, ex)), cache.prompt_rows) } else { vec![false; ne] };
+                    // Under warp the CPU's experts multiply in int8, at int8's price (G04).
+                    let price: fn(usize) -> f64 = if self.warp > 0 { cpu_warp_us } else { cpu_us };
+                    let cpu = if in_128s { cpu_runs(&rows_of, |ex| cache.mats.contains_key(&(li, ex)), cache.prompt_rows, price) } else { vec![false; ne] };
                     let mut stage_held = self.stager(m);
                     let mut stage = stage_held.as_mut().and_then(|r| r.as_mut().ok());
                     cache.defer = stage.is_some();
@@ -3776,36 +3807,38 @@ impl Gpu {
     }
 
     /// A decoded token's experts the card does not hold, each `(expert, slot)`, run on `hv` (h on the
-    /// host) with their output unweighted into its slot of `slots`. Q8_0 experts with columns in
-    /// 128s run in the card's arithmetic: gate and up in q8_0's warp order, swiglu on the card (its
-    /// exp is the card's own) in `cg` and `cu` on stream `side`, down in warp order; so the slot holds
-    /// the bits the card would have written. Any other runs in the CPU's own arithmetic.
+    /// host) with their output unweighted into its slot of `slots`. `gu` holds, for each, what
+    /// [`decode_gate_up`] returned, computed while the card's experts were being launched. Q8_0
+    /// experts with columns in 128s run in the card's arithmetic: gate and up in q8_0's warp order,
+    /// swiglu on the card (its exp is the card's own) in `cg` and `cu` on stream `side`, down in warp
+    /// order; so the slot holds the bits the card would have written. Any other runs in the CPU's own
+    /// arithmetic.
     #[allow(clippy::too_many_arguments)]
-    fn decode_cpu_experts(&self, side: &Arc<CudaStream>, on_cpu: &[(usize, usize)], hv: &[f32], m: &crate::qwen3::Moe, file: &[u8], slots: &mut CudaSlice<f32>, cg: &mut CudaSlice<f32>, cu: &mut CudaSlice<f32>) -> Result<(), String> {
+    fn decode_cpu_experts(&self, side: &Arc<CudaStream>, on_cpu: &[(usize, usize)], gu: Vec<Option<(Vec<f32>, Vec<f32>)>>, hv: &[f32], m: &crate::qwen3::Moe, file: &[u8], slots: &mut CudaSlice<f32>, cg: &mut CudaSlice<f32>, cu: &mut CudaSlice<f32>) -> Result<(), String> {
         use rayon::prelude::*;
         let d = self.cfg.d_model;
-        let card_order = (0..3).all(|i| {
-            let w = m.expert(on_cpu[0].0)[i];
-            w.dtype == crate::gguf::DType::Q8_0 && w.cols.is_multiple_of(128)
-        });
-        if !card_order {
-            let mut y = vec![0.0f32; d];
-            for &(ex, slot) in on_cpu {
-                crate::qwen3::experts_ffn(file, m, self.cfg.d_ff, hv, &[(ex, 1.0)], &mut y);
-                self.stream.memcpy_htod(&y, &mut slots.slice_mut(slot * d..(slot + 1) * d)).map_err(e("upload expert out"))?;
+        let mut card: Vec<(usize, usize)> = Vec::new();
+        let (mut gv, mut uv) = (Vec::new(), Vec::new());
+        for (&(ex, slot), got) in on_cpu.iter().zip(gu) {
+            match got {
+                Some((g, u)) => {
+                    card.push((ex, slot));
+                    gv.extend_from_slice(&g);
+                    uv.extend_from_slice(&u);
+                }
+                None => {
+                    let mut y = vec![0.0f32; d];
+                    crate::qwen3::experts_ffn(file, m, self.cfg.d_ff, hv, &[(ex, 1.0)], &mut y);
+                    self.stream.memcpy_htod(&y, &mut slots.slice_mut(slot * d..(slot + 1) * d)).map_err(e("upload expert out"))?;
+                }
             }
+        }
+        if card.is_empty() {
             return Ok(());
         }
+        let on_cpu = &card[..];
         let (n, ff) = (on_cpu.len(), m.expert(on_cpu[0].0)[0].rows);
         let mat = |w: crate::qwen3::Mat| &file[w.offset..w.offset + w.bytes()];
-        let (mut gv, mut uv) = (vec![0.0f32; n * ff], vec![0.0f32; n * ff]);
-        on_cpu.par_iter().zip(gv.par_chunks_mut(ff).zip(uv.par_chunks_mut(ff))).for_each(|(&(ex, _), (g, u))| {
-            let [gm, um, _] = m.expert(ex);
-            rayon::join(
-                || crate::quant::matmul_card_order(mat(gm), gm.rows, gm.cols, hv, 1, g),
-                || crate::quant::matmul_card_order(mat(um), um.rows, um.cols, hv, 1, u),
-            );
-        });
         side.memcpy_htod(&gv, &mut cg.slice_mut(0..n * ff)).map_err(e("upload gate"))?;
         side.memcpy_htod(&uv, &mut cu.slice_mut(0..n * ff)).map_err(e("upload up"))?;
         let nf = (n * ff) as i32;
@@ -4166,41 +4199,60 @@ impl Gpu {
         // The card's experts run in groups of up to MOE_MAX, two launches a group. A choice
         // of an expert the card does not hold may copy one in and evict another, so the
         // group so far is launched first: each expert runs where a choice made alone puts it.
+        // An expert the CPU runs starts its gate and up on the pool the moment it is
+        // known, while this thread goes on launching the card's groups and copying in.
         let mut on_cpu: Vec<(usize, usize)> = Vec::new();
         let mut grp: Vec<(usize, usize)> = Vec::new();
         let routed: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
-        for (rank, &ex) in routed.iter().enumerate() {
-            if !cache.mats.contains_key(&(li, ex)) && !grp.is_empty() {
-                self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
-                grp.clear();
-            }
-            let left = Some(cache.left);
-            cache.chosen(&self.stream, file, li, ex, m, left)?;
-            match cache.mats.get(&(li, ex)) {
-                Some(([gm, um, dm], _)) if gm.f32 || um.f32 || dm.f32 => {
-                    self.matvec(gm, h, g)?;
-                    self.matvec(um, h, u)?;
-                    self.elementwise(&self.f.swiglu, g, u, dff)?;
-                    self.matvec(dm, g, ey)?;
-                    let mut slot = slots.slice_mut(rank * c.d_model..(rank + 1) * c.d_model);
-                    self.stream.memcpy_dtod(&ey.slice(0..c.d_model), &mut slot).map_err(e("expert out"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hvr = &hv;
+        rayon::in_place_scope(|sc| -> Result<(), String> {
+            for (rank, &ex) in routed.iter().enumerate() {
+                if !cache.mats.contains_key(&(li, ex)) && !grp.is_empty() {
+                    self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
+                    grp.clear();
                 }
-                Some(_) => {
-                    grp.push((ex, rank));
-                    if grp.len() == MOE_MAX {
-                        self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
-                        grp.clear();
+                let left = Some(cache.left);
+                cache.chosen(&self.stream, file, li, ex, m, left)?;
+                match cache.mats.get(&(li, ex)) {
+                    Some(([gm, um, dm], _)) if gm.f32 || um.f32 || dm.f32 => {
+                        self.matvec(gm, h, g)?;
+                        self.matvec(um, h, u)?;
+                        self.elementwise(&self.f.swiglu, g, u, dff)?;
+                        self.matvec(dm, g, ey)?;
+                        let mut slot = slots.slice_mut(rank * c.d_model..(rank + 1) * c.d_model);
+                        self.stream.memcpy_dtod(&ey.slice(0..c.d_model), &mut slot).map_err(e("expert out"))?;
+                    }
+                    Some(_) => {
+                        grp.push((ex, rank));
+                        if grp.len() == MOE_MAX {
+                            self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
+                            grp.clear();
+                        }
+                    }
+                    None => {
+                        let (i, tx) = (on_cpu.len(), tx.clone());
+                        sc.spawn(move |_| {
+                            let _ = tx.send((i, decode_gate_up(m, file, hvr, ex)));
+                        });
+                        on_cpu.push((ex, rank));
                     }
                 }
-                None => on_cpu.push((ex, rank)),
             }
-        }
-        if !grp.is_empty() {
-            self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
-        }
+            if !grp.is_empty() {
+                self.moe_fused(&cache.mats, li, &grp, h, ey, slots)?;
+            }
+            Ok(())
+        })?;
+        drop(tx);
         if !on_cpu.is_empty() {
+            // The swiglu round trip and down; gate and up ran beside the card's launches.
             let t = std::time::Instant::now();
-            self.decode_cpu_experts(side, &on_cpu, &hv, m, file, slots, cg, cu)?;
+            let mut gu: Vec<Option<(Vec<f32>, Vec<f32>)>> = vec![None; on_cpu.len()];
+            for (i, r) in rx.try_iter() {
+                gu[i] = r;
+            }
+            self.decode_cpu_experts(side, &on_cpu, gu, &hv, m, file, slots, cg, cu)?;
             cache.ran_on_cpu(on_cpu.len() as u64, t.elapsed().as_nanos() as u64);
         }
         Ok(())
@@ -4224,7 +4276,7 @@ pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cpu_runs, decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+    use super::{cpu_runs, cpu_us, cpu_warp_us, decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
 
     /// A prompt runs on the CPU only the experts few of its rows choose, and few means a small share
     /// as well as a small count: in a six-token prompt every expert is chosen by a large share of it,
@@ -4232,7 +4284,7 @@ mod tests {
     #[test]
     fn a_prompt_runs_on_the_cpu_only_experts_a_small_share_of_its_rows_choose() {
         let on = |rows_of: &[usize], prompt: Option<usize>| -> Vec<usize> {
-            cpu_runs(rows_of, |ex| ex == 3, prompt).iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect()
+            cpu_runs(rows_of, |ex| ex == 3, prompt, cpu_us).iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect()
         };
         // Experts 0..6 chosen by 0, 1, 2, 4 (resident), 4, 5 and 1 rows.
         let rows = [0, 1, 2, 4, 4, 5, 1];
@@ -4253,11 +4305,15 @@ mod tests {
     #[test]
     fn a_chunk_water_fills_the_cpu_against_the_link() {
         let on = |rows_of: &[usize], prompt: usize| -> Vec<usize> {
-            cpu_runs(rows_of, |_| false, Some(prompt)).iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect()
+            cpu_runs(rows_of, |_| false, Some(prompt), cpu_us).iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect()
         };
         // 40 experts at 12 rows, 0.744 ms each on the CPU against a 0.422 ms copy: the CPU takes 14
         // (10.4 ms) and the link copies 26 (11.0 ms); a 15th would make the CPU the long queue.
         assert_eq!(on(&[12; 40], 949), (0..14).collect::<Vec<_>>(), "fourteen of forty twelve-row experts");
+        // Under warp the CPU's int8 run of 12 rows costs about 0.313 ms: it takes 23 (7.2 ms) and the
+        // link copies 17 (7.17 ms); a 24th would make the CPU the long queue.
+        let warp: Vec<usize> = cpu_runs(&[12; 40], |_| false, Some(949), cpu_warp_us).iter().enumerate().filter(|(_, &c)| c).map(|(i, _)| i).collect();
+        assert_eq!(warp, (0..23).collect::<Vec<_>>(), "int8's price water-fills twenty-three of forty");
         // Put 60 one-row experts beside them and the one-row experts go first, all of them.
         let mut rows = vec![12; 40];
         rows.extend([1; 60]);
