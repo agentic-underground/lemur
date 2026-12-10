@@ -97,7 +97,7 @@ Now each task scores its rows, normalises them and uses them while they are stil
 ## Two modes: STRICT and WARP_SPEED
 
 <p align="center">
-  <img src="docs/strict-warp.svg" alt="lemur's two modes. STRICT, the default, is faster with identical text, witnessed by 0 of 29 prompts changing. WARP_SPEED is opt-in with levels 1 to 10; level 1 is built and levels 2 to 10 are coming. A sense rail of four checks decides whether a level ships." width="100%">
+  <img src="docs/strict-warp.svg" alt="lemur's two modes. STRICT, the default, is faster with identical text, witnessed by 0 of 29 prompts changing. WARP_SPEED is opt-in with levels 1 to 10; levels 1 to 3 are built and levels 4 to 10 are coming. A sense rail of four checks decides whether a level ships." width="100%">
 </p>
 
 ### STRICT: the guarantee
@@ -106,16 +106,18 @@ The default changes speed. It never changes the text.
 
 A change ships in STRICT only if 29 test prompts come out word for word the same. Zero may differ. A shortcut that changes one token is not in the default.
 
+**Known issue:** on Qwen3-30B-A3B with its experts split between the card and the CPU, a long document read in chunks can answer slightly differently from reading it token by token. A fix is in progress.
+
 ### WARP_SPEED: the gearbox
 
 `--warp-speed` trades exact wording for speed. Levels run from 1 to 10. Each level is the one below plus a few more shortcuts.
 
-**Level 1 is built.** It rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier.
+**Levels 1 to 3 are built.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. Level 3 scores attention in 8 bits, on the card and on the CPU. Under any level, decode can draft a few tokens ahead and check them in one pass.
 
-- On Qwen3-0.6B it reads prompts 1.07× and 1.09× faster, fastest of every runtime raced. It changed the text on 7 of 29 test prompts.
+- At level 1, on Qwen3-0.6B it reads prompts 1.07× and 1.09× faster, fastest of every runtime raced. It changed the text on 7 of 29 test prompts.
 - On Qwen3-30B-A3B it reached the first token 1.24× sooner on a 1,064-token prompt. Three answers came out byte for byte the same.
 
-**Levels 2 to 10 are coming.** 8-bit maths on the CPU. 8-bit attention. 4-bit experts that all fit on one card. Fewer experts per token. Ask for a level that is not built and lemur refuses by name.
+**Levels 4 to 10 are coming.** 4-bit experts that all fit on one card. Fewer experts per token. `lemur warp-pack` already writes what they will read into a `.warp` file beside the model. Ask for a level that is not built and lemur refuses by name.
 
 ### The sense rail
 

@@ -36,6 +36,13 @@ impl WarpSpeed {
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
 use lemur::WARP_BUILT;
 
+/// Whether a run drafts tokens and verifies them in one pass: only under --warp-speed, because the
+/// verify's multi-row pass can pick a different token than decoding that position alone (on
+/// Qwen3-30B one fixed prompt first differed at byte 317), and the default's text is exact.
+fn speculates(a: &RunArgs) -> bool {
+    a.warp_speed.is_some() && !a.no_speculate
+}
+
 fn warp_level(s: &str) -> Result<WarpSpeed, String> {
     if s == "int8" {
         return Ok(WarpSpeed::INT8);
@@ -74,6 +81,27 @@ enum Cmd {
     /// How likely a model finds a text after a prompt, token by token: one JSON object on stdout,
     /// each position's token, log-probability and greedy pick, and the text's perplexity.
     Score(ScoreArgs),
+    /// Write the model's `.warp` sidecar ahead of time: the data `--warp-speed`'s gears derive from
+    /// the weights once (4-bit experts and the like), beside the model as <model>.warp.
+    WarpPack(WarpPackArgs),
+}
+
+#[derive(clap::Args)]
+struct WarpPackArgs {
+    /// A .gguf path, or a name looked up in $LEMUR_MODELS (e.g. qwen3-0.6b).
+    #[arg(long)]
+    model: String,
+    /// Where to write the sidecar. Default: <model>.warp beside the model, where runs look for it.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Read the sidecar back after writing it and check every section against its hash.
+    #[arg(long)]
+    verify: bool,
+    /// A text file whose tokens fit the sections calibrated on the model's own activations (the
+    /// experts' LDA correction). Without it those sections are skipped. Keep it apart from the texts
+    /// any rail scores.
+    #[arg(long, value_name = "FILE")]
+    calib: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -175,6 +203,18 @@ struct RunArgs {
     /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
     kv_f32: bool,
+    /// Under --warp-speed, decode one token at a time: no drafts. Under warp speed, with the whole
+    /// model on the card, each step drafts the tokens that followed the answer's last few where they
+    /// occurred before and verifies them in one pass, keeping what that pass picks; its picks can
+    /// differ from one token at a time, so the default (no warp) never drafts.
+    #[arg(long)]
+    no_speculate: bool,
+    /// Under --warp-speed, draft with a smaller model of the same family, held wholly in VRAM,
+    /// instead of by lookup: it proposes what it would say and this model keeps what its verify pass
+    /// would say too. Without --warp-speed nothing drafts. For example --draft-model qwen3-0.6b
+    /// beside a Qwen3-30B.
+    #[arg(long, value_name = "MODEL")]
+    draft_model: Option<String>,
     /// Read the prompt faster on the card, AND CHANGE THE TEXT: a model wholly in VRAM, on a card
     /// with int8 tensor cores, multiplies the prompt's matrices in int8 with one scale per weight row
     /// and one per token, instead of the exact default's scale per 32 values. The answer can differ
@@ -250,7 +290,62 @@ fn main() -> ExitCode {
             score(&args.run, place, &text)
         }
         Cmd::Tune(args) => tune_cmd(&args),
+        Cmd::WarpPack(args) => warp_pack_cmd(&args),
     }
+}
+
+/// `lemur warp-pack`: one line a section made or skipped, then where the sidecar went.
+fn warp_pack_cmd(a: &WarpPackArgs) -> ExitCode {
+    let path = match resolve(&a.model) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_NO_MODEL);
+        }
+    };
+    let model = match lemur::Model::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_BAD_MODEL);
+        }
+    };
+    let calib = match &a.calib {
+        Some(f) => match std::fs::read_to_string(f) {
+            Ok(text) => Some(model.tok.encode(&text)),
+            Err(e) => {
+                eprintln!("lemur: --calib {}: {e}", f.display());
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        },
+        None => None,
+    };
+    let report = match model.warp_pack(a.out.as_deref(), &lemur::warp_pack::Inputs { calib: calib.as_deref() }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    for (name, why) in &report.skipped {
+        eprintln!("lemur: warp-pack: {name} skipped: {why}");
+    }
+    for (name, bytes) in &report.made {
+        eprintln!("lemur: warp-pack: {name}: {:.1} MiB", *bytes as f64 / (1 << 20) as f64);
+    }
+    let Some(written) = report.written else {
+        eprintln!("lemur: warp-pack: nothing to pack for {}: no gear derives data from this model, so no sidecar is written", path.display());
+        return ExitCode::SUCCESS;
+    };
+    if a.verify {
+        if let Err(e) = lemur::warp_pack::Sidecar::open(&written, model.fingerprint()).and_then(|s| s.verify()) {
+            eprintln!("lemur: warp-pack: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+        eprintln!("lemur: warp-pack: verified: every section matches its hash");
+    }
+    eprintln!("lemur: warp-pack: wrote {}", written.display());
+    ExitCode::SUCCESS
 }
 
 const CPU_ONLY: tune::Placement = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
@@ -671,9 +766,20 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     if a.kv_f32 {
         model.set_kv(lemur::qwen3::KvType::F32);
     }
+    model.set_speculate(speculates(a));
+    if a.draft_model.is_some() && !speculates(a) {
+        eprintln!("lemur: --draft-model drafts only under --warp-speed (and not with --no-speculate): decoding one token at a time");
+    }
+    if let Some(name) = a.draft_model.as_ref().filter(|_| speculates(a)) {
+        let draft = resolve(name).and_then(|p| lemur::Model::open(&p)).and_then(|d| model.set_draft(d));
+        if let Err(e) = draft {
+            eprintln!("lemur: --draft-model {name}: {e}");
+            return Err(ExitCode::from(EXIT_NO_VRAM));
+        }
+    }
     if let Some(WarpSpeed(level)) = a.warp_speed {
         match model.warp(level) {
-            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt takes cheaper arithmetic (on a card, int8 per row and per token; on the CPU, a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default's"),
+            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt takes cheaper arithmetic (on a card, int8 per row and per token, and from level 3 int8 attention scores over an f16 cache; on the CPU, a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default's"),
             Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
             Err(e) => {
                 eprintln!("lemur: {e}");
@@ -795,6 +901,12 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     if a.kv_f32 {
         cmd.arg("--kv-f32");
     }
+    if a.no_speculate {
+        cmd.arg("--no-speculate");
+    }
+    if let Some(name) = &a.draft_model {
+        cmd.args(["--draft-model", name]);
+    }
     if let Some(WarpSpeed(level)) = a.warp_speed {
         cmd.arg(format!("--warp-speed={level}"));
     }
@@ -844,6 +956,24 @@ fn serde_json_string(r: &lemur_trace::Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        let mut argv = vec!["lemur", "run", "--model", "m", "--prompt", "p"];
+        argv.extend_from_slice(args);
+        match parse_cli(argv.into_iter().map(String::from)).expect("parses").cmd {
+            Cmd::Run(a) => a,
+            _ => panic!("not run"),
+        }
+    }
+
+    #[test]
+    fn a_run_drafts_and_verifies_only_under_warp_speed_so_the_default_text_is_one_token_at_a_time() {
+        assert!(!speculates(&run_args(&[])), "the default decodes one token at a time");
+        assert!(speculates(&run_args(&["--warp-speed"])), "warp speed drafts");
+        assert!(speculates(&run_args(&["--warp-speed=3"])), "at any level");
+        assert!(!speculates(&run_args(&["--warp-speed", "--no-speculate"])), "--no-speculate still turns it off");
+        assert!(!speculates(&run_args(&["--draft-model", "qwen3-0.6b"])), "a draft model alone does not draft");
+    }
 
     fn warp_of(args: &[&str]) -> Result<Option<WarpSpeed>, String> {
         let mut argv = vec!["lemur", "run", "--model", "m", "--prompt", "p"];

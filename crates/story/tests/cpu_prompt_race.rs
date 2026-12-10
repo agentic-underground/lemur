@@ -73,17 +73,6 @@ fn mhz() -> f64 {
     clocks.iter().sum::<f64>() / clocks.len().max(1) as f64
 }
 
-/// The loadavg under which a CPU prompt rate is worth taking. It is checked once and never waited
-/// for: the race runs under the server lock, and a waiter holding the lock stalls every other lane.
-/// Waiting for a quiet box is the caller's job, outside the lock.
-const QUIET_LOAD: f64 = 2.0;
-
-/// Ok if the 1-minute loadavg is under QUIET_LOAD now; Err(loadavg) if not.
-fn quiet() -> Result<(), f64> {
-    let now = loadavg().parse::<f64>().unwrap_or(f64::INFINITY);
-    if now < QUIET_LOAD { Ok(()) } else { Err(now) }
-}
-
 /// The answer to a prompt of about `near` tokens, read in the default chunks, is the one a
 /// token-by-token read gives, byte for byte. Returns the chunked run's trace.
 fn same_answer(sentences: usize, near: usize) -> serde_json::Value {
@@ -103,10 +92,10 @@ fn same_answer(sentences: usize, near: usize) -> serde_json::Value {
 /// board's machine.
 fn race(sentences: usize, near: usize, llama: f64) {
     // A rate taken under someone else's load says nothing about lemur: time on a quiet box or not at all.
-    if let Err(load) = quiet() {
-        return println!("SKIPPED — the race: the 1-minute loadavg is {load:.1}, not under {QUIET_LOAD}; no rate is taken on a busy box");
+    if !story::quiet("the race") {
+        return;
     }
-    println!("quiet: loadavg {} < {QUIET_LOAD}; timing", loadavg());
+    println!("quiet: loadavg {} < {}; timing", loadavg(), story::QUIET_LOAD);
     let prompt = prompt_of(sentences);
     let (load, clock) = (loadavg(), mhz());
     let first = same_answer(sentences, near);

@@ -2,8 +2,8 @@
 //! budgets it measured, and then runs the model with no placement flags at the winner's budget.
 //! Every number is the WITNESS's: decode rate from the stream, VRAM from NVML.
 //!
-//! `n`, `runs` and `assert_right_sized` are also in crates/story/tests/tune.rs, which checks the same
-//! winner rule on the small Qwen: each test binary carries its own.
+//! `n`, `runs`, `assert_right_sized` and `busy_refusal` are also in crates/story/tests/tune.rs, which
+//! checks the same winner rule on the small Qwen: each test binary carries its own.
 
 use std::process::Command;
 use story::{lemur_bin, model, model_lock, Run};
@@ -14,6 +14,14 @@ const MOE_BUDGET_MIB: f64 = 6000.0;
 
 fn n(v: &serde_json::Value, k: &str) -> f64 {
     v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"))
+}
+
+/// The load average, when tune refused to crown a winner because the machine was busy (exit 8 and
+/// its own words); None for any other outcome. On a shared server the refusal is the right answer.
+fn busy_refusal(out: &std::process::Output) -> Option<String> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let load = || std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+    (out.status.code() == Some(8) && stderr.contains("lemur tune: the machine was busy")).then(load)
 }
 
 fn runs(c: &serde_json::Value) -> Vec<f64> {
@@ -65,6 +73,9 @@ fn a_person_tunes_a_moe_qwen_and_runs_it_at_the_expert_budget_where_it_is_fastes
             .arg(&placement),
     )
     .wait();
+    if let Some(load) = busy_refusal(&out) {
+        return println!("SKIPPED — the machine was busy (load {load}); tune refused to crown a winner, as it should");
+    }
     // Tune held the model to itself; the checks and the run below take it in turn.
     let _lock = model_lock(MOE_FILE);
     let stdout = String::from_utf8_lossy(&out.stdout);

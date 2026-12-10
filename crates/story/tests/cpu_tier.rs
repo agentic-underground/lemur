@@ -33,6 +33,7 @@ fn a_person_runs_qwen3_on_the_cpu_at_ram_speed() {
     if let Err(skip) = model(MODEL_FILE) {
         return println!("{skip}");
     }
+    let timed = story::quiet("the CPU's decode rate");
     let (cpu, cpu_text) = run(&["--vram", "0"], "cpu");
     let rate = cpu.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).expect("decode rate");
     println!("CPU decode {rate:.1} tok/s");
@@ -48,5 +49,5 @@ fn a_person_runs_qwen3_on_the_cpu_at_ram_speed() {
 
     // Calibrated on the development machine (16-thread desktop CPU, dual-channel DDR): a scalar Q8_0
     // dot product decoded 18.3 tok/s here, llama.cpp 63.5. At RAM speed lemur must clear 40.
-    assert!(rate >= 40.0, "the CPU decoded at {rate:.1} tok/s; at RAM speed it clears 40");
+    assert!(!timed || rate >= 40.0, "the CPU decoded at {rate:.1} tok/s; at RAM speed it clears 40");
 }

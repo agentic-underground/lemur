@@ -156,6 +156,95 @@ enum Cache {
 /// Per-sequence state: the KV cache and the next position. A layer's cache is allocated when a
 /// layer first runs on the CPU: one on the card keeps its cache there, and a model wholly in VRAM
 /// starts reading its prompt without zeroing RAM it never touches.
+/// The most tokens a prompt-lookup draft proposes.
+pub const DRAFT_MAX: usize = 8;
+
+/// Prompt lookup: the tokens that followed the latest earlier occurrence of `history`'s last 3, 2
+/// or 1 tokens (the longest that occurs), at most `max`; empty when none does.
+pub fn lookup_draft(history: &[u32], max: usize) -> Vec<u32> {
+    for n in (1..=3).rev() {
+        if history.len() <= n {
+            continue;
+        }
+        let tail = &history[history.len() - n..];
+        if let Some(at) = (0..history.len() - n).rev().find(|&i| &history[i..i + n] == tail) {
+            let from = at + n;
+            return history[from..(from + max).min(history.len())].to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// What proposes a draft for `Qwen3::decode_greedy`: given the tokens so far and a most, the tokens
+/// it expects next; empty for none.
+pub type Drafter<'a> = dyn FnMut(&[u32], usize) -> Result<Vec<u32>, String> + 'a;
+
+/// A smaller model with the same vocabulary drafting greedily for a larger one: it keeps its own
+/// session, reads only the tokens of the history it has not read, and goes back to where its reading
+/// last agreed with the history when the larger model kept less than it drafted.
+pub struct ModelDrafter<'a> {
+    net: &'a Qwen3,
+    file: &'a [u8],
+    gpu: Option<&'a Gpu>,
+    s: Session,
+    /// The tokens at the session's positions, in order.
+    read: Vec<u32>,
+}
+
+impl<'a> ModelDrafter<'a> {
+    pub fn new(net: &'a Qwen3, file: &'a [u8], gpu: Option<&'a Gpu>, cap: usize, kv: KvType) -> Result<Self, String> {
+        if let Some(g) = gpu {
+            g.begin(cap)?;
+        }
+        Ok(Self { net, file, gpu, s: net.session(cap, kv), read: Vec::new() })
+    }
+
+    /// Up to `max` greedy tokens to follow `history`.
+    pub fn draft(&mut self, history: &[u32], max: usize) -> Result<Vec<u32>, String> {
+        // It reads history's tokens and then all but the last of its own: the context must hold them.
+        if history.is_empty() || history.len() > self.s.cap {
+            return Ok(Vec::new());
+        }
+        let max = max.min(self.s.cap + 1 - history.len());
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        // Keep what it read that the history still holds, but read the last token again: what
+        // follows it is the first draft.
+        let agree = self.read.iter().zip(history).take_while(|(a, b)| a == b).count().min(history.len() - 1);
+        self.read.truncate(agree);
+        self.s.pos = agree;
+        let fresh = &history[agree..];
+        let mut pick = match self.gpu {
+            Some(g) if fresh.len() > 1 && g.can_prefill() => self.net.prefill_gpu(self.file, g, &mut self.s, fresh, 64)?,
+            _ => {
+                let mut p = 0;
+                for &t in fresh {
+                    p = self.net.next_token(self.file, self.gpu, &mut self.s, t)?;
+                }
+                p
+            }
+        };
+        self.read.extend_from_slice(fresh);
+        let mut out = vec![pick];
+        while out.len() < max {
+            self.read.push(pick);
+            pick = self.net.next_token(self.file, self.gpu, &mut self.s, pick)?;
+            out.push(pick);
+        }
+        Ok(out)
+    }
+}
+
+/// What `decode_greedy`'s drafts did: how many were verified, their tokens, and how many of those
+/// decoding would have picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Speculation {
+    pub drafts: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
 pub struct Session {
     cache: Cache,
     pub pos: usize,
@@ -379,6 +468,27 @@ impl Qwen3 {
         self.layers.iter().filter_map(|l| if let Ffn::Moe(m) = &l.ffn { Some(m) } else { None }).collect()
     }
 
+    /// Every MoE layer runs its `k` best experts instead of the model's own number, their weights
+    /// renormalised over the `k` (warp's top-k gear, which CHANGES THE TEXT). Call before placing the
+    /// model, which sizes its buffers by it. More than the model's own number, or 0, is refused.
+    pub fn route_k(&mut self, k: usize) -> Result<(), String> {
+        let own = self.moe_layers().iter().map(|m| m.used).min().unwrap_or(0);
+        if k == 0 || k > own {
+            return Err(format!("top-k {k}: this model routes each token to {own} experts, and k must be 1 to {own}"));
+        }
+        for l in &mut self.layers {
+            if let Ffn::Moe(m) = &mut l.ffn {
+                m.used = k;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::moe_layers`] with each one's index among all the layers.
+    pub fn moe_layers_indexed(&self) -> Vec<(usize, &Moe)> {
+        self.layers.iter().enumerate().filter_map(|(i, l)| if let Ffn::Moe(m) = &l.ffn { Some((i, m)) } else { None }).collect()
+    }
+
     /// Feed one token at `s.pos`; returns the greedy next token, the argmax of the logits. With the
     /// head in VRAM the argmax is taken there, so the logits never cross to the host.
     pub fn next_token(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32) -> Result<u32, String> {
@@ -523,6 +633,20 @@ impl Qwen3 {
         self.prefill_on(file, s, tokens, chunk, packs, crate::threads::active_prompt_team())
     }
 
+    /// Read `tokens` from position 0 in a session of their own, every layer on the CPU, `chunk` at a
+    /// time, `tap` seeing what each layer reads and writes (`Seen`): what a calibration pass fits to
+    /// (`lda`, `reap`, `teal`, `layer_drop`). The model's own arithmetic, `prefill`'s.
+    pub(crate) fn calibrate(&self, file: &[u8], tokens: &[u32], chunk: usize, tap: &mut Tap) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Err("calibration: no tokens".into());
+        }
+        let mut s = self.session(tokens.len(), KvType::F32);
+        for part in tokens.chunks(chunk.max(1)) {
+            self.forward_chunk(file, &mut s, part, None, None, Some(&mut *tap));
+        }
+        Ok(())
+    }
+
     /// `prefill_packed` on `team`, or on the pool when there is none: the same bits either way.
     pub(crate) fn prefill_on(&self, file: &[u8], s: &mut Session, tokens: &[u32], chunk: usize, packs: Option<&CpuPacks>, team: Option<&Team>) -> Result<Vec<f32>, String> {
         if tokens.is_empty() {
@@ -540,7 +664,7 @@ impl Qwen3 {
         let size = if packs.is_some() { tokens.len().div_ceil(parts) } else { chunk.max(1) };
         let mut last = Vec::new();
         for part in tokens.chunks(size) {
-            last = self.forward_chunk(file, s, part, packs, team);
+            last = self.forward_chunk(file, s, part, packs, team, None);
         }
         Ok(self.head_logits(file, &last))
     }
@@ -663,8 +787,75 @@ impl Qwen3 {
         Ok(next)
     }
 
+    /// Greedy tokens after `history`, starting with `next`, handed to `take` one at a time until it
+    /// returns false; each taken token joins `history`. With a `drafter` and the whole model on a card,
+    /// each step first asks the drafter for up to n tokens to follow `history` (prompt lookup, or a
+    /// smaller model) and verifies them in one pass, keeping what decoding one token at a time would
+    /// have picked: the tokens are the same either way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_greedy(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, history: &mut Vec<u32>, mut next: u32, packs: Option<&CpuPacks>, mut drafter: Option<&mut Drafter>, mut take: impl FnMut(u32) -> bool) -> Result<Speculation, String> {
+        let card = gpu.filter(|g| drafter.is_some() && g.can_prefill());
+        let mut spec = Speculation::default();
+        loop {
+            if !take(next) {
+                return Ok(spec);
+            }
+            history.push(next);
+            // Room for the token and its draft in the context and in one verify.
+            let room = s.cap.saturating_sub(s.pos + 1).min(crate::gpu::VERIFY_MAX - 1).min(DRAFT_MAX);
+            let draft = match (card, drafter.as_deref_mut()) {
+                (Some(_), Some(d)) if room > 0 => d(history, room)?,
+                _ => Vec::new(),
+            };
+            let Some(g) = card.filter(|_| !draft.is_empty()) else {
+                next = self.next_token_packed(file, gpu, s, next, packs)?;
+                continue;
+            };
+            // Row i's greedy token is what follows row i; the draft's tokens stand while each is the
+            // one its row before picks, and the first that is not is replaced by that pick.
+            let rows: Vec<u32> = std::iter::once(next).chain(draft.iter().copied()).collect();
+            let p0 = s.pos;
+            let picks = self.verify_gpu(file, g, s, &rows)?;
+            let kept = draft.iter().zip(&picks).take_while(|(d, p)| d == p).count();
+            s.pos = p0 + 1 + kept;
+            spec.drafts += 1;
+            spec.drafted += draft.len();
+            spec.accepted += kept;
+            for &t in &draft[..kept] {
+                if !take(t) {
+                    return Ok(spec);
+                }
+                history.push(t);
+            }
+            next = picks[kept];
+        }
+    }
+
+    /// Read `tokens` from `s.pos` on in one pass with the whole model in VRAM, and return the greedy
+    /// token after each: what decoding each position alone picks. At most `gpu::VERIFY_MAX` tokens.
+    pub fn verify_gpu(&self, file: &[u8], gpu: &Gpu, s: &mut Session, tokens: &[u32]) -> Result<Vec<u32>, String> {
+        if tokens.is_empty() {
+            return Err("verify: no tokens".into());
+        }
+        if s.pos + tokens.len() > s.cap {
+            return Err(format!("context full at {} tokens", s.cap));
+        }
+        let picks = if self.head_is_q8_embed() {
+            gpu.verify(crate::gpu::PromptRows::Tokens(tokens), s.pos, tokens.len(), self, file)?
+        } else {
+            let d = self.cfg.d_model;
+            let mut xs = vec![0.0f32; tokens.len() * d];
+            for (&t, x) in tokens.iter().zip(xs.chunks_exact_mut(d)) {
+                quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
+            }
+            gpu.verify(crate::gpu::PromptRows::Embeds(&xs), s.pos, tokens.len(), self, file)?
+        };
+        s.pos += tokens.len();
+        Ok(picks)
+    }
+
     /// `tokens` at positions `s.pos..`, through every layer: the hidden state of the last.
-    fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32], packs: Option<&CpuPacks>, team: Option<&Team>) -> Vec<f32> {
+    fn forward_chunk(&self, file: &[u8], s: &mut Session, tokens: &[u32], packs: Option<&CpuPacks>, team: Option<&Team>, mut tap: Option<&mut Tap>) -> Vec<f32> {
         let c = &self.cfg;
         let (hd, nh, nkv, d, b) = (c.head_dim, c.n_head, c.n_kv, c.d_model, tokens.len());
         let (qd, kvd) = (nh * hd, nkv * hd);
@@ -693,7 +884,13 @@ impl Qwen3 {
             })
         };
         for (li, l) in self.layers.iter().enumerate() {
+            if let Some(t) = tap.as_deref_mut() {
+                t(li, Seen::Input(&x));
+            }
             norm_all(&mut h, &x, &norm_of(file, l.attn_norm));
+            if let Some(t) = tap.as_deref_mut() {
+                t(li, Seen::Act(Site::Qkv, &h));
+            }
             matmul_group_on(file, &mut [(l.q, &h[..], &mut q[..]), (l.k, &h[..], &mut k[..]), (l.v, &h[..], &mut v[..])], b, q8, packs, team);
             let (qn, kn) = (norm_of(file, l.q_norm), norm_of(file, l.k_norm));
             s.reserve(li);
@@ -706,25 +903,40 @@ impl Qwen3 {
                 Cache::F32 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
                 Cache::F16 { k: kc, v: vc } => attention_chunk(&q, &kc[li], &vc[li], pos0, b, heads, &mut att, team),
             }
+            if let Some(t) = tap.as_deref_mut() {
+                t(li, Seen::Act(Site::O, &att));
+            }
             matmul_group_on(file, &mut [(l.o, &att[..], &mut h[..])], b, q8, packs, team);
             add_all(&mut x, &h);
 
             norm_all(&mut h, &x, &norm_of(file, l.ffn_norm));
+            if let Some(t) = tap.as_deref_mut() {
+                t(li, Seen::Act(Site::GateUp, &h));
+            }
             match &l.ffn {
                 Ffn::Dense { gate, up: u, down } => {
                     matmul_group_on(file, &mut [(*gate, &h[..], &mut g[..]), (*u, &h[..], &mut up[..])], b, q8, packs, team);
                     silu_mul_on(&mut g, &up, team);
+                    if let Some(t) = tap.as_deref_mut() {
+                        t(li, Seen::Act(Site::Down, &g));
+                    }
                     matmul_group_on(file, &mut [(*down, &g[..], &mut out[..])], b, q8, packs, team);
                 }
                 Ffn::Moe(m) => {
                     for (hi, oi) in h.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
                         let mut score = vec![0.0f32; m.experts];
                         matvec(file, m.router, hi, &mut score);
+                        if let Some(t) = tap.as_deref_mut() {
+                            t(li, Seen::Moe { m, h: hi, score: &score });
+                        }
                         moe_ffn(file, m, c.d_ff, hi, &mut score, oi);
                     }
                 }
             }
             add_all(&mut x, &out);
+            if let Some(t) = tap.as_deref_mut() {
+                t(li, Seen::Output(&x));
+            }
         }
         s.pos += b;
         x.split_off((b - 1) * d)
@@ -1355,8 +1567,9 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
     attention_chunk_at(cpu_warp_level(), q, kc, vc, pos0, b, s, att, team)
 }
 
-/// `attention_chunk` at --warp's CPU level `level`: from 1 the warp softmax; from 3, where the CPU
-/// has AVX-VNNI, int8 scores (`attn8`, G15): the queries rounded to one scale a row, the keys
+/// `attention_chunk` at --warp's CPU level `level`: from 1 the warp softmax, and, where the CPU has
+/// FMA, every score and weighted sum a chain of fused multiply-adds (G20: one rounding a step, not
+/// two); from 3, where the CPU has AVX-VNNI, int8 scores (`attn8`, G15): the queries rounded to one scale a row, the keys
 /// centred by their mean and rounded to one scale a position a head. Level 0 is the default's bits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
@@ -1393,6 +1606,7 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     // and values are widened to f32 once for all its queries (an f32 cache is used as it is).
     // Level 3's int8 keys are made from the widened keys, so it never reads the cache in place.
     let int8 = level >= 3 && quant::Packed8::available();
+    let fma = fma_on(level);
     let in_place = match (E::as_f16(kc), E::as_f16(vc)) {
         (Some(kh), Some(vh)) if f16_in_place() && !int8 => Some((kh, vh)),
         _ => None,
@@ -1455,12 +1669,12 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
                         tile[m] = ScoreRow { qh: &q[i * qd + h * hd..i * qd + (h + 1) * hd], h, row0: off[i], n, hi: ((span + 1) * SCORE_SPAN).min(n) };
                         m += 1;
                         if m == SCORE_ROWS {
-                            score_rows_f16(kh, &k, sc, kvh, lo, &tile);
+                            score_rows_f16(kh, &k, sc, kvh, lo, &tile, fma);
                             m = 0;
                         }
                     }
                 }
-                score_rows_f16(kh, &k, sc, kvh, lo, &tile[..m]);
+                score_rows_f16(kh, &k, sc, kvh, lo, &tile[..m], fma);
                 return;
             }
             for i in qa..qb {
@@ -1471,7 +1685,7 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
                 // The caller alone writes queries qa..qb's heads kvh*grp.. at this span: rows of n from off[i].
                 let rows = Rows8 { dst: sc, row0: off[i], n };
                 let (lo, hi) = (span * SCORE_SPAN, ((span + 1) * SCORE_SPAN).min(n));
-                score_span(&k, qi, kvh, lo, hi, &rows);
+                score_span(&k, qi, kvh, lo, hi, &rows, fma);
             }
         }
     };
@@ -1518,11 +1732,11 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
                     let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + h * hd), hd) };
                     tile.push(SumRow { w: row(i, h), o });
                     if tile.len() == SUM_ROWS {
-                        sum_rows_f16(vh, hd, std::mem::replace(&mut tile, Vec::with_capacity(SUM_ROWS)));
+                        sum_rows_f16(vh, hd, std::mem::replace(&mut tile, Vec::with_capacity(SUM_ROWS)), fma);
                     }
                 }
             }
-            sum_rows_f16(vh, hd, tile);
+            sum_rows_f16(vh, hd, tile, fma);
             return;
         }
         for i in run {
@@ -1534,7 +1748,7 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
             // rows, just softmaxed above, are consecutive in `sc` and this task's alone.
             let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + kvh * grp * hd), grp * hd) };
             let si = unsafe { std::slice::from_raw_parts(rows.at(off[i] + kvh * grp * n), grp * n) };
-            weighted_sums(o, si, &vf[kvh][..n * hd], n, hd);
+            weighted_sums(o, si, &vf[kvh][..n * hd], n, hd, fma);
         }
     });
     drop(vf);
@@ -1605,24 +1819,36 @@ struct ScoreArgs<'a> {
 /// multiple of STEPS), each into `rows`: per score the same left-to-right sum of
 /// products from -0, scaled, as `attention`. SCORE_BLOCKS blocks of keys at a time, so that many
 /// independent sums are in flight rather than one chain of `hd` additions; AVX2 where the CPU has it, the same
-/// multiplies and additions eight lanes wide (Rust fuses none of them).
-fn score_span(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
+/// multiplies and additions eight lanes wide (Rust fuses none of them). With `fma` (`fma_on`) each
+/// multiply and addition is one fused step instead.
+fn score_span(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8, fma: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: `fma_on` gave `fma` only where it found AVX2 and FMA.
+        return unsafe { score_span_fma(k, qi, kvh, lo, hi, rows) };
+    }
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the feature this copy is compiled for was just detected.
         return unsafe { score_span_avx2(k, qi, kvh, lo, hi, rows) };
     }
-    score_span_any(k, qi, kvh, lo, hi, rows)
+    score_span_any::<false>(k, qi, kvh, lo, hi, rows)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn score_span_avx2(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
-    score_span_any(k, qi, kvh, lo, hi, rows)
+    score_span_any::<false>(k, qi, kvh, lo, hi, rows)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn score_span_fma(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
+    score_span_any::<true>(k, qi, kvh, lo, hi, rows)
 }
 
 #[inline(always)]
-fn score_span_any(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
+fn score_span_any<const FMA: bool>(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, rows: &Rows8) {
     let &ScoreArgs { kf, kvd, hd, grp, scale } = k;
     let block = |t0: usize| {
         let b = t0 / STEPS * kvd * STEPS + kvh * hd * STEPS;
@@ -1633,7 +1859,7 @@ fn score_span_any(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, r
         if hi - t0 > (SCORE_BLOCKS - 1) * STEPS {
             let blocks: [&[f32]; SCORE_BLOCKS] = std::array::from_fn(|j| block(t0 + j * STEPS));
             for h in kvh * grp..(kvh + 1) * grp {
-                let acc = score_blocks(&qi[h * hd..(h + 1) * hd], blocks);
+                let acc = score_blocks::<SCORE_BLOCKS, FMA>(&qi[h * hd..(h + 1) * hd], blocks);
                 for (j, a) in acc.iter().enumerate() {
                     for (l, s) in a.iter().enumerate().take(hi - (t0 + j * STEPS)) {
                         rows.put(h, t0 + j * STEPS + l, s * scale);
@@ -1643,7 +1869,7 @@ fn score_span_any(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, r
             t0 += SCORE_BLOCKS * STEPS;
         } else {
             for h in kvh * grp..(kvh + 1) * grp {
-                let [a] = score_blocks(&qi[h * hd..(h + 1) * hd], [block(t0)]);
+                let [a] = score_blocks::<1, FMA>(&qi[h * hd..(h + 1) * hd], [block(t0)]);
                 for (l, s) in a.iter().enumerate().take(hi - t0) {
                     rows.put(h, t0 + l, s * scale);
                 }
@@ -1653,16 +1879,18 @@ fn score_span_any(k: &ScoreArgs, qi: &[f32], kvh: usize, lo: usize, hi: usize, r
     }
 }
 
-/// `K` blocks' STEPS scores against `qh`: each lane's sum over the head's dimensions in order, from -0.
+/// `K` blocks' STEPS scores against `qh`: each lane's sum over the head's dimensions in order, from -0;
+/// with FMA each step one fused multiply-add (inlined only into a copy compiled for FMA).
 #[inline(always)]
-fn score_blocks<const K: usize>(qh: &[f32], blocks: [&[f32]; K]) -> [[f32; STEPS]; K] {
+fn score_blocks<const K: usize, const FMA: bool>(qh: &[f32], blocks: [&[f32]; K]) -> [[f32; STEPS]; K] {
     assert!(blocks.iter().all(|b| b.len() >= qh.len() * STEPS));
     let mut acc = [[-0.0f32; STEPS]; K];
     for (d, &a) in qh.iter().enumerate() {
         for (acc, blk) in acc.iter_mut().zip(&blocks) {
             for j in 0..STEPS {
                 // SAFETY: d * STEPS + j < qh.len() * STEPS <= blk.len(), by the assert.
-                acc[j] += a * unsafe { *blk.get_unchecked(d * STEPS + j) };
+                let k = unsafe { *blk.get_unchecked(d * STEPS + j) };
+                acc[j] = if FMA { a.mul_add(k, acc[j]) } else { acc[j] + a * k };
             }
         }
     }
@@ -1671,24 +1899,36 @@ fn score_blocks<const K: usize>(qh: &[f32], blocks: [&[f32]; K]) -> [[f32; STEPS
 
 /// The weighted sums of a group of heads, `o` (`hd` per head) from their score rows `si` (`n` per
 /// head) and the widened values `vf` (`hd` per position): each element summed over the positions in
-/// order, from 0, as `attention`'s `vsum`. AVX2 where the CPU has it, the same arithmetic.
-fn weighted_sums(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
+/// order, from 0, as `attention`'s `vsum`. AVX2 where the CPU has it, the same arithmetic. With
+/// `fma` (`fma_on`) each step is one fused multiply-add instead.
+fn weighted_sums(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize, fma: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if fma {
+        // SAFETY: `fma_on` gave `fma` only where it found AVX2 and FMA.
+        return unsafe { weighted_sums_fma(o, si, vf, n, hd) };
+    }
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the feature this copy is compiled for was just detected.
         return unsafe { weighted_sums_avx2(o, si, vf, n, hd) };
     }
-    weighted_sums_any(o, si, vf, n, hd)
+    weighted_sums_any::<false>(o, si, vf, n, hd)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn weighted_sums_avx2(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
-    weighted_sums_any(o, si, vf, n, hd)
+    weighted_sums_any::<false>(o, si, vf, n, hd)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn weighted_sums_fma(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
+    weighted_sums_any::<true>(o, si, vf, n, hd)
 }
 
 #[inline(always)]
-fn weighted_sums_any(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
+fn weighted_sums_any<const FMA: bool>(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize) {
     // 64 elements of a head at a time, held in registers across every position rather than loaded
     // and stored once per position; each element's sum is still over the positions in order, from 0.
     const T: usize = 64;
@@ -1699,7 +1939,7 @@ fn weighted_sums_any(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize)
             for (w, v) in sh.iter().zip(vf.chunks_exact(hd)) {
                 let v: &[f32; T] = v[e0..e0 + T].try_into().unwrap();
                 for e in 0..T {
-                    acc[e] += w * v[e];
+                    acc[e] = if FMA { w.mul_add(v[e], acc[e]) } else { acc[e] + w * v[e] };
                 }
             }
             oh[e0..e0 + T].copy_from_slice(&acc);
@@ -1708,7 +1948,7 @@ fn weighted_sums_any(o: &mut [f32], si: &[f32], vf: &[f32], n: usize, hd: usize)
         oh[e0..].fill(0.0);
         for (w, v) in sh.iter().zip(vf.chunks_exact(hd)) {
             for (ov, vv) in oh[e0..].iter_mut().zip(&v[e0..]) {
-                *ov += w * vv;
+                *ov = if FMA { w.mul_add(*vv, *ov) } else { *ov + w * vv };
             }
         }
     }
@@ -1738,26 +1978,32 @@ struct ScoreRow<'a> {
 /// Each eight keys are widened in a register (exact) once for every row of the tile; each row's
 /// score is still its own left-to-right sum of products from -0, a multiply then an addition per
 /// dimension, scaled: `score_span`'s bits over the widened cache. Needs `f16_in_place()`.
-fn score_rows_f16(kh: &[f16], k: &ScoreArgs, dst: &Shared, kvh: usize, lo: usize, rows: &[ScoreRow]) {
+/// With `fma` (`fma_on`) each step of a score is one fused multiply-add.
+fn score_rows_f16(kh: &[f16], k: &ScoreArgs, dst: &Shared, kvh: usize, lo: usize, rows: &[ScoreRow], fma: bool) {
     assert!(f16_in_place() && rows.iter().all(|r| r.qh.len() == k.hd && r.hi <= r.n));
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: the features the copies are compiled for were just asserted.
+    // SAFETY: the features the copies are compiled for were just asserted (FMA's by `fma_on`).
     unsafe {
         let r = |i: usize| rows[i];
-        match rows.len() {
-            0 => {}
-            1 => score_tile_f16c::<1>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
-            2 => score_tile_f16c::<2>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
-            3 => score_tile_f16c::<3>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
-            4 => score_tile_f16c::<4>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+        match (rows.len(), fma) {
+            (0, _) => {}
+            (1, false) => score_tile_f16c::<1, false>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (2, false) => score_tile_f16c::<2, false>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (3, false) => score_tile_f16c::<3, false>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (4, false) => score_tile_f16c::<4, false>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (1, true) => score_tile_f16c::<1, true>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (2, true) => score_tile_f16c::<2, true>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (3, true) => score_tile_f16c::<3, true>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
+            (4, true) => score_tile_f16c::<4, true>(kh, k, dst, kvh, lo, std::array::from_fn(r)),
             _ => unreachable!("at most SCORE_ROWS rows"),
         }
     }
 }
 
+/// With FMA, the inner kernel is `score_tile_blocks_fma`, which needs the CPU's FMA.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c")]
-unsafe fn score_tile_f16c<const R: usize>(kh: &[f16], k: &ScoreArgs, dst: &Shared, kvh: usize, lo: usize, rows: [ScoreRow; R]) {
+unsafe fn score_tile_f16c<const R: usize, const FMA: bool>(kh: &[f16], k: &ScoreArgs, dst: &Shared, kvh: usize, lo: usize, rows: [ScoreRow; R]) {
     let &ScoreArgs { kvd, hd, scale, .. } = k;
     let hi = rows.iter().map(|r| r.hi).max().unwrap_or(0);
     let block = |t0: usize| {
@@ -1782,14 +2028,14 @@ unsafe fn score_tile_f16c<const R: usize>(kh: &[f16], k: &ScoreArgs, dst: &Share
     while t0 < hi {
         if hi - t0 > (TILE_BLOCKS - 1) * STEPS {
             let blocks: [&[f16]; TILE_BLOCKS] = std::array::from_fn(|j| block(t0 + j * STEPS));
-            // SAFETY: this function's features are the kernel's.
-            let acc = unsafe { score_tile_blocks::<R, TILE_BLOCKS>(qs, blocks) };
+            // SAFETY: this function's features are the kernel's, and FMA's the caller's promise.
+            let acc = unsafe { if FMA { score_tile_blocks_fma::<R, TILE_BLOCKS>(qs, blocks) } else { score_tile_blocks::<R, TILE_BLOCKS>(qs, blocks) } };
             put(t0, &acc, TILE_BLOCKS);
             t0 += TILE_BLOCKS * STEPS;
         } else {
             let mut acc = [[[0.0f32; STEPS]; TILE_BLOCKS]; R];
             // SAFETY: as above.
-            let one = unsafe { score_tile_blocks::<R, 1>(qs, [block(t0)]) };
+            let one = unsafe { if FMA { score_tile_blocks_fma::<R, 1>(qs, [block(t0)]) } else { score_tile_blocks::<R, 1>(qs, [block(t0)]) } };
             for (a, o) in acc.iter_mut().zip(&one) {
                 a[0] = o[0];
             }
@@ -1799,13 +2045,16 @@ unsafe fn score_tile_f16c<const R: usize>(kh: &[f16], k: &ScoreArgs, dst: &Share
     }
 }
 
-/// `K` blocks' STEPS scores against each of `R` query heads: per dimension, each block's eight keys
-/// widened (F16C) once, then for every head multiplied by its element and added to the lane's sum,
-/// which starts from -0. Each sum is over the dimensions in order, one multiply and one addition
-/// each: no fused multiply-add.
+/// Defines `$name`: `K` blocks' STEPS scores against each of `R` query heads: per dimension, each
+/// block's eight keys widened (F16C) once, then for every head multiplied by its element and added
+/// to the lane's sum, which starts from -0. Each sum is over the dimensions in order: with `$fma`
+/// false one multiply and one addition each, no fused multiply-add (`score_tile_blocks`); with it
+/// true one fused multiply-add each (`score_tile_blocks_fma`, compiled for FMA).
+macro_rules! score_tile_blocks_as {
+    ($name:ident, #[$features:meta], $fma:literal) => {
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-unsafe fn score_tile_blocks<const R: usize, const K: usize>(qs: [&[f32]; R], blocks: [&[f16]; K]) -> [[[f32; STEPS]; K]; R] {
+#[$features]
+unsafe fn $name<const R: usize, const K: usize>(qs: [&[f32]; R], blocks: [&[f16]; K]) -> [[[f32; STEPS]; K]; R] {
     use std::arch::x86_64::*;
     const { assert!(STEPS == 8) };
     let hd = qs[0].len();
@@ -1823,7 +2072,7 @@ unsafe fn score_tile_blocks<const R: usize, const K: usize>(qs: [&[f32]; R], blo
             for (acc, q) in acc.iter_mut().zip(&qs) {
                 let a = _mm256_set1_ps(*q.get_unchecked(d));
                 for (acc, v) in acc.iter_mut().zip(&kv) {
-                    *acc = _mm256_add_ps(*acc, _mm256_mul_ps(a, *v));
+                    *acc = if $fma { _mm256_fmadd_ps(a, *v, *acc) } else { _mm256_add_ps(*acc, _mm256_mul_ps(a, *v)) };
                 }
             }
         }
@@ -1835,6 +2084,10 @@ unsafe fn score_tile_blocks<const R: usize, const K: usize>(qs: [&[f32]; R], blo
     }
     out
 }
+    };
+}
+score_tile_blocks_as!(score_tile_blocks, #[target_feature(enable = "avx2,f16c")], false);
+score_tile_blocks_as!(score_tile_blocks_fma, #[target_feature(enable = "avx2,f16c,fma")], true);
 
 /// One row of a weighted-sum tile: a head's score row `w` (its `n` positions) and its `hd` outputs.
 struct SumRow<'a> {
@@ -1847,55 +2100,66 @@ struct SumRow<'a> {
 /// widened in a register (exact) once for every row of the tile; each element is still its own sum
 /// over the positions in order from 0, a multiply then an addition per position: `weighted_sums`'s
 /// bits over the widened values. Needs `f16_in_place()`.
-fn sum_rows_f16(vh: &[f16], hd: usize, rows: Vec<SumRow>) {
+/// With `fma` (`fma_on`) each step of a sum is one fused multiply-add.
+fn sum_rows_f16(vh: &[f16], hd: usize, rows: Vec<SumRow>, fma: bool) {
     assert!(f16_in_place() && rows.iter().all(|r| r.o.len() == hd && vh.len() >= r.w.len() * hd));
     assert!(rows.windows(2).all(|p| p[0].w.len() <= p[1].w.len()));
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: the features the copies are compiled for were just asserted.
+    // SAFETY: the features the copies are compiled for were just asserted (FMA's by `fma_on`).
     unsafe {
         let m = rows.len();
         let mut it = rows.into_iter();
         let mut r = |_| it.next().unwrap();
-        match m {
-            0 => {}
-            1 => sum_tile_f16c::<1>(vh, hd, std::array::from_fn(&mut r)),
-            2 => sum_tile_f16c::<2>(vh, hd, std::array::from_fn(&mut r)),
-            3 => sum_tile_f16c::<3>(vh, hd, std::array::from_fn(&mut r)),
-            4 => sum_tile_f16c::<4>(vh, hd, std::array::from_fn(&mut r)),
+        match (m, fma) {
+            (0, _) => {}
+            (1, false) => sum_tile_f16c::<1, false>(vh, hd, std::array::from_fn(&mut r)),
+            (2, false) => sum_tile_f16c::<2, false>(vh, hd, std::array::from_fn(&mut r)),
+            (3, false) => sum_tile_f16c::<3, false>(vh, hd, std::array::from_fn(&mut r)),
+            (4, false) => sum_tile_f16c::<4, false>(vh, hd, std::array::from_fn(&mut r)),
+            (1, true) => sum_tile_f16c::<1, true>(vh, hd, std::array::from_fn(&mut r)),
+            (2, true) => sum_tile_f16c::<2, true>(vh, hd, std::array::from_fn(&mut r)),
+            (3, true) => sum_tile_f16c::<3, true>(vh, hd, std::array::from_fn(&mut r)),
+            (4, true) => sum_tile_f16c::<4, true>(vh, hd, std::array::from_fn(&mut r)),
             _ => unreachable!("at most SUM_ROWS rows"),
         }
     }
 }
 
+/// With FMA, the inner kernel is `sum_tile_regs_fma`, which needs the CPU's FMA; the tail under
+/// eight elements fuses with `mul_add`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,f16c")]
-unsafe fn sum_tile_f16c<const R: usize>(vh: &[f16], hd: usize, mut rows: [SumRow; R]) {
+unsafe fn sum_tile_f16c<const R: usize, const FMA: bool>(vh: &[f16], hd: usize, mut rows: [SumRow; R]) {
     let mut e0 = 0;
     while e0 + SUM_REGS * STEPS <= hd {
-        // SAFETY: this function's features are the kernel's.
-        unsafe { sum_tile_regs::<R, SUM_REGS>(vh, hd, e0, &mut rows) };
+        // SAFETY: this function's features are the kernel's, and FMA's the caller's promise.
+        unsafe { if FMA { sum_tile_regs_fma::<R, SUM_REGS>(vh, hd, e0, &mut rows) } else { sum_tile_regs::<R, SUM_REGS>(vh, hd, e0, &mut rows) } };
         e0 += SUM_REGS * STEPS;
     }
     while e0 + STEPS <= hd {
         // SAFETY: as above.
-        unsafe { sum_tile_regs::<R, 1>(vh, hd, e0, &mut rows) };
+        unsafe { if FMA { sum_tile_regs_fma::<R, 1>(vh, hd, e0, &mut rows) } else { sum_tile_regs::<R, 1>(vh, hd, e0, &mut rows) } };
         e0 += STEPS;
     }
     for r in rows.iter_mut() {
         r.o[e0..].fill(0.0);
         for (p, &w) in r.w.iter().enumerate() {
             for (ov, vv) in r.o[e0..].iter_mut().zip(&vh[p * hd + e0..(p + 1) * hd]) {
-                *ov += w * vv.to_f32();
+                *ov = if FMA { w.mul_add(vv.to_f32(), *ov) } else { *ov + w * vv.to_f32() };
             }
         }
     }
 }
 
-/// Elements `e0 .. e0 + 8V` of every row's sums: the positions all rows see with each value
-/// widened once for all of them, then each row's own further positions, in order.
+/// Defines `$name`: elements `e0 .. e0 + 8V` of every row's sums: the positions all rows see with
+/// each value widened once for all of them, then each row's own further positions, in order; with
+/// `$fma` false a multiply and an addition a step (`sum_tile_regs`), with it true one fused
+/// multiply-add (`sum_tile_regs_fma`, compiled for FMA).
+macro_rules! sum_tile_regs_as {
+    ($name:ident, #[$features:meta], $fma:literal) => {
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c")]
-unsafe fn sum_tile_regs<const R: usize, const V: usize>(vh: &[f16], hd: usize, e0: usize, rows: &mut [SumRow; R]) {
+#[$features]
+unsafe fn $name<const R: usize, const V: usize>(vh: &[f16], hd: usize, e0: usize, rows: &mut [SumRow; R]) {
     use std::arch::x86_64::*;
     const { assert!(STEPS == 8) };
     assert!(e0 + V * STEPS <= hd && rows.iter().all(|r| vh.len() >= r.w.len() * hd && r.o.len() >= e0 + V * STEPS));
@@ -1913,7 +2177,7 @@ unsafe fn sum_tile_regs<const R: usize, const V: usize>(vh: &[f16], hd: usize, e
             for (acc, r) in acc.iter_mut().zip(rows.iter()) {
                 let w = _mm256_set1_ps(*r.w.get_unchecked(p));
                 for (a, x) in acc.iter_mut().zip(&val) {
-                    *a = _mm256_add_ps(*a, _mm256_mul_ps(w, *x));
+                    *a = if $fma { _mm256_fmadd_ps(w, *x, *a) } else { _mm256_add_ps(*a, _mm256_mul_ps(w, *x)) };
                 }
             }
         }
@@ -1921,7 +2185,7 @@ unsafe fn sum_tile_regs<const R: usize, const V: usize>(vh: &[f16], hd: usize, e
             for p in n0..r.w.len() {
                 let w = _mm256_set1_ps(*r.w.get_unchecked(p));
                 for (v, a) in acc.iter_mut().enumerate() {
-                    *a = _mm256_add_ps(*a, _mm256_mul_ps(w, load(p, v)));
+                    *a = if $fma { _mm256_fmadd_ps(w, load(p, v), *a) } else { _mm256_add_ps(*a, _mm256_mul_ps(w, load(p, v))) };
                 }
             }
             for (v, a) in acc.iter().enumerate() {
@@ -1929,6 +2193,19 @@ unsafe fn sum_tile_regs<const R: usize, const V: usize>(vh: &[f16], hd: usize, e
             }
         }
     }
+}
+    };
+}
+sum_tile_regs_as!(sum_tile_regs, #[target_feature(enable = "avx2,f16c")], false);
+sum_tile_regs_as!(sum_tile_regs_fma, #[target_feature(enable = "avx2,f16c,fma")], true);
+
+/// Whether a prompt chunk's attention fuses its multiply-adds at --warp CPU level `level` (G20):
+/// from level 1, where the CPU has AVX2 and FMA. Level 0 never does: STRICT's bits.
+fn fma_on(level: u8) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return level >= 1 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// Positions per score task.
@@ -2273,6 +2550,47 @@ unsafe fn expf4_avx2<const C: u8>(v: std::arch::x86_64::__m128) -> std::arch::x8
     _mm256_cvtpd_ps(_mm256_mul_pd(y, s))
 }
 
+/// The input a layer's matmul group reads: the normed rows Q, K and V read; the attention output
+/// O reads; the normed rows gate and up (or a MoE layer's router and experts) read; and the SwiGLU
+/// product a dense layer's down reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Site {
+    Qkv,
+    O,
+    GateUp,
+    Down,
+}
+
+impl Site {
+    pub const ALL: [Site; 4] = [Site::Qkv, Site::O, Site::GateUp, Site::Down];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Site::Qkv => "qkv",
+            Site::O => "o",
+            Site::GateUp => "gate_up",
+            Site::Down => "down",
+        }
+    }
+}
+
+/// What a calibration pass (`Qwen3::calibrate`) sees as a layer runs on the CPU, for a chunk of `b`
+/// rows: in order, the layer's input rows, each site's input (`Act`), each MoE row before its experts
+/// run, and the layer's output rows.
+pub(crate) enum Seen<'t> {
+    /// The residual rows the layer reads, `b` of `d_model`.
+    Input(&'t [f32]),
+    /// The rows a site's matmul group reads, `b` of its columns.
+    Act(Site, &'t [f32]),
+    /// One row's input to a MoE layer's experts, and that row's router logits.
+    Moe { m: &'t Moe, h: &'t [f32], score: &'t [f32] },
+    /// The residual rows the layer writes, `b` of `d_model`.
+    Output(&'t [f32]),
+}
+
+/// A calibration pass's tap: the layer's index among all layers, and what it saw.
+pub(crate) type Tap<'a> = dyn FnMut(usize, Seen<'_>) + 'a;
+
 /// Softmax over every expert's score, keep the `k` best, renormalise their weights to sum to one.
 pub fn route(score: &mut [f32], k: usize) -> Vec<(usize, f32)> {
     softmax(score);
@@ -2383,7 +2701,7 @@ pub(crate) fn silu_mul_on(g: &mut [f32], up: &[f32], team: Option<&Team>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2614,8 +2932,13 @@ mod tests {
     }
 
     /// [`tiny_qwen3`] with `experts` experts in each MoE layer, `d` wide, `d_ff` wide in its FFNs.
-    fn tiny_qwen3_shaped(rnd: &mut impl FnMut() -> u64, moe: &[bool], experts: usize, d: usize, d_ff: usize) -> (Qwen3, Vec<u8>) {
-        let (hd, nh, nkv, vocab) = (32, 4, 2, 50);
+    pub(crate) fn tiny_qwen3_shaped(rnd: &mut impl FnMut() -> u64, moe: &[bool], experts: usize, d: usize, d_ff: usize) -> (Qwen3, Vec<u8>) {
+        tiny_qwen3_heads(rnd, moe, experts, d, d_ff, 32)
+    }
+
+    /// [`tiny_qwen3_shaped`] with heads `hd` wide (the card's tensor-core attention takes 128).
+    fn tiny_qwen3_heads(rnd: &mut impl FnMut() -> u64, moe: &[bool], experts: usize, d: usize, d_ff: usize, hd: usize) -> (Qwen3, Vec<u8>) {
+        let (nh, nkv, vocab) = (4, 2, 50);
         let mut file = Vec::new();
         let mut q8 = |file: &mut Vec<u8>, rows: usize, cols: usize| {
             let offset = file.len();
@@ -3046,6 +3369,147 @@ mod tests {
     }
 
     #[test]
+    fn greedy_decode_with_prompt_lookup_drafts_says_what_one_token_at_a_time_says() {
+        let _card = crate::gpu::card_alone();
+        // A prompt that repeats, so lookup finds earlier n-grams and drafts what followed them; the
+        // verify keeps only what decode picks. Dense and with experts (all on the CPU, and all on the
+        // card): the same 48 tokens with lookup as without, and drafts were verified.
+        for (shape, moe, budget) in [("dense", false, 0), ("experts on the CPU", true, 0), ("experts on the card", true, u64::MAX / 2)] {
+            let mut rnd = xorshift(0x5bec_100c_0000_0021);
+            let (net, file) = if moe { tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128) } else { tiny_qwen3(&mut rnd, &[false, false, false]) };
+            let motif: Vec<u32> = (0..7).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
+            let mut runs = Vec::new();
+            for lookup in [false, true] {
+                let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                    Ok(g) => g,
+                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                };
+                if moe {
+                    gpu.cache_experts(budget, None).unwrap();
+                }
+                if !gpu.can_prefill() {
+                    return println!("SKIPPED — {shape}: the card cannot read a chunk");
+                }
+                gpu.begin(256).unwrap();
+                let mut s = net.session(256, KvType::F32);
+                let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+                let mut history = prompt.clone();
+                let mut got = Vec::new();
+                let mut by_lookup = |h: &[u32], max: usize| Ok(lookup_draft(h, max));
+                let drafter: Option<&mut Drafter> = if lookup { Some(&mut by_lookup) } else { None };
+                let spec = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, drafter, |t| {
+                    got.push(t);
+                    got.len() < 48
+                }).unwrap();
+                println!("{shape}, lookup {lookup}: {spec:?}");
+                if lookup {
+                    assert!(spec.drafts > 0, "{shape}: lookup verified no draft");
+                }
+                runs.push(got);
+            }
+            assert_eq!(runs[1], runs[0], "{shape}: the tokens with lookup differ from without");
+        }
+    }
+
+    #[test]
+    fn greedy_decode_with_a_smaller_model_drafting_says_what_one_token_at_a_time_says() {
+        let _card = crate::gpu::card_alone();
+        // A model with experts, wholly on the card, decodes 48 tokens alone and then with a drafter:
+        // itself (which decode keeps nearly all of), and a dense model with the same vocabulary (which
+        // it keeps little of). The tokens are the same every time, and drafts were verified.
+        let mut rnd = xorshift(0x5bec_d4af_0000_0021);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128);
+        let (small, small_file) = tiny_qwen3(&mut rnd, &[false, false]);
+        assert_eq!(small.cfg.vocab, net.cfg.vocab, "the drafter shares the vocabulary");
+        let prompt: Vec<u32> = (0..20).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut runs = Vec::new();
+        for who in ["alone", "itself", "a dense model"] {
+            let place = |f: &[u8], n: &Qwen3| Gpu::place(f, n, n.cfg.n_layer, true);
+            let gpu = match place(&file, &net) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            if !gpu.can_prefill() {
+                return println!("SKIPPED — the card cannot read a chunk");
+            }
+            gpu.begin(128).unwrap();
+            let mut s = net.session(128, KvType::F32);
+            let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+            let (self_gpu, small_gpu) = (place(&file, &net).unwrap(), place(&small_file, &small).unwrap());
+            self_gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            let mut drafter = match who {
+                "itself" => Some(ModelDrafter::new(&net, &file, Some(&self_gpu), 128, KvType::F32).unwrap()),
+                "a dense model" => Some(ModelDrafter::new(&small, &small_file, Some(&small_gpu), 128, KvType::F32).unwrap()),
+                _ => None,
+            };
+            let mut by_model = |h: &[u32], max: usize| drafter.as_mut().unwrap().draft(h, max);
+            let d: Option<&mut Drafter> = if who == "alone" { None } else { Some(&mut by_model) };
+            let mut history = prompt.clone();
+            let mut got = Vec::new();
+            let spec = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, d, |t| {
+                got.push(t);
+                got.len() < 48
+            }).unwrap();
+            println!("drafted by {who}: {spec:?}");
+            match who {
+                "itself" => assert!(spec.drafts > 0 && spec.accepted * 10 >= spec.drafted * 9, "drafted by itself, decode kept under 90%: {spec:?}"),
+                "a dense model" => assert!(spec.drafts > 0, "a dense model drafted nothing: {spec:?}"),
+                _ => {}
+            }
+            runs.push(got);
+        }
+        assert_eq!(runs[1], runs[0], "drafted by itself, the tokens differ from decoding alone");
+        assert_eq!(runs[2], runs[0], "drafted by a dense model, the tokens differ from decoding alone");
+    }
+
+    #[test]
+    fn a_verify_runs_the_experts_the_card_does_not_hold_on_the_cpu_as_decode_does() {
+        let _card = crate::gpu::card_alone();
+        // With no VRAM for experts, decode runs every chosen expert on the CPU and copies none. A
+        // verify is decode for several tokens at once, so it copies none either: each expert the card
+        // does not hold runs on the CPU, in the card's order, and the tokens are decode's.
+        let mut rnd = xorshift(0x5bec_100c_0000_0022);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128);
+        let motif: Vec<u32> = (0..7).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
+        let mut runs = Vec::new();
+        for lookup in [false, true] {
+            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(0, None).unwrap();
+            if !gpu.can_prefill() {
+                return println!("SKIPPED — the card cannot read a chunk");
+            }
+            gpu.begin(256).unwrap();
+            let mut s = net.session(256, KvType::F32);
+            let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+            let after_prompt = gpu.expert_stats();
+            let mut history = prompt.clone();
+            let mut got = Vec::new();
+            let mut by_lookup = |h: &[u32], max: usize| Ok(lookup_draft(h, max));
+            let drafter: Option<&mut Drafter> = if lookup { Some(&mut by_lookup) } else { None };
+            let spec = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, drafter, |t| {
+                got.push(t);
+                got.len() < 48
+            }).unwrap();
+            let st = gpu.expert_stats();
+            let (copied, on_cpu) = (st.mats_copied - after_prompt.mats_copied, st.on_cpu - after_prompt.on_cpu);
+            println!("lookup {lookup}: {spec:?}; after the prompt {copied} expert matrices copied, {on_cpu} choices on the CPU");
+            if lookup {
+                assert!(spec.drafts > 0, "lookup verified no draft, so no verify is under test");
+            }
+            assert_eq!(copied, 0, "lookup {lookup}: decode copied {copied} expert matrices with no VRAM for experts");
+            assert!(on_cpu > 0, "lookup {lookup}: no expert ran on the CPU");
+            runs.push(got);
+        }
+        assert_eq!(runs[1], runs[0], "the tokens with lookup differ from without");
+    }
+
+    #[test]
     fn a_model_with_experts_decodes_its_host_free_spans_as_graphs_to_the_same_bits() {
         let _card = crate::gpu::card_alone();
         // The host chooses where each MoE layer's experts run, so a token is cut there into spans the
@@ -3133,10 +3597,129 @@ mod tests {
     }
 
     #[test]
+    fn a_model_routed_to_fewer_experts_decodes_them_alike_with_its_experts_resident_or_copied() {
+        let _card = crate::gpu::card_alone();
+        // Top-k 2 of 16 cut to 1. On the card, experts resident and experts copied give the same
+        // logits bits as each other, as they do at the model's own 2, and not the model's own logits;
+        // the CPU's logits move too. More than 2, or 0, is refused.
+        let mut rnd = xorshift(0x6009_70bc_0000_0009);
+        let (mut net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 16, 128, 128);
+        let tokens: Vec<u32> = (0..12).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let decode = |n: &Qwen3, budget: Option<u64>| -> Option<Vec<Vec<u32>>> {
+            let gpu = match budget {
+                None => None,
+                Some(b) => {
+                    let g = Gpu::place(&file, n, n.cfg.n_layer, true).ok()?;
+                    g.cache_experts(b, None).unwrap();
+                    g.begin(64).unwrap();
+                    Some(g)
+                }
+            };
+            let mut s = n.session(64, KvType::F32);
+            let mut steps = Vec::new();
+            for &t in &tokens {
+                let mut l = Vec::new();
+                n.next_token_logits(&file, gpu.as_ref(), &mut s, t, None, Some(&mut l)).unwrap();
+                steps.push(l.iter().map(|x| x.to_bits()).collect());
+            }
+            Some(steps)
+        };
+        let own_cpu = decode(&net, None).unwrap();
+        let Some(own_card) = decode(&net, Some(0)) else {
+            return println!("SKIPPED — no GPU to place the model on");
+        };
+        assert_eq!(decode(&net, Some(u64::MAX / 2)).unwrap(), own_card, "the control: at the model's own k, resident and copied agree");
+        assert!(net.route_k(3).is_err(), "more experts than the model routes to is refused");
+        assert!(net.route_k(0).is_err(), "no experts is refused");
+        net.route_k(1).unwrap();
+        assert!(net.moe_layers().iter().all(|m| m.used == 1), "every MoE layer runs its best one");
+        assert_ne!(decode(&net, None).unwrap(), own_cpu, "on the CPU, one expert decodes as two do");
+        let copied = decode(&net, Some(0)).unwrap();
+        assert_ne!(copied, own_card, "on the card, one expert decodes as two do");
+        let resident = decode(&net, Some(u64::MAX / 2)).unwrap();
+        let first = resident.iter().zip(&copied).position(|(a, b)| a != b);
+        assert_eq!(first, None, "at k 1, step {first:?}'s logits differ between experts resident and copied");
+    }
+
+    #[test]
+    fn at_warp_three_the_card_scores_a_prompts_attention_in_int8_close_to_level_one() {
+        let _card = crate::gpu::card_alone();
+        // Heads of 128 over an f16 cache, so the prompt attends on the tensor cores: level 3's int8
+        // scores move the logits from level 1's (whose scores are f16), and not far.
+        let mut rnd = xorshift(0x6015_0003_c4d0_0003);
+        let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 128, 128, 128);
+        let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let run = |level: u8| -> Option<Vec<f32>> {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(level).unwrap() {
+                return None;
+            }
+            gpu.begin_kv(256, true).unwrap();
+            let mut s = net.session(256, KvType::F16);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some(gpu.on_card(tokens.len()).unwrap().0)
+        };
+        let Some(one) = run(1) else {
+            return println!("SKIPPED — no GPU with mma over s8");
+        };
+        let three = run(3).expect("the same card");
+        let worst = one.iter().zip(&three).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let top = one.iter().map(|x| x.abs()).fold(0f32, f32::max);
+        assert!(worst > 0.0, "level 3 reads the prompt to level 1's logits: its scores are not int8");
+        assert!(worst < 0.05 * top, "level 3's logits are {worst} from level 1's, whose largest is {top}");
+    }
+
+    #[test]
+    fn under_warp_an_expert_multiplies_its_rows_as_a_dense_matrix_does() {
+        let _card = crate::gpu::card_alone();
+        // One expert a MoE layer, chosen with weight 1: the layer is a dense FFN with that expert's
+        // matrices. Under warp a dense matrix multiplies as int8 rows with a scale a row, and so must an
+        // expert, resident or copied for the chunk: the prompt's logits are the same bits either way.
+        let mut rnd = xorshift(0x9606_e8e7_0000_0006);
+        let (mut net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 1, 128, 128);
+        let mut dense = tiny_qwen3_shaped(&mut xorshift(1), &[false, false, false], 1, 128, 128).0;
+        for (l, d) in net.layers.iter_mut().zip(dense.layers.iter_mut()) {
+            *d = Layer { attn_norm: l.attn_norm, q: l.q, k: l.k, v: l.v, o: l.o, q_norm: l.q_norm, k_norm: l.k_norm, ffn_norm: l.ffn_norm, ffn: match &mut l.ffn {
+                Ffn::Moe(m) => {
+                    m.used = 1;
+                    Ffn::Dense { gate: m.gate, up: m.up, down: m.down }
+                }
+                Ffn::Dense { gate, up, down } => Ffn::Dense { gate: *gate, up: *up, down: *down },
+            } };
+        }
+        (dense.embed, dense.out_norm, dense.lm_head) = (net.embed, net.out_norm, net.lm_head);
+        let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let run = |n: &Qwen3, budget: Option<u64>| -> Option<Vec<u32>> {
+            let mut gpu = Gpu::place(&file, n, n.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() {
+                return None;
+            }
+            if let Some(b) = budget {
+                gpu.cache_experts(b, None).unwrap();
+            }
+            assert!(gpu.warp(1).unwrap(), "warp takes");
+            gpu.begin(256).unwrap();
+            let mut s = n.session(256, KvType::F32);
+            n.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some(gpu.on_card(tokens.len()).unwrap().0.iter().map(|x| x.to_bits()).collect())
+        };
+        let Some(want) = run(&dense, None) else {
+            return println!("SKIPPED — no GPU with mma over s8");
+        };
+        for (how, budget) in [("copied", 0), ("resident", u64::MAX / 2)] {
+            let got = run(&net, Some(budget)).expect("the same card");
+            let first = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert_eq!(first, None, "the expert {how}: the logits leave the dense twin's at {first:?}");
+        }
+    }
+
+    #[test]
     fn a_model_with_experts_reads_a_prompt_to_the_same_bits_in_chunks_of_984_1024_or_1312() {
         // The 30B's prompt chunk may be any size from GEMM_MIN on without moving a bit: each row's
         // sums run in one order whatever the chunk around it. An f16 cache, as the 30B reads with;
         // 2 000 tokens, so the sizes cut the prompt in different places: 984+984+32, 1024+976, 1312+688.
+        // Its one-token-at-a-time control decodes host-free spans as graphs: it holds the card alone.
+        let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0984_1024_c0de_0030);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
         let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
@@ -3313,6 +3896,72 @@ mod tests {
             let k16: Vec<f16> = kf.iter().map(|&x| f16::from_f32(x)).collect();
             let v16: Vec<f16> = vf.iter().map(|&x| f16::from_f32(x)).collect();
             check::<f16>(&q, &k16, &v16, pos0, b, heads, &bits);
+        }
+    }
+
+    /// --warp level 1 (G20): every score of a prompt chunk is a chain of fused multiply-adds over the
+    /// head's dimensions from -0, scaled; its softmax `softmax_warp`'s; every weighted sum a chain
+    /// of fused multiply-adds over the positions from 0. The oracle is scalar `f32::mul_add` (one
+    /// rounding, libm's) one query at a time over the cache's layout, not the SIMD kernels: the
+    /// chunk must match it bit for bit, on the pool and on a team, with either cache, at head sizes
+    /// with and without a remainder; and level 0 must not (its sums round twice a step).
+    #[test]
+    fn warp_one_fuses_every_multiply_add_of_a_chunks_attention_scores_and_sums() {
+        if !fma_on(1) {
+            return println!("SKIPPED — no AVX2 and FMA");
+        }
+        let mut rnd = xorshift(0x0020_f3a0_0000_0001);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        /// Query `qi`'s attention at position `pos` over caches widened to f32 (`k_put`'s blocks,
+        /// `v_put`'s head-major values), every multiply-add fused.
+        fn fused(qi: &[f32], kc: &[f32], vc: &[f32], pos: usize, s: Heads) -> Vec<f32> {
+            let Heads { hd, nh, nkv } = s;
+            let (grp, kvd, n) = (nh / nkv, nkv * hd, pos + 1);
+            let cap = vc.len() / kvd;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut out = vec![0.0f32; nh * hd];
+            for h in 0..nh {
+                let kvh = h / grp;
+                let mut row: Vec<f32> = (0..n)
+                    .map(|t| {
+                        let b = t / STEPS * kvd * STEPS + kvh * hd * STEPS + t % STEPS;
+                        let acc = (0..hd).fold(-0.0f32, |acc, d| qi[h * hd + d].mul_add(kc[b + d * STEPS], acc));
+                        acc * scale
+                    })
+                    .collect();
+                softmax_warp(&mut row);
+                for e in 0..hd {
+                    out[h * hd + e] = row.iter().enumerate().fold(0.0f32, |acc, (t, w)| w.mul_add(vc[(kvh * cap + t) * hd + e], acc));
+                }
+            }
+            out
+        }
+        for (hd, nh, nkv) in [(128, 4, 2), (80, 6, 3), (20, 3, 1)] {
+            let s = Heads { hd, nh, nkv };
+            let (kvd, qd, cap, pos0, b) = (nkv * hd, nh * hd, 160, 70, 40);
+            let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f()).collect();
+            let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+            let q: Vec<f32> = (0..b * qd).map(|_| f()).collect();
+            let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+            let (kw, vw): (Vec<f32>, Vec<f32>) = (kh.iter().map(|x| x.to_f32()).collect(), vh.iter().map(|x| x.to_f32()).collect());
+            fn run<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, t: Option<&crate::threads::Team>) -> Vec<f32> {
+                let mut att = vec![f32::NAN; b * s.nh * s.hd];
+                attention_chunk_at(level, q, kc, vc, pos0, b, s, &mut att, t);
+                att
+            }
+            let want: Vec<f32> = (0..b).flat_map(|i| fused(&q[i * qd..(i + 1) * qd], &kf, &vf, pos0 + i, s)).collect();
+            let want16: Vec<f32> = (0..b).flat_map(|i| fused(&q[i * qd..(i + 1) * qd], &kw, &vw, pos0 + i, s)).collect();
+            for (how, t) in [("the pool", None), ("a team", Some(&team))] {
+                let got = run(1, &q, &kf, &vf, pos0, b, s, t);
+                let at = bits(&got).iter().zip(bits(&want)).position(|(a, w)| *a != w);
+                assert!(at.is_none(), "hd {hd}, f32 cache, {how}: level 1 is not the fused reference, first at {at:?}");
+                let got = run(1, &q, &kh, &vh, pos0, b, s, t);
+                let at = bits(&got).iter().zip(bits(&want16)).position(|(a, w)| *a != w);
+                assert!(at.is_none(), "hd {hd}, f16 cache, {how}: level 1 is not the fused reference, first at {at:?}");
+            }
+            assert!(bits(&run(0, &q, &kf, &vf, pos0, b, s, None)) != bits(&want), "hd {hd}: level 0 gave the fused bits");
         }
     }
 

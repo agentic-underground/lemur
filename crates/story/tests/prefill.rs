@@ -79,19 +79,21 @@ fn a_prompt_eight_times_longer_is_read_at_least_half_as_fast_on_the_gpu() {
     if Command::new("nvidia-smi").arg("-L").output().map(|o| !o.status.success()).unwrap_or(true) {
         return println!("SKIPPED — no NVIDIA GPU answered nvidia-smi");
     }
+    let timed = story::quiet("a long prompt's rate");
     let (_, short) = traced_prompt("28", &prompt_of(25), &[], 1, "short");
     let (_, long) = traced_prompt("28", &prompt_of(200), &[], 1, "long");
     let (ns, nl) = (n(&short, "/tokens/prompt"), n(&long, "/tokens/prompt"));
     assert!(nl >= 7.0 * ns, "the long prompt is {nl} tokens, the short {ns}");
     let (rs, rl) = (n(&short, "/tokens/prompt_tokens_per_s"), n(&long, "/tokens/prompt_tokens_per_s"));
     println!("on the gpu: a {ns}-token prompt read at {rs:.1} tok/s, a {nl}-token one at {rl:.1} ({:.2} of the rate)", rl / rs);
-    assert!(rl >= 0.5 * rs, "the {nl}-token prompt read at {rl:.1} tok/s, under half the {ns}-token one's {rs:.1}");
+    assert!(!timed || rl >= 0.5 * rs, "the {nl}-token prompt read at {rl:.1} tok/s, under half the {ns}-token one's {rs:.1}");
 }
 
 /// The long prompt read token by token and in the default chunks, at `--vram vram`: the same answer,
 /// the prompt read at least twice as fast.
 fn sooner(vram: &str, on: &str) {
     let tokens = 256;
+    let timed = story::quiet(&format!("the chunked prompt's rate on {on}"));
     let (one, by_token) = traced(vram, &["--prompt-chunk", "1"], tokens, &format!("by-token-{vram}"));
     let (chunked, by_chunk) = traced(vram, &[], tokens, &format!("chunked-{vram}"));
     let prompt = n(&by_chunk, "/tokens/prompt");
@@ -106,5 +108,5 @@ fn sooner(vram: &str, on: &str) {
         chunked.len()
     );
     // Reading the weights once per chunk instead of once per token: at least twice the rate.
-    assert!(fast >= 2.0 * slow, "the prompt read in chunks at {fast:.1} tok/s, token by token at {slow:.1}");
+    assert!(!timed || fast >= 2.0 * slow, "the prompt read in chunks at {fast:.1} tok/s, token by token at {slow:.1}");
 }

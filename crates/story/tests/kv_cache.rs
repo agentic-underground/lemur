@@ -113,6 +113,7 @@ fn a_person_reads_what_each_token_of_context_costs_and_where() {
     // for the 1036 positions between, give or take the driver's 2 MiB granule on each of the
     // layers' K and V buffers. A cache grown as the context grew read ~0.54 of the arithmetic
     // per token here, and peaked at 1.39-1.46x it.
+    let timed = story::quiet("a long context's decode rate");
     let gpu = traced(&["--vram", "28", "--kv-f32"], 1100, "gpu");
     let vram = n(&gpu, "/vram/growth_per_token_bytes");
     assert!(vram.abs() < 0.1 * per_tok, "VRAM grew {vram} per token while decoding; the cache is reserved up front ({per_tok} per token): {gpu}");
@@ -134,7 +135,7 @@ fn a_person_reads_what_each_token_of_context_costs_and_where() {
     // A long context decodes at the pace of a short one: attention over the cache keeps up.
     let (r_long, r_short) = (n(&gpu, "/tokens/decode_tokens_per_s"), n(&short, "/tokens/decode_tokens_per_s"));
     println!("decode all in VRAM — 64 tokens {r_short:.1} tok/s · 1100 tokens {r_long:.1} tok/s");
-    assert!(r_long >= 0.75 * r_short, "1100 tokens of context decoded at {r_long} tok/s, a short answer at {r_short}");
+    assert!(!timed || r_long >= 0.75 * r_short, "1100 tokens of context decoded at {r_long} tok/s, a short answer at {r_short}");
 
     println!(
         "KV cache per token — arithmetic {:.1} KiB · CPU run, RAM {:.1} KiB · VRAM run, VRAM {:.1} KiB, RAM {:.1} KiB",

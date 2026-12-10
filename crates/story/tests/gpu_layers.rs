@@ -7,13 +7,17 @@ use story::{lemur_bin, model, Run};
 
 const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
-fn traced(extra: &[&str]) -> (serde_json::Value, String) {
+/// A run's trace, its answer, and what it said on stderr with its exit status: the account a story
+/// gives when a number it reads is not there.
+fn traced(extra: &[&str]) -> (serde_json::Value, String, String) {
     let out_file = std::env::temp_dir().join(format!("lemur-gpu-{}-{}.json", std::process::id(), extra.join("_")));
     let _ = std::fs::remove_file(&out_file);
     let out = Run::spawn(
         Command::new(lemur_bin())
             .args(["run", "--model", "qwen3-0.6b", "--max-tokens", "24", "--trace"])
-            .args(["--prompt", "What is the capital of France? Answer in one short sentence."])
+            // An answer that runs all 24 tokens: one short sentence ended at ~7, whose frames a fast
+            // card sent inside one read of the trace, so its decode had no rate to measure.
+            .args(["--prompt", "What is the capital of France? Answer in three full sentences about the city."])
             .args(extra)
             .arg("--trace-out")
             .arg(&out_file),
@@ -25,11 +29,19 @@ fn traced(extra: &[&str]) -> (serde_json::Value, String) {
     assert!(stdout.contains("Paris"), "{extra:?}: the answer did not name Paris:\n{stdout}");
     let v = serde_json::from_slice(&std::fs::read(&out_file).expect("trace file")).expect("json");
     let _ = std::fs::remove_file(&out_file);
-    (v, stdout.into_owned())
+    (v, stdout.into_owned(), format!("exit {:?}\n{stderr}", out.status))
 }
 
 fn n(v: &serde_json::Value, k: &str) -> f64 {
     v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"))
+}
+
+/// A run's decode rate, refused with the run's own account when it is not a rate: a 0 read as a
+/// slow run hides a run that decoded nothing it timed.
+fn decode_rate(v: &serde_json::Value, extra: &str, said: &str) -> f64 {
+    let r = n(v, "/tokens/decode_tokens_per_s");
+    assert!(r > 0.0, "{extra}: the trace holds no decode rate ({r}); its tokens: {}; the run's {said}", v.pointer("/tokens").unwrap_or(&serde_json::Value::Null));
+    r
 }
 
 /// Bytes of the tensors a plan of `layers` GPU layers places in VRAM, read from the file's own table.
@@ -61,11 +73,12 @@ fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
 
-    let (cpu, cpu_text) = traced(&["--vram", "0"]);
+    let timed = story::quiet("VRAM layers against the CPU's rate");
+    let (cpu, cpu_text, cpu_said) = traced(&["--vram", "0"]);
     assert_eq!(n(&cpu, "/vram/peak_process_bytes"), 0.0, "the CPU run held VRAM: {cpu}");
 
-    let (half, half_text) = traced(&["--vram", "14"]);
-    let (all, all_text) = traced(&["--vram", "28"]);
+    let (half, half_text, half_said) = traced(&["--vram", "14"]);
+    let (all, all_text, all_said) = traced(&["--vram", "28"]);
 
     // The CPU path is the reference: a placement moves where the arithmetic runs, not the answer.
     assert_eq!(half_text, cpu_text, "14 layers in VRAM answered differently from the CPU");
@@ -81,13 +94,15 @@ fn a_person_puts_qwen3_layers_in_vram_and_the_driver_agrees() {
     assert!(a > h, "all layers held no more VRAM than half: {a} vs {h}");
 
     // What the move bought, measured from the stream.
-    let (rc, ra) = (n(&cpu, "/tokens/decode_tokens_per_s"), n(&all, "/tokens/decode_tokens_per_s"));
-    println!("decode tok/s — CPU {rc:.1} · 14 layers in VRAM {:.1} · all in VRAM {ra:.1}", n(&half, "/tokens/decode_tokens_per_s"));
+    let rc = decode_rate(&cpu, "--vram 0", &cpu_said);
+    let rh = decode_rate(&half, "--vram 14", &half_said);
+    let ra = decode_rate(&all, "--vram 28", &all_said);
+    println!("decode tok/s — CPU {rc:.1} · 14 layers in VRAM {rh:.1} · all in VRAM {ra:.1}");
     // A VRAM layer runs whole on the device, so the copy tax is gone: the copy-taxed path decoded
     // 55 tok/s, about 1x the CPU's 54-58. On-device against the CPU: 204.0 against 85.2 (2.39x) on
     // the desktop, 173.1 against 82.2 (2.11x) on the server. 1.5x refuses a copy tax on both, with
     // room for the CPU to get faster.
-    assert!(ra >= 1.5 * rc, "all layers in VRAM decoded under 1.5x the CPU, as a copy tax would: {ra} vs {rc}");
+    assert!(!timed || ra >= 1.5 * rc, "all layers in VRAM decoded under 1.5x the CPU, as a copy tax would: {ra} vs {rc}");
 }
 
 fn paragraph(vram: &str) -> String {

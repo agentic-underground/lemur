@@ -38,6 +38,32 @@ pub fn model_lock(file: &str) -> std::fs::File {
     f
 }
 
+/// The 1-minute loadavg under which a rate is worth taking. It is checked once, before timing, and
+/// never waited for: a story runs under the server lock, and a waiter holding it stalls every lane.
+pub const QUIET_LOAD: f64 = 2.0;
+
+/// The 1-minute loadavg now: `LEMUR_LOADAVG` when set, else /proc/loadavg; infinite if unreadable.
+pub fn loadavg() -> f64 {
+    let read = std::env::var("LEMUR_LOADAVG").ok().or_else(|| std::fs::read_to_string("/proc/loadavg").ok());
+    read.and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(f64::INFINITY)
+}
+
+/// The SKIPPED line for a rate `story` will not take at `load`; None when the box is quiet.
+pub fn busy(story: &str, load: f64) -> Option<String> {
+    // An unreadable loadavg is infinite; NaN is not under the bar either.
+    (load.partial_cmp(&QUIET_LOAD) != Some(std::cmp::Ordering::Less)).then(|| format!("SKIPPED — {story}: loadavg {load}, not under {QUIET_LOAD}; no rate taken on a busy box"))
+}
+
+/// Whether `story` may assert a rate: call once BEFORE timing, since its own runs raise the load.
+/// A busy box prints the SKIPPED line and answers false; the story's correctness asserts still run.
+pub fn quiet(story: &str) -> bool {
+    let skip = busy(story, loadavg());
+    if let Some(line) = &skip {
+        println!("{line}");
+    }
+    skip.is_none()
+}
+
 /// A child in its own process group, killed with the group when dropped.
 pub struct Run {
     child: Option<Child>,
@@ -71,5 +97,15 @@ impl Drop for Run {
             // SAFETY: killpg on the group this harness created; failure only means it is gone.
             unsafe { libc::killpg(c.id() as i32, libc::SIGKILL) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_rate_is_not_taken_on_a_busy_box_and_is_on_a_quiet_one() {
+        assert_eq!(super::busy("head", 13.9).as_deref(), Some("SKIPPED — head: loadavg 13.9, not under 2; no rate taken on a busy box"));
+        assert_eq!(super::busy("head", 1.2), None);
+        assert!(super::busy("head", f64::INFINITY).is_some(), "an unreadable loadavg is not a quiet box");
     }
 }

@@ -127,6 +127,7 @@ fn a_person_splits_a_moe_qwen_between_vram_and_ram() {
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
+    let timed = story::quiet("the MoE split's rate");
     let (cpu, cpu_text) = warm(&["--vram", "0"], 32, "cpu");
     let (split, split_text) = warm(&["--vram", "48"], 32, "split");
     assert_eq!(split_text, cpu_text, "the split answered differently from the CPU");
@@ -140,7 +141,7 @@ fn a_person_splits_a_moe_qwen_between_vram_and_ram() {
     let (rc, rs) = (n(&cpu), n(&split));
     println!("MoE split — CPU {rc:.1} tok/s · attention, router and head in VRAM {rs:.1} tok/s · {vram:.0} MiB VRAM");
     // With the AVX2 CPU path, warm: CPU 10.1-10.2 tok/s, split 13.0-13.3 — 1.29-1.30x.
-    assert!(rs >= 1.15 * rc, "the split decoded at {rs} tok/s, the CPU at {rc}");
+    assert!(!timed || rs >= 1.15 * rc, "the split decoded at {rs} tok/s, the CPU at {rc}");
 }
 
 #[test]
@@ -153,6 +154,7 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
+    let timed = story::quiet("the expert cache's rate with counts");
     let _counts = Fresh::new();
     // What a person does: run once, and keep running with the counts left beside the model. One run
     // seeds the counts; each run with counts then reads its own copy of them, so no run is warmed by
@@ -197,7 +199,7 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
     let (rs, rc, rcold) = (median(&splits), median(&caches), median(&colds));
     let copied: Vec<u64> = cold_lines.iter().map(|c| c.copied_mib).collect();
     println!("MoE expert cache, median of 3 alternated — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts and earlier counts {rc:.1} tok/s, {vc:.0} MiB · with no counts {rcold:.1} tok/s, copying in {copied:?} MiB");
-    assert!(rc >= 1.2 * rs, "with earlier counts the expert cache decoded at {rc} tok/s, the split at {rs}");
+    assert!(!timed || rc >= 1.2 * rs, "with earlier counts the expert cache decoded at {rc} tok/s, the split at {rs}");
 }
 
 #[test]
@@ -211,6 +213,7 @@ fn a_cold_expert_cache_pays_off_on_a_slow_link() {
     if !gpu_present {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
+    let timed = story::quiet("a cold expert cache's rate");
     // A first run with an expert budget and no counts copies experts in as tokens choose them. On a
     // PCIe gen-1 link (2 GB/s) the copying cancels the cache: cold over split read 0.83 to 1.05, where
     // gen-4 cards read 1.79. The cache should pay off on its first run as it does on its second.
@@ -226,7 +229,7 @@ fn a_cold_expert_cache_pays_off_on_a_slow_link() {
     };
     let (rs, rc) = (median(&splits), median(&colds));
     println!("MoE cold expert cache, median of 3 alternated — split {rs:.1} tok/s · filling 8 GiB cold {rc:.1} tok/s");
-    assert!(rc >= 1.2 * rs, "a cold expert cache decoded at {rc} tok/s, the split at {rs}");
+    assert!(!timed || rc >= 1.2 * rs, "a cold expert cache decoded at {rc} tok/s, the split at {rs}");
 }
 
 #[test]
@@ -395,6 +398,7 @@ fn a_person_gives_the_30b_a_long_document_and_it_is_read_in_chunks() {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
     let n = |v: &serde_json::Value, k: &str| v.pointer(k).and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("{k} missing in {v}"));
+    let timed = story::quiet("a 16k prompt's rate");
     let (one, one_text) = prompt_run(&prompt_of(40), &["--prompt-chunk", "1"], 32, "by-token");
     let (chunked, chunked_text) = prompt_run(&prompt_of(40), &[], 32, "chunked");
     assert_eq!(chunked_text, one_text, "the chunked prompt's answer differs from the token-by-token one");
@@ -405,7 +409,7 @@ fn a_person_gives_the_30b_a_long_document_and_it_is_read_in_chunks() {
     let first = n(&long, "/timing/first_token_s");
     println!("MoE prompt — {} tokens token by token {slow:.1} tok/s, in chunks {fast:.1} · {tokens} tokens in chunks {rate:.1} tok/s, first token at {first:.1} s", n(&one, "/tokens/prompt"));
     // llama.cpp reads a 16k prompt at ~650 tok/s on this card; a minute to the first token is 270.
-    assert!(rate >= 270.0, "a {tokens}-token prompt read at {rate:.1} tok/s, its first token at {first:.1} s");
+    assert!(!timed || rate >= 270.0, "a {tokens}-token prompt read at {rate:.1} tok/s, its first token at {first:.1} s");
 }
 
 /// INTEGRATION — a person runs the 30B with the experts it uses on the card (20 GiB, about what a
@@ -421,6 +425,7 @@ fn a_person_runs_the_30b_with_its_experts_on_the_card_and_a_long_answer_decodes_
     if !Command::new("nvidia-smi").arg("-L").output().is_ok_and(|o| o.status.success()) {
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
+    let timed = story::quiet("the 30B's decode rate with experts on the card");
     let (_, cpu_text) = warm(&["--vram", "0"], 1024, "fused-cpu");
     let (card, card_text, card_err) = warm_err(&["--vram", "48", "--vram-experts", "20", "--experts-file", "none"], 1024, "fused-card");
     let rate = card.pointer("/tokens/decode_tokens_per_s").and_then(|x| x.as_f64()).unwrap_or_else(|| panic!("no decode rate in {card}"));
@@ -430,7 +435,7 @@ fn a_person_runs_the_30b_with_its_experts_on_the_card_and_a_long_answer_decodes_
     // On an empty card the same placement reads 73.6-78.2 tok/s run to run, clocks pinned and the
     // card under 50 C, so the spread is not the card's state. 70 sits under the slowest run; one
     // launch per expert, the way this decoded before, reads ~60.
-    assert!(rate >= 70.0, "decoded at {rate:.1} tok/s with 20 GiB of experts on the card");
+    assert!(!timed || rate >= 70.0, "decoded at {rate:.1} tok/s with 20 GiB of experts on the card");
 }
 
 /// INTEGRATION — a person pins more experts than the card has room for, and the answer still
@@ -531,6 +536,7 @@ fn a_person_sends_the_30b_a_short_prompt_and_it_is_read_faster_than_llama_cpp() 
     let counts = std::env::temp_dir().join(format!("lemur-moe-race-{}.experts.json", std::process::id()));
     let counts_s = counts.to_str().expect("a UTF-8 temp path").to_owned();
     let _ = std::fs::remove_file(&counts);
+    let timed = story::quiet("the 30B's short prompt race");
     let (cold, _) = plain_prompt_read(&prompt_of(11), "none", 1, "race-cold");
     let other: String = (200..360).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect();
     plain_prompt_read(&other, &counts_s, 32, "race-first");
@@ -547,7 +553,7 @@ fn a_person_sends_the_30b_a_short_prompt_and_it_is_read_faster_than_llama_cpp() 
     sorted.sort_by(f64::total_cmp);
     println!("30B, no placement flags, a {prompt}-token prompt: {:.1} tok/s warm (median of {rates:.1?}), {cold_rate:.1} cold", sorted[1]);
     assert!((225..=250).contains(&prompt), "the prompt is {prompt} tokens, not ~240");
-    assert!(sorted[1] >= 153.5, "a {prompt}-token prompt was read at a median {:.1} tok/s warm ({rates:.1?}); cold {cold_rate:.1}", sorted[1]);
+    assert!(!timed || sorted[1] >= 153.5, "a {prompt}-token prompt was read at a median {:.1} tok/s warm ({rates:.1?}); cold {cold_rate:.1}", sorted[1]);
 }
 
 /// A run of `prompt` at the placement a plain run fits, keeping the experts' counts in `counts` (or

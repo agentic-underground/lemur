@@ -65,22 +65,25 @@ fn on_a_card() -> Option<std::fs::File> {
 #[test]
 fn a_person_sends_the_small_model_a_page_and_it_is_read_at_8k_tokens_a_second() {
     let Some(_file) = on_a_card() else { return };
+    let timed = story::quiet("a page's rate on the card");
     let (prompt, rate, rates) = page_read(23, 500..=530);
     // Quiet on the test card, the tiled GEMM read 10,073 / 10,398 / 8,080 tok/s here and the old path
     // 4,395, so 8,000 sits under every reading and stays red on the old path.
-    assert!(rate >= 8_000.0, "a {prompt}-token page was read at a median {rate:.0} tok/s on the card ({rates:.0?})");
+    assert!(!timed || rate >= 8_000.0, "a {prompt}-token page was read at a median {rate:.0} tok/s on the card ({rates:.0?})");
 }
 
 #[test]
 fn a_person_sends_the_small_model_a_short_prompt_and_it_is_read_faster_than_llama_cpp() {
     let Some(_file) = on_a_card() else { return };
+    let timed = story::quiet("the short prompt race against llama.cpp");
     let (prompt, rate, rates) = page_read(12, 255..=280);
-    assert!(rate >= 20_125.0, "a {prompt}-token prompt was read at a median {rate:.0} tok/s on the card ({rates:.0?})");
+    assert!(!timed || rate >= 20_125.0, "a {prompt}-token prompt was read at a median {rate:.0} tok/s on the card ({rates:.0?})");
 }
 
 #[test]
 fn a_person_sends_the_small_model_a_page_and_it_is_read_faster_than_llama_cpp() {
     let Some(_file) = on_a_card() else { return };
+    let timed = story::quiet("the page race against llama.cpp");
     let (prompt, rate, rates) = page_read(24, 520..=545);
-    assert!(rate >= 25_369.0, "a {prompt}-token page was read at a median {rate:.0} tok/s on the card ({rates:.0?})");
+    assert!(!timed || rate >= 25_369.0, "a {prompt}-token page was read at a median {rate:.0} tok/s on the card ({rates:.0?})");
 }

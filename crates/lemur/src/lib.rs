@@ -7,11 +7,18 @@ pub mod gguf;
 pub mod gpu;
 pub mod attn8;
 pub mod head_sketch;
+pub mod layer_drop;
+pub mod lda;
 pub mod prefault;
+pub mod reap;
+pub mod teal;
+pub mod q4;
+pub mod q4h;
 pub mod quant;
 pub mod qwen3;
 pub mod threads;
 pub mod tokenizer;
+pub mod warp_pack;
 
 use memmap2::Mmap;
 use std::os::fd::AsRawFd;
@@ -44,6 +51,10 @@ pub struct Model {
     prompt_chunk: usize,
     /// The dense matrices packed for the CPU's 8-bit prompt, once a run reads its prompt there.
     packs: std::sync::OnceLock<Option<qwen3::CpuPacks>>,
+    /// Greedy generation drafts by prompt lookup and verifies on the card (`set_speculate`); off.
+    speculate: bool,
+    /// A smaller model drafting for this one (`set_draft`), in place of prompt lookup.
+    draft: Option<Box<Model>>,
 }
 
 /// How many prompt tokens a run reads at once unless told otherwise.
@@ -90,7 +101,22 @@ impl Model {
             kv: qwen3::KvType::default(),
             prompt_chunk: DEFAULT_PROMPT_CHUNK as usize,
             packs: std::sync::OnceLock::new(),
+            speculate: false,
+            draft: None,
         })
+    }
+
+    /// Draft greedy generation with `draft`, a smaller model with the same vocabulary, wholly in VRAM,
+    /// in place of prompt lookup: it proposes the tokens it would pick and this model keeps those it
+    /// would pick too. The text is the same; whether it is faster depends on how often they agree.
+    pub fn set_draft(&mut self, mut draft: Model) -> Result<(), String> {
+        if draft.net.cfg.vocab != self.net.cfg.vocab {
+            return Err(format!("the draft model has {} tokens and this one {}: a draft must share the vocabulary", draft.net.cfg.vocab, self.net.cfg.vocab));
+        }
+        let layers = draft.net.cfg.n_layer;
+        draft.place_in_vram(layers, true)?;
+        self.draft = Some(Box::new(draft));
+        Ok(())
     }
 
     /// With every layer on the CPU, pack a dense model's Q8_0 matrices eight rows at a time
@@ -195,6 +221,30 @@ impl Model {
         self.experts_file = file;
     }
 
+    /// What identifies this model's weights to a `.warp` sidecar ([`warp_pack::Fingerprint`]).
+    pub fn fingerprint(&self) -> warp_pack::Fingerprint {
+        warp_pack::Fingerprint::of(&self.map, &self.gguf)
+    }
+
+    /// This model's `.warp` sidecar beside it, mapped: None where there is none; an error naming the
+    /// reason where there is one this model cannot use (packed from other weights, another format
+    /// version, cut short). A gear that needs a section the sidecar lacks says so and is skipped.
+    pub fn warp_sidecar(&self) -> Result<Option<warp_pack::Sidecar>, String> {
+        let p = warp_pack::path_for(&self.path);
+        if !p.exists() {
+            return Ok(None);
+        }
+        warp_pack::Sidecar::open(&p, self.fingerprint()).map(Some)
+    }
+
+    /// Write this model's `.warp` sidecar to `out` (default: beside the model): every section a
+    /// [`warp_pack::PRODUCERS`] entry makes for this model, each skipped one with its reason. Nothing
+    /// is written where no producer applies, and the report says so.
+    pub fn warp_pack(&self, out: Option<&Path>, inputs: &warp_pack::Inputs) -> Result<warp_pack::Report, String> {
+        let out = out.map_or_else(|| warp_pack::path_for(&self.path), Path::to_path_buf);
+        warp_pack::pack(self, &out, inputs)
+    }
+
     /// Pin every expert split in RAM at load, so a prompt's copies are DMA alone: a first token
     /// sooner from ready, for ~29 GiB of RAM on the 30B that cannot be swapped and seconds of load
     /// before ready. For a process that loads once and reads many prompts. Before `cache_experts_in_vram`.
@@ -292,13 +342,22 @@ impl Model {
         self.kv = kv;
     }
 
+    /// Whether greedy generation speculates: with the whole model on a card, each step drafts the
+    /// tokens that followed the context's last n-gram where it occurred before, and verifies them in
+    /// one pass. Off by default: the verify's rows can pick a different token than one token at a
+    /// time does, so it CAN CHANGE THE TEXT (the CLI turns it on only under --warp-speed).
+    pub fn set_speculate(&mut self, on: bool) {
+        self.speculate = on;
+    }
+
     /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
     /// call after placing the model. True when it took: on the card, any model wholly in VRAM on a
     /// card with int8 tensor cores; with no card, where every layer runs on the CPU (`warp_level`).
     /// A level not built is an error. The CPU's part
     /// (`qwen3::set_cpu_warp`, process-wide) follows `cpu_side`: with a card, the level only when the
     /// card took it; with none, from level 1 the prompt's warp softmax and from level 2 its G10 rows (one scale a weight row and one
-    /// a token), made by `pack_for_cpu`, so call this before it. On the card level 2 is level 1.
+    /// a token), made by `pack_for_cpu`, so call this before it. On the card level 2 is level 1, and level 3 adds int8 attention scores
+    /// where the prompt attends on tensor cores (an f16 cache, heads of 128: `gpu::Gpu::warp`).
     pub fn warp(&mut self, level: u8) -> Result<bool, String> {
         if level == 0 || level > WARP_BUILT {
             return Err(format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}"));
@@ -359,21 +418,33 @@ impl Model {
     /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted. With
     /// `ignore_eos`, an end-of-turn token is fed back like any other, so exactly `max_new` come out.
     pub fn generate(&self, prompt_ids: &[u32], max_new: usize, ignore_eos: bool, mut emit: impl FnMut(&str)) -> Result<usize, String> {
-        let (mut s, mut next, packs) = self.read_prompt(prompt_ids, prompt_ids.len() + max_new, None)?;
+        let (mut s, next, packs) = self.read_prompt(prompt_ids, prompt_ids.len() + max_new, None)?;
+        if max_new == 0 {
+            return Ok(0);
+        }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
-        while n < max_new {
-            if !ignore_eos && self.tok.eos.contains(&next) {
-                break;
+        let mut history = prompt_ids.to_vec();
+        let mut by_model = match &self.draft {
+            Some(d) => Some(qwen3::ModelDrafter::new(&d.net, &d.map, d.gpu.as_ref(), prompt_ids.len() + max_new, d.kv)?),
+            None => None,
+        };
+        let mut by_lookup = |h: &[u32], max: usize| Ok(qwen3::lookup_draft(h, max));
+        let mut by_draft = |h: &[u32], max: usize| by_model.as_mut().map_or(Ok(Vec::new()), |m| m.draft(h, max));
+        let drafter: Option<&mut qwen3::Drafter> = match (self.speculate && self.ssd_ranges.is_empty(), self.draft.is_some()) {
+            (false, _) => None,
+            (true, true) => Some(&mut by_draft),
+            (true, false) => Some(&mut by_lookup),
+        };
+        self.net.decode_greedy(&self.map, self.gpu.as_ref(), &mut s, &mut history, next, packs, drafter, |t| {
+            if !ignore_eos && self.tok.eos.contains(&t) {
+                return false;
             }
-            emit(&text.push(&self.tok.token_bytes(next)));
+            emit(&text.push(&self.tok.token_bytes(t)));
             n += 1;
-            if n == max_new {
-                break;
-            }
-            next = self.net.next_token_packed(&self.map, self.gpu.as_ref(), &mut s, next, packs)?;
             self.release_ssd_layers();
-        }
+            n < max_new
+        })?;
         Ok(n)
     }
 
