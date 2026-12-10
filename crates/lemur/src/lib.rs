@@ -315,36 +315,7 @@ impl Model {
     /// while a UTF-8 character is incomplete); the end-of-turn token is not emitted. With
     /// `ignore_eos`, an end-of-turn token is fed back like any other, so exactly `max_new` come out.
     pub fn generate(&self, prompt_ids: &[u32], max_new: usize, ignore_eos: bool, mut emit: impl FnMut(&str)) -> Result<usize, String> {
-        let mut s = self.net.session(prompt_ids.len() + max_new, self.kv);
-        threads::use_team(self.gpu.is_none());
-        if let Some(g) = &self.gpu {
-            g.begin_kv(prompt_ids.len() + max_new, self.kv == qwen3::KvType::F16)?;
-        }
-        let mut next = 0;
-        let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
-        if cpu_only {
-            self.pack_for_cpu();
-        }
-        // Decode reads the packed matrices from their packing, as the prompt does.
-        let packs = self.packs.get().and_then(Option::as_ref).filter(|_| cpu_only);
-        if cpu_only && !prompt_ids.is_empty() {
-            // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
-            let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.prompt_chunk, packs)?;
-            next = qwen3::argmax_on(&logits, threads::active_team());
-        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
-            // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
-            g.prompt_begins(prompt_ids.len());
-            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk(prompt_ids.len()))?;
-        } else {
-            for &t in prompt_ids {
-                next = self.net.next_token(&self.map, self.gpu.as_ref(), &mut s, t)?;
-                self.release_ssd_layers();
-            }
-        }
-        // Every prompt path joins here: from this point a long prompt's expert counts are discounted.
-        if let Some(g) = &self.gpu {
-            g.prompt_done(prompt_ids.len());
-        }
+        let (mut s, mut next, packs) = self.read_prompt(prompt_ids, prompt_ids.len() + max_new, None)?;
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
         while n < max_new {
@@ -361,6 +332,86 @@ impl Model {
         }
         Ok(n)
     }
+
+    /// Teacher-forced: how likely the model finds `text` after `prompt_ids`, one entry per token of
+    /// `text`. The prompt is read as `generate` reads it and the text fed one token at a time as
+    /// `generate` feeds its own answer, so where `text` is the greedy answer every `argmax` is its
+    /// token. The first token is scored after the prompt, so the prompt may not be empty.
+    pub fn score(&self, prompt_ids: &[u32], text: &[u32]) -> Result<Vec<Scored>, String> {
+        if prompt_ids.is_empty() {
+            return Err("score needs a prompt: the text's first token is scored after it".into());
+        }
+        let mut logits = Vec::new();
+        let (mut s, mut next, packs) = self.read_prompt(prompt_ids, prompt_ids.len() + text.len(), Some(&mut logits))?;
+        let mut out = Vec::with_capacity(text.len());
+        for (i, &t) in text.iter().enumerate() {
+            out.push(Scored { token: t, logprob: log_softmax_at(&logits, t as usize), argmax: next });
+            if i + 1 < text.len() {
+                next = self.net.next_token_logits(&self.map, self.gpu.as_ref(), &mut s, t, packs, Some(&mut logits))?;
+                self.release_ssd_layers();
+            }
+        }
+        Ok(out)
+    }
+
+    /// A fresh session for `positions`, the prompt read by the path its placement takes: the session,
+    /// the greedy next token, and the packs decode reads. With `want`, the logits that token was
+    /// picked from.
+    fn read_prompt(&self, prompt_ids: &[u32], positions: usize, mut want: Option<&mut Vec<f32>>) -> Result<(qwen3::Session, u32, Option<&qwen3::CpuPacks>), String> {
+        let mut s = self.net.session(positions, self.kv);
+        threads::use_team(self.gpu.is_none());
+        if let Some(g) = &self.gpu {
+            g.begin_kv(positions, self.kv == qwen3::KvType::F16)?;
+        }
+        let mut next = 0;
+        let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
+        if cpu_only {
+            self.pack_for_cpu();
+        }
+        // Decode reads the packed matrices from their packing, as the prompt does.
+        let packs = self.packs.get().and_then(Option::as_ref).filter(|_| cpu_only);
+        if cpu_only && !prompt_ids.is_empty() {
+            // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
+            let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.prompt_chunk, packs)?;
+            next = qwen3::argmax_on(&logits, threads::active_team());
+            if let Some(w) = want.as_deref_mut() {
+                *w = logits;
+            }
+        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.prompt_chunk > 1) {
+            // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
+            g.prompt_begins(prompt_ids.len());
+            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk(prompt_ids.len()))?;
+            if let Some(w) = want.as_deref_mut() {
+                *w = g.logits()?.ok_or("the card read the prompt without its head")?;
+            }
+        } else {
+            for &t in prompt_ids {
+                next = self.net.next_token_logits(&self.map, self.gpu.as_ref(), &mut s, t, None, want.as_deref_mut())?;
+                self.release_ssd_layers();
+            }
+        }
+        // Every prompt path joins here: from this point a long prompt's expert counts are discounted.
+        if let Some(g) = &self.gpu {
+            g.prompt_done(prompt_ids.len());
+        }
+        Ok((s, next, packs))
+    }
+}
+
+/// One position of a scored text: the token that came, its natural-log probability under the
+/// model, and the token greedy decoding would have picked there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scored {
+    pub token: u32,
+    pub logprob: f64,
+    pub argmax: u32,
+}
+
+/// `ln softmax(logits)[i]`, summed in f64 from the largest logit down so no term overflows.
+fn log_softmax_at(logits: &[f32], i: usize) -> f64 {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let sum: f64 = logits.iter().map(|&l| (l as f64 - max).exp()).sum();
+    logits[i] as f64 - max - sum.ln()
 }
 
 /// The flat use counts from an experts file: `uses` is one array of counts per layer.

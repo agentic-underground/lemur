@@ -388,6 +388,12 @@ impl Qwen3 {
     /// `next_token`, reading the matrices in `packs` from their packing rather than the file's rows:
     /// the same bits, and those rows are never read.
     pub fn next_token_packed(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32, packs: Option<&CpuPacks>) -> Result<u32, String> {
+        self.next_token_logits(file, gpu, s, token, packs, None)
+    }
+
+    /// `next_token_packed`, and with `want`, the logits its argmax read written into it: downloaded
+    /// from the card when the head runs there, else the CPU's own.
+    pub fn next_token_logits(&self, file: &[u8], gpu: Option<&Gpu>, s: &mut Session, token: u32, packs: Option<&CpuPacks>, want: Option<&mut Vec<f32>>) -> Result<u32, String> {
         let mvg = |jobs: &mut [(Mat, &[f32], &mut [f32])]| matvec_group_packed_on(file, jobs, packs, crate::threads::active_team());
         let mv = |m: Mat, x: &[f32], out: &mut [f32]| -> Result<(), String> {
             mvg(&mut [(m, x, out)]);
@@ -415,6 +421,9 @@ impl Qwen3 {
         if let Some(g) = gpu.filter(|_| on_gpu > 0) {
             if let Some(next) = g.forward(&mut x, pos, self, file)? {
                 s.pos += 1;
+                if let Some(w) = want {
+                    *w = g.logits()?.ok_or("the card picked a token without its head")?;
+                }
                 return Ok(next);
             }
         }
@@ -461,13 +470,20 @@ impl Qwen3 {
                 }
             }
         }
-        if let Some(next) = gpu.map(|g| g.head_next(&x)).transpose()?.flatten() {
+        if let Some((g, next)) = gpu.map(|g| g.head_next(&x).map(|n| n.map(|n| (g, n)))).transpose()?.flatten() {
             s.pos += 1;
+            if let Some(w) = want {
+                *w = g.logits()?.ok_or("the card picked a token without its head")?;
+            }
             return Ok(next);
         }
         let logits = self.head_logits(file, &x);
         s.pos += 1;
-        Ok(argmax_on(&logits, crate::threads::active_team()))
+        let next = argmax_on(&logits, crate::threads::active_team());
+        if let Some(w) = want {
+            *w = logits;
+        }
+        Ok(next)
     }
 
     /// The logits of the hidden state `x` that leaves the last layer.
@@ -1270,18 +1286,25 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
             },
         ),
     };
-    {
-        let sc = Shared(sc.as_mut_ptr());
-        let k = ScoreArgs { kf, kvd, hd, grp, scale };
-        run_on(team, tasks.len(), &|t| {
-            let (i0, kvh, span) = tasks[t];
+    // A chunk of FUSE_QUERIES queries or more runs as one region: each weighted-sum task (below)
+    // first scores its own queries, span after span, into their own rows, so each row is scored,
+    // softmaxed and summed while it is in cache, with no region's wait between. The same calls on the
+    // same rows, so the same bits. A shorter chunk keeps a region of its own for the scores, whose
+    // spans of keys give its few queries enough tasks.
+    let fused = b >= FUSE_QUERIES;
+    let scs = Shared(sc.as_mut_ptr());
+    let k = ScoreArgs { kf, kvd, hd, grp, scale };
+    // Queries qa..qb's scores for key/value head kvh's heads at span `span`, into their rows.
+    let score = |qa: usize, qb: usize, kvh: usize, span: usize| {
+        let sc = &scs;
+        {
             if let Some((kh, _)) = in_place {
                 // Tiles of SCORE_ROWS (query, head) rows, so each key is loaded and widened once
                 // for all of them.
                 let (kh, lo) = (&kh[..total.div_ceil(STEPS) * kvd * STEPS], span * SCORE_SPAN);
                 let mut tile = [ScoreRow { qh: &[], h: 0, row0: 0, n: 0, hi: 0 }; SCORE_ROWS];
                 let mut m = 0;
-                for i in i0..(i0 + SCORE_QUERIES).min(b) {
+                for i in qa..qb {
                     let n = n(i);
                     if lo >= n {
                         continue;
@@ -1290,54 +1313,67 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
                         tile[m] = ScoreRow { qh: &q[i * qd + h * hd..i * qd + (h + 1) * hd], h, row0: off[i], n, hi: ((span + 1) * SCORE_SPAN).min(n) };
                         m += 1;
                         if m == SCORE_ROWS {
-                            score_rows_f16(kh, &k, &sc, kvh, lo, &tile);
+                            score_rows_f16(kh, &k, sc, kvh, lo, &tile);
                             m = 0;
                         }
                     }
                 }
-                score_rows_f16(kh, &k, &sc, kvh, lo, &tile[..m]);
+                score_rows_f16(kh, &k, sc, kvh, lo, &tile[..m]);
                 return;
             }
-            for i in i0..(i0 + SCORE_QUERIES).min(b) {
+            for i in qa..qb {
                 let (n, qi) = (n(i), &q[i * qd..(i + 1) * qd]);
                 if span * SCORE_SPAN >= n {
                     continue;
                 }
-                // Task (i0, kvh, span) alone writes its queries' heads kvh*grp.. at its span: rows of n from off[i].
-                let rows = Rows8 { dst: &sc, row0: off[i], n };
+                // The caller alone writes queries qa..qb's heads kvh*grp.. at this span: rows of n from off[i].
+                let rows = Rows8 { dst: sc, row0: off[i], n };
                 let (lo, hi) = (span * SCORE_SPAN, ((span + 1) * SCORE_SPAN).min(n));
                 score_span(&k, qi, kvh, lo, hi, &rows);
             }
+        }
+    };
+    if !fused {
+        run_on(team, tasks.len(), &|t| {
+            let (i0, kvh, span) = tasks[t];
+            score(i0, (i0 + SCORE_QUERIES).min(b), kvh, span);
         });
     }
-    // Softmax: one task per (query, head) row.
-    {
-        let rows = Shared(sc.as_mut_ptr());
-        run_on(team, b * nh, &|t| {
-            let (i, h) = (t / nh, t % nh);
-            // SAFETY: row (i, h) is this task's alone, inside `sc`.
-            softmax(unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) });
-        });
-    }
-    // Weighted sums: one task per (run of SUM_QUERIES queries, key/value head), the queries one
-    // after another so the head's values are read from memory once for the run; each query's sums
-    // are `attention`'s `vsum`.
+    // Softmax and weighted sums: one task per (run of SUM_QUERIES queries, key/value head), the
+    // queries one after another so the head's values are read from memory once for the run; each
+    // query's sums are `attention`'s `vsum`. A (query, head) row of scores belongs to one task, which
+    // takes its softmax just before summing with it, while it is in cache: the same softmax of the
+    // same row, so the same bits as a region of its own, without that region's wait and its pass
+    // over every score.
+    let rows = Shared(sc.as_mut_ptr());
+    // Query i's head h's row of n(i) scores, its softmax taken; this task's alone (see above).
+    let row = |i: usize, h: usize| -> &[f32] {
+        // SAFETY: row (i, h) lies inside `sc`, and only the task holding query i and head h's
+        // key/value head touches it, here, once.
+        let r = unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) };
+        softmax(r);
+        r
+    };
     let out = Shared(att.as_mut_ptr());
     let runs = b.div_ceil(SUM_QUERIES);
     run_on(team, runs * nkv, &|t| {
         let (r, kvh) = (t / nkv, t % nkv);
         let run = r * SUM_QUERIES..(r * SUM_QUERIES + SUM_QUERIES).min(b);
+        if fused {
+            for span in 0..n(run.end - 1).div_ceil(SCORE_SPAN) {
+                score(run.start, run.end, kvh, span);
+            }
+        }
         if let Some((_, vh)) = in_place {
             // Tiles of SUM_ROWS (query, head) rows, so each value is loaded and widened once for
             // all of them; the rows come in order of their query, so of how many positions they sum.
             let vh = &vh[kvh * cap * hd..(kvh * cap + n(run.end - 1)) * hd];
             let mut tile = Vec::with_capacity(SUM_ROWS);
             for i in run {
-                let n = n(i);
                 for h in kvh * grp..(kvh + 1) * grp {
                     // SAFETY: query i's head h is this task's alone, inside `att`.
                     let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + h * hd), hd) };
-                    tile.push(SumRow { w: &sc[off[i] + h * n..off[i] + (h + 1) * n], o });
+                    tile.push(SumRow { w: row(i, h), o });
                     if tile.len() == SUM_ROWS {
                         sum_rows_f16(vh, hd, std::mem::replace(&mut tile, Vec::with_capacity(SUM_ROWS)));
                     }
@@ -1347,10 +1383,14 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
             return;
         }
         for i in run {
-            let (n, si) = (n(i), &sc[off[i]..off[i + 1]]);
-            // SAFETY: query i's heads kvh*grp.. are this task's alone, inside `att`.
+            let n = n(i);
+            for h in kvh * grp..(kvh + 1) * grp {
+                row(i, h);
+            }
+            // SAFETY: query i's heads kvh*grp.. are this task's alone, inside `att`; their score
+            // rows, just softmaxed above, are consecutive in `sc` and this task's alone.
             let o = unsafe { std::slice::from_raw_parts_mut(out.at(i * qd + kvh * grp * hd), grp * hd) };
-            let si = &si[kvh * grp * n..(kvh + 1) * grp * n];
+            let si = unsafe { std::slice::from_raw_parts(rows.at(off[i] + kvh * grp * n), grp * n) };
             weighted_sums(o, si, &vf[kvh][..n * hd], n, hd);
         }
     });
@@ -1750,6 +1790,9 @@ unsafe fn sum_tile_regs<const R: usize, const V: usize>(vh: &[f16], hd: usize, e
 
 /// Positions per score task.
 const SCORE_SPAN: usize = 64;
+/// Queries in a chunk from which `attention_chunk` scores inside its weighted-sum tasks, one region:
+/// (FUSE_QUERIES / SUM_QUERIES) x the key/value heads is tasks enough for the pool.
+const FUSE_QUERIES: usize = 32;
 /// Blocks of keys a score step takes at once: that many independent sums in flight.
 const SCORE_BLOCKS: usize = 4;
 /// Queries per score task, which read the same keys.
@@ -1886,9 +1929,15 @@ const EXP2F_T: [u64; 32] = [
 /// shows: without it, 2 of the 2,241,855,488 floats from -112 to 96 differ from glibc 2.39's expf
 /// by an ulp (-63.09946 and 32.564632); with it none do, whatever bits 0-3 are (the ignored test
 /// `expf_contraction`, on a 6P+4E desktop, 2026-12-10). So all five are fused, the fewest steps.
-/// UNVERIFIED on another glibc: the server's 2.41 has not been run through `expf_contraction` yet.
+/// The same on the server's glibc 2.41 (Debian 2.41-12+deb13u4, main 4dd60d7, 2026-12-10): masks
+/// 16-31, 31 among them, 0 mismatches over all 2,241,855,488 floats; masks 0-15 the same two.
 #[cfg(target_arch = "x86_64")]
 const EXPF_CONTRACT: u8 = 31;
+
+// Strict's exp must fuse bit 4: a mask without it (0-15) is an ulp off glibc's expf at two floats,
+// on both glibcs measured. A build that picks one fails here.
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(EXPF_CONTRACT & 16 != 0 && EXPF_CONTRACT < 32, "strict's expf mask must fuse bit 4 (r = InvLn2N x - kd): masks 0-15 differ from glibc's expf");
 
 /// `exp_less` eight lanes at a time, each lane glibc's expf (e_expf.c) step for step in double:
 /// z = x 32/ln2, k = z rounded by adding 1.5 * 2^52, r = z - k, s = 2^(k/32) from the table,

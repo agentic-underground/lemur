@@ -71,6 +71,19 @@ enum Cmd {
     Run(RunArgs),
     /// Measure placements of a model on this machine and save the fastest that fits.
     Tune(TuneArgs),
+    /// How likely a model finds a text after a prompt, token by token: one JSON object on stdout,
+    /// each position's token, log-probability and greedy pick, and the text's perplexity.
+    Score(ScoreArgs),
+}
+
+#[derive(clap::Args)]
+struct ScoreArgs {
+    #[command(flatten)]
+    run: RunArgs,
+    /// The text to score: it follows the prompt (in the chat template unless --raw) the way an
+    /// answer does, fed one token at a time as decoding feeds its own. Stands in for --max-tokens.
+    #[arg(long, value_name = "PATH")]
+    text_file: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -199,43 +212,10 @@ fn main() -> ExitCode {
     let cli = parse_cli(std::env::args()).unwrap_or_else(|e| e.exit());
     match cli.cmd {
         Cmd::Run(mut args) => {
-            if let Some(f) = &args.prompt_file {
-                match std::fs::read_to_string(f) {
-                    Ok(t) => args.prompt = Some(t),
-                    Err(e) => {
-                        eprintln!("lemur: --prompt-file {}: {e}", f.display());
-                        return ExitCode::from(EXIT_RUN_FAILED);
-                    }
-                }
-            }
-            let chosen = match chosen_placement(&args) {
+            let (place, from, opened) = match prepare(&mut args, |_| None) {
                 Ok(p) => p,
-                Err(e) => {
-                    eprintln!("lemur: {e}");
-                    return ExitCode::from(EXIT_BAD_PLACEMENT);
-                }
+                Err(code) => return code,
             };
-            // A placement measured at its own pool size runs at it, unless the person set one. Set
-            // before the model first opens, which is when the pool is sized; nothing else runs yet.
-            if let Some((p, _)) = &chosen {
-                if p.threads > 0 && std::env::var_os("RAYON_NUM_THREADS").is_none() {
-                    std::env::set_var("RAYON_NUM_THREADS", p.threads.to_string());
-                }
-            }
-            // Opened once for everything the run decides before it starts: the context check, the
-            // fit and the witness each read it, and each open costs ~0.1 s on a 30B.
-            // At the run's prompt chunk, so the fit sizes the prompt buffers the run will read in.
-            let opened = resolve(&args.model).ok().and_then(|p| lemur::Model::open(&p).ok()).map(|mut m| {
-                m.set_prompt_chunk(args.prompt_chunk as usize);
-                m
-            });
-            // Before anything runs, and before the witness: a refusal is one line on either path.
-            if let Err(e) = fits_context(&args, opened.as_ref()) {
-                eprintln!("lemur: {e}");
-                return ExitCode::from(EXIT_TOO_LONG);
-            }
-            // Neither flags nor a placement file: what fits the card now, else CPU only.
-            let (place, from) = chosen.unwrap_or_else(|| (opened.as_ref().and_then(|m| fitted(&args, m)).unwrap_or(CPU_ONLY), None));
             if args.trace {
                 // A flag that changes what runs makes it another placement than the file's row.
                 let learns = from.filter(|_| args.vram_experts.is_none() && !args.vram_head && !args.kv_f32 && args.warp_speed.is_none());
@@ -245,11 +225,77 @@ fn main() -> ExitCode {
                 run(&args, place)
             }
         }
+        Cmd::Score(mut args) => {
+            if args.run.trace {
+                eprintln!("lemur: score does not take --trace: it measures the text, not the run");
+                return ExitCode::from(EXIT_BAD_PLACEMENT);
+            }
+            let text = match std::fs::read_to_string(&args.text_file) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("lemur: --text-file {}: {e}", args.text_file.display());
+                    return ExitCode::from(EXIT_RUN_FAILED);
+                }
+            };
+            let (place, _, opened) = match prepare(&mut args.run, |m| Some(m.tok.encode(&text).len())) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
+            drop(opened);
+            score(&args.run, place, &text)
+        }
         Cmd::Tune(args) => tune_cmd(&args),
     }
 }
 
 const CPU_ONLY: tune::Placement = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
+
+/// What `run` and `score` decide before the model is placed: the prompt file read, the placement
+/// chosen, the context checked. `answer` is how many tokens follow the prompt, read from the opened
+/// model, in place of --max-tokens; None keeps the flag's. Err is the exit code, its line printed.
+fn prepare(args: &mut RunArgs, answer: impl FnOnce(&lemur::Model) -> Option<usize>) -> Result<(tune::Placement, Option<PathBuf>, Option<lemur::Model>), ExitCode> {
+    if let Some(f) = &args.prompt_file {
+        match std::fs::read_to_string(f) {
+            Ok(t) => args.prompt = Some(t),
+            Err(e) => {
+                eprintln!("lemur: --prompt-file {}: {e}", f.display());
+                return Err(ExitCode::from(EXIT_RUN_FAILED));
+            }
+        }
+    }
+    let chosen = match chosen_placement(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
+        }
+    };
+    // A placement measured at its own pool size runs at it, unless the person set one. Set
+    // before the model first opens, which is when the pool is sized; nothing else runs yet.
+    if let Some((p, _)) = &chosen {
+        if p.threads > 0 && std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            std::env::set_var("RAYON_NUM_THREADS", p.threads.to_string());
+        }
+    }
+    // Opened once for everything the run decides before it starts: the context check, the
+    // fit and the witness each read it, and each open costs ~0.1 s on a 30B.
+    // At the run's prompt chunk, so the fit sizes the prompt buffers the run will read in.
+    let opened = resolve(&args.model).ok().and_then(|p| lemur::Model::open(&p).ok()).map(|mut m| {
+        m.set_prompt_chunk(args.prompt_chunk as usize);
+        m
+    });
+    if let Some(n) = opened.as_ref().and_then(answer) {
+        args.max_tokens = n;
+    }
+    // Before anything runs, and before the witness: a refusal is one line on either path.
+    if let Err(e) = fits_context(args, opened.as_ref()) {
+        eprintln!("lemur: {e}");
+        return Err(ExitCode::from(EXIT_TOO_LONG));
+    }
+    // Neither flags nor a placement file: what fits the card now, else CPU only.
+    let (place, from) = chosen.unwrap_or_else(|| (opened.as_ref().and_then(|m| fitted(args, m)).unwrap_or(CPU_ONLY), None));
+    Ok((place, from, opened))
+}
 
 /// The placement a person chose, and the placement file it came from: the run's flags; else the
 /// placement file named, or the one beside the model. None when neither says, and the run fits the
@@ -507,56 +553,11 @@ fn fits_context(a: &RunArgs, m: Option<&lemur::Model>) -> Result<(), String> {
 }
 
 fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
-    let path = match resolve(&a.model) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("lemur: {e}");
-            return ExitCode::from(EXIT_NO_MODEL);
-        }
-    };
-    let mut model = match lemur::Model::open(&path) {
+    let model = match placed(a, place) {
         Ok(m) => m,
-        Err(e) => {
-            eprintln!("lemur: {e}");
-            return ExitCode::from(EXIT_BAD_MODEL);
-        }
+        Err(code) => return code,
     };
-    if let Err(e) = model.place_on_ssd(place.ssd) {
-        eprintln!("lemur: {e}");
-        return ExitCode::from(EXIT_BAD_PLACEMENT);
-    }
-    // Past the native context, YaRN: on before placement, so the card computes the same rope.
-    model.reach(a.ctx.unwrap_or_else(|| prompt_ids(&model, a).len() + a.max_tokens));
-    if let Err(e) = model.place_in_vram(place.vram, a.vram_head) {
-        eprintln!("lemur: {e}");
-        return ExitCode::from(EXIT_NO_VRAM);
-    }
-    if a.kv_f32 {
-        model.set_kv(lemur::qwen3::KvType::F32);
-    }
-    if let Some(WarpSpeed(level)) = a.warp_speed {
-        match model.warp(level) {
-            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt multiplies in int8 per row and per token, and the text can differ from the default's"),
-            Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
-            Err(e) => {
-                eprintln!("lemur: {e}");
-                return ExitCode::from(EXIT_NO_VRAM);
-            }
-        }
-    }
-    model.set_prompt_chunk(a.prompt_chunk as usize);
-    match a.experts_file.as_deref() {
-        Some("none") => model.set_experts_file(None),
-        Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
-        None => {}
-    }
     let ids = prompt_ids(&model, a);
-    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64) {
-        eprintln!("lemur: {e}");
-        return ExitCode::from(EXIT_BAD_PLACEMENT);
-    }
-    // Packed while loading, before READY: a prompt read on the CPU is timed without the packing.
-    model.pack_for_cpu();
     let mut out = std::io::stdout().lock();
     if a.frames {
         let _ = out.write_all(&[lemur_trace::READY]);
@@ -571,6 +572,112 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         let _ = out.flush();
     });
     let _ = writeln!(out);
+    expert_report(&model);
+    match r {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            ExitCode::from(EXIT_RUN_FAILED)
+        }
+    }
+}
+
+/// `lemur score`: the text after the prompt, each position scored, as one JSON object.
+fn score(a: &RunArgs, place: tune::Placement, text: &str) -> ExitCode {
+    let model = match placed(a, place) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    let (ids, text_ids) = (prompt_ids(&model, a), model.tok.encode(text));
+    let scored = match model.score(&ids, &text_ids) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    let nll: f64 = -scored.iter().map(|p| p.logprob).sum::<f64>();
+    let n = scored.len();
+    let positions: Vec<serde_json::Value> = scored
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "token": p.token,
+                "text": String::from_utf8_lossy(&model.tok.token_bytes(p.token)),
+                "logprob": p.logprob,
+                "argmax": p.argmax,
+            })
+        })
+        .collect();
+    let v = serde_json::json!({
+        "prompt_tokens": ids.len(),
+        "tokens": n,
+        "agree": scored.iter().filter(|p| p.token == p.argmax).count(),
+        "nll": nll,
+        "ppl": if n == 0 { serde_json::Value::Null } else { serde_json::json!((nll / n as f64).exp()) },
+        "positions": positions,
+    });
+    println!("{v}");
+    ExitCode::SUCCESS
+}
+
+/// The model opened and placed as the flags and `place` say, its experts cached and its CPU
+/// matrices packed: ready to read a prompt. Err is the exit code, its line printed.
+fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode> {
+    let path = match resolve(&a.model) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return Err(ExitCode::from(EXIT_NO_MODEL));
+        }
+    };
+    let mut model = match lemur::Model::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return Err(ExitCode::from(EXIT_BAD_MODEL));
+        }
+    };
+    if let Err(e) = model.place_on_ssd(place.ssd) {
+        eprintln!("lemur: {e}");
+        return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
+    }
+    // Past the native context, YaRN: on before placement, so the card computes the same rope.
+    model.reach(a.ctx.unwrap_or_else(|| prompt_ids(&model, a).len() + a.max_tokens));
+    if let Err(e) = model.place_in_vram(place.vram, a.vram_head) {
+        eprintln!("lemur: {e}");
+        return Err(ExitCode::from(EXIT_NO_VRAM));
+    }
+    if a.kv_f32 {
+        model.set_kv(lemur::qwen3::KvType::F32);
+    }
+    if let Some(WarpSpeed(level)) = a.warp_speed {
+        match model.warp(level) {
+            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: the prompt multiplies in int8 per row and per token, and the text can differ from the default's"),
+            Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
+            Err(e) => {
+                eprintln!("lemur: {e}");
+                return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
+        }
+    }
+    model.set_prompt_chunk(a.prompt_chunk as usize);
+    match a.experts_file.as_deref() {
+        Some("none") => model.set_experts_file(None),
+        Some(p) => model.set_experts_file(Some(PathBuf::from(p))),
+        None => {}
+    }
+    if let Err(e) = model.cache_experts_in_vram((experts_gib(a, place) * f64::from(1u32 << 30)) as u64) {
+        eprintln!("lemur: {e}");
+        return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
+    }
+    // Packed while loading, before READY: a prompt read on the CPU is timed without the packing.
+    model.pack_for_cpu();
+    Ok(model)
+}
+
+/// What the experts did over the run, on stderr, and their use counts saved for the next.
+fn expert_report(model: &lemur::Model) {
     if let Some(s) = model.expert_stats() {
         eprintln!(
             "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), copied for one chunk {}, on the CPU {}; evicted {}, holding {} ({} MiB)",
@@ -610,13 +717,6 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     }
     if let Err(e) = model.save_expert_uses() {
         eprintln!("lemur: the experts' use counts were not saved: {e}");
-    }
-    match r {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("lemur: {e}");
-            ExitCode::from(EXIT_RUN_FAILED)
-        }
     }
 }
 

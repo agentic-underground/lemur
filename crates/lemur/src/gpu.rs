@@ -2384,6 +2384,21 @@ impl Gpu {
         self.download_next(st).map(Some)
     }
 
+    /// The logits the last step's argmax read, when the head is on the card; None when it is not,
+    /// and the head runs on the CPU.
+    pub fn logits(&self) -> Result<Option<Vec<f32>>, String> {
+        if self.head.is_none() {
+            return Ok(None);
+        }
+        let guard = self.state.lock().unwrap();
+        let st = guard.as_ref().ok_or("GPU: logits before begin")?;
+        let mut v = vec![0.0f32; st.logits.len()];
+        self.stream.memcpy_dtoh(&st.logits, &mut v).map_err(e("download logits"))?;
+        self.stream.synchronize().map_err(e("sync"))?;
+        v.truncate(self.cfg.vocab);
+        Ok(Some(v))
+    }
+
     /// Queue the argmax of the logits into `next`, on the device: AM_BLOCKS partial bests into
     /// `pv`/`pi`, then one block over those.
     fn argmax(&self, logits: &CudaSlice<f32>, pv: &mut CudaSlice<f32>, pi: &mut CudaSlice<i32>, next: &mut CudaSlice<i32>) -> Result<(), String> {
