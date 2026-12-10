@@ -78,6 +78,35 @@ llama.cpp. vLLM reads the 528-token prompt 1.09× faster than lemur, which reads
 than llama.cpp.** lemur decodes 1.41× and 1.39× faster than llama.cpp and 1.60× and 1.54× faster
 than vLLM.
 
+**Re-raced four ways at lemur `3cc6c36`, with `--fast-prompt` as its own row**, 2026-12-10. The
+`--fast-prompt` flag is **opt-in**: lemur is exact without it. With it, lemur reads the prompt
+faster but does not always write the same text: on lemur's own test prompts it changes the text on
+7 of 29, and 2 of 24 scored answers break. Without it, 0 of 29 change. The two lemur rows are one
+binary, run with and without the flag. Same rivals as above, llama.cpp `aa16847` and vLLM 0.25.1
+(W8A8 INT8), and the same card, containers, prompts and 256 tokens. The four alternated in one
+hold, and the card's idle process stepped aside so the card was empty. The machine's 1-minute load
+average was 1.38 when the hold began and rose to as much as 4.9 within it.
+
+| prompt tokens | runtime | prompt tok/s, median of 3 | runs | decode tok/s, median of 3 | runs |
+|---|---|---|---|---|---|
+| 264 | lemur (`3cc6c36`) | 42074.0 | 42056.3 · 42074.0 · 42260.7 | **627.7** | 629.8 · 627.7 · 622.6 |
+| 264 | lemur (`3cc6c36`) `--fast-prompt`, opt-in | **45036.2** | 45036.2 · 45185.5 · 44902.6 | 629.8 | 629.8 · 630.0 · 624.1 |
+| 264 | llama.cpp (`aa16847`) | 20313.9 | 20313.9 · 20368.8 · 20053.2 | 444.8 | 445.9 · 444.8 · 441.6 |
+| 264 | vLLM (0.25.1, W8A8) | 32492.6 | 32247.7 · 33528.5 · 32492.6 | 392.9 | 392.9 · 392.5 · 392.9 |
+| 528 | lemur (`3cc6c36`) | 50028.7 | 50372.1 · 50028.7 · 49843.0 | **596.8** | 598.2 · 595.5 · 596.8 |
+| 528 | lemur (`3cc6c36`) `--fast-prompt`, opt-in | **54617.4** | 54617.4 · 54710.5 · 54393.4 | 598.5 | 598.5 · 598.3 · 600.5 |
+| 528 | llama.cpp (`aa16847`) | 23445.8 | 23520.0 · 23445.8 · 23442.7 | 426.5 | 427.6 · 426.5 · 425.8 |
+| 528 | vLLM (0.25.1, W8A8) | 50766.2 | 51559.9 · 50395.4 · 50766.2 | 386.5 | 386.5 · 387.1 · 386.3 |
+
+**Exact, lemur at `3cc6c36` reads the 264-token prompt 1.29× faster than vLLM and 2.07× faster than
+llama.cpp. vLLM reads the 528-token prompt 1.015× faster than exact lemur, which reads it 2.13×
+faster than llama.cpp. With the opt-in `--fast-prompt`, lemur reads both prompts fastest: 1.07× and
+1.09× its exact rate, 1.39× and 1.08× vLLM, 2.22× and 2.33× llama.cpp.** Each ratio is that of the
+two medians in the table. Exact lemur decodes 1.41× and 1.40× faster than llama.cpp and 1.60× and
+1.54× faster than vLLM; with the flag, decode is within 0.4% of that. All four runtimes answered every prompt in
+this race correctly. With `--fast-prompt`, lemur's text after the answer differed from the exact
+run's at both lengths.
+
 **On the CPU only** (the server's 32 threads, no GPU in the container), each runtime on its own default
 thread count. Other services kept the machine's load average near 3.9 and were not paused, so the
 CPU runs scatter more than the card's.
@@ -149,6 +178,7 @@ Not raced, and why:
 bench-press one --runtime lemur --bin target/release/lemur --image debian --lib path/to/lemur-libs \
     --model Qwen3-0.6B-Q8_0.gguf --machine-class 3090 --where gpu --card 1 \
     --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
+# the opt-in row: the same, with --extra "--fast-prompt"
 bench-press one --runtime vllm --bin vllm/vllm-openai --model Qwen3-0.6B-W8A8-INT8 \
     --machine-class 3090 --where gpu --card 1 --extra "--kv-cache-memory-bytes 2147483648" \
     --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
