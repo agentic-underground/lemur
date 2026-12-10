@@ -2095,6 +2095,9 @@ const ROWS_QN: usize = 16;
 pub(crate) const GEMM_MIN: usize = 32;
 /// The most copied experts one run of the joined GEMM holds at once (~5 MiB each on the 30B).
 const RUN_COPIES: usize = 16;
+/// The rows a dense model's last layer runs on past its K and V (`prefill`): GEMM_MIN, so every
+/// kernel is the one the whole chunk takes and each row keeps its bits.
+const TAIL_ROWS: usize = GEMM_MIN;
 
 /// The grid of an int8 GEMM launch over `row_tiles` tiles of 64 rows and `b` columns: column tiles
 /// along x and row tiles along y, the order `q8_mma_gemm` and `q8_mma_gemm3` read them in.
@@ -2855,6 +2858,17 @@ impl Gpu {
         self.rmsnorm_rows(&mut h, &x, &self.layers[0].attn_norm, d, rows)?;
         // Whether qx holds h rounded by the norm that wrote it, so the next matmul need not round it.
         let mut rounded = false;
+        // Past its K and V, the last layer of a dense model feeds only the last row's logits, so it
+        // runs on the chunk's last TAIL_ROWS rows: as many as keep every kernel the one the whole
+        // chunk would take (GEMM_MIN), each row's bits its own. The rows' positions start at tail_pos.
+        let last = self.layers.len() - 1;
+        let tail = (flash && self.experts == 0 && b > TAIL_ROWS && c.d_ff >= c.d_model).then_some(TAIL_ROWS);
+        let tail_pos = match tail {
+            Some(t) => Some(self.stream.clone_htod(&[(pos0 + b - t) as i32]).map_err(e("upload tail position"))?),
+            None => None,
+        };
+        // The rows the layer's work after attention runs on: b, or the tail in the last layer.
+        let mut live = b;
         for (li, l) in self.layers.iter().enumerate() {
             self.matmul_group(&mut [(&l.q, &mut q), (&l.k, &mut k), (&l.v, &mut v)], &h, b, &mut qx, !rounded)?;
             {
@@ -2867,19 +2881,26 @@ impl Gpu {
                 // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
             }
+            let trim = if li == last { tail } else { None };
             if flash {
-                let bi = b as i32;
+                // The tail's queries: row b - t on, at their own positions, written to att from row 0.
+                let (q0, rows_q, pq) = match (trim, &tail_pos) {
+                    (Some(t), Some(tp)) => ((b - t) * c.n_head * c.head_dim, t, tp),
+                    _ => (0, b, &*p),
+                };
+                let qv = q.slice(q0..b * c.n_head * c.head_dim);
+                let bi = rows_q as i32;
                 // A dense model over an f16 cache attends on the tensor cores; a model with experts keeps
                 // the f32 kernel until its ~4k text is witnessed on them.
                 let (kernel, threads) = match (&f.attn_mma, tensor_attn) {
                     (Some(k), true) => (k, 128),
                     _ => (flash_f, 256),
                 };
-                let cfg = LaunchConfig { grid_dim: (nkv as u32, (b * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(kernel);
-                l2.arg(&mut att).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&*p).arg(&scale).arg(&bi);
-                // SAFETY: every position of the chunk was stored above, and attends below its own; q and
-                // att hold b*nh*hd floats; hd == 128 here.
+                l2.arg(&mut att).arg(&qv).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                // SAFETY: every position of the chunk was stored above, and attends below its own; qv
+                // holds rows_q*nh*hd floats from row b - rows_q, att b*nh*hd; hd == 128 here.
                 unsafe { l2.launch(cfg) }.map_err(e("attn_flash"))?;
             }
             for s0 in (0..b).step_by(slice).filter(|_| !flash) {
@@ -2922,13 +2943,21 @@ impl Gpu {
                 // holds b*nh*hd floats and s0 + sb ≤ b.
                 unsafe { l2.launch(cfg) }.map_err(e("attn_combine"))?;
             }
-            self.matmul(&l.o, &att, &mut h, b, &mut qx)?;
-            let normed = self.add_rmsnorm_rounding(&mut x, &mut h, &l.ffn_norm, d, rows, &mut qx)?;
+            if let Some(t) = trim {
+                // The residual's tail to its first rows, by way of u, which nothing reads until the FFN.
+                let dm = c.d_model;
+                self.stream.memcpy_dtod(&x.slice((b - t) * dm..b * dm), &mut u.slice_mut(0..t * dm)).map_err(e("tail residual"))?;
+                self.stream.memcpy_dtod(&u.slice(0..t * dm), &mut x.slice_mut(0..t * dm)).map_err(e("tail residual"))?;
+                live = t;
+            }
+            let lr = live as u32;
+            self.matmul(&l.o, &att, &mut h, live, &mut qx)?;
+            let normed = self.add_rmsnorm_rounding(&mut x, &mut h, &l.ffn_norm, d, lr, &mut qx)?;
             match &l.ffn {
                 DevFfn::Dense { gate, up, down } => {
-                    self.matmul_group(&mut [(gate, &mut g), (up, &mut u)], &h, b, &mut qx, !normed)?;
-                    let gated = self.swiglu_rounding(&mut g, &u, b, dff, &mut qx, down)?;
-                    self.matmul_q(down, &g, &mut h, b, &mut qx, !gated)?;
+                    self.matmul_group(&mut [(gate, &mut g), (up, &mut u)], &h, live, &mut qx, !normed)?;
+                    let gated = self.swiglu_rounding(&mut g, &u, live, dff, &mut qx, down)?;
+                    self.matmul_q(down, &g, &mut h, live, &mut qx, !gated)?;
                 }
                 DevFfn::Moe { router } => {
                     let crate::qwen3::Ffn::Moe(m) = &net.layers[li].ffn else {
@@ -3060,13 +3089,13 @@ impl Gpu {
             }
             // The last layer's norm feeds the head, which reads f32.
             rounded = match self.layers.get(li + 1) {
-                Some(next) => self.add_rmsnorm_rounding(&mut x, &mut h, &next.attn_norm, d, rows, &mut qx)?,
-                None => self.add_rmsnorm_rows(&mut x, &mut h, &head.norm, d, rows).map(|_| false)?,
+                Some(next) => self.add_rmsnorm_rounding(&mut x, &mut h, &next.attn_norm, d, lr, &mut qx)?,
+                None => self.add_rmsnorm_rows(&mut x, &mut h, &head.norm, d, lr).map(|_| false)?,
             };
         }
         // The head reads the last position's normed state only.
         let dm = c.d_model;
-        self.stream.memcpy_dtod(&h.slice((b - 1) * dm..b * dm), h1).map_err(e("last row"))?;
+        self.stream.memcpy_dtod(&h.slice((live - 1) * dm..live * dm), h1).map_err(e("last row"))?;
         self.matvec(&head.w, h1, logits)?;
         self.argmax(logits, am_v, am_i, next)?;
         self.download_next(st)
