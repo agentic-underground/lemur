@@ -661,6 +661,8 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             }
         }
     }
+    // The level in force, as one field a script reads whatever the sentence above it says.
+    eprintln!("lemur: warp_level={}", model.warp_level());
     model.set_prompt_chunk(a.prompt_chunk as usize);
     match a.experts_file.as_deref() {
         Some("none") => model.set_experts_file(None),

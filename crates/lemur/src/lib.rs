@@ -284,6 +284,11 @@ impl Model {
         self.gpu.as_mut().map_or(Ok(false), |g| g.warp(level))
     }
 
+    /// The warp level in force: 0 for the exact default, and when `warp` did not take here.
+    pub fn warp_level(&self) -> u8 {
+        self.gpu.as_ref().map_or(0, gpu::Gpu::warp_level)
+    }
+
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or with a dense model wholly in
     /// VRAM. The answer is the same at every `n`.
     pub fn set_prompt_chunk(&mut self, n: usize) {
