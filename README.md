@@ -339,7 +339,11 @@ the landing's own gate. That cache filled in the order tokens first chose expert
 **Experts placed by use.** Every run saves how often each expert was chosen, and fills its expert
 budget in VRAM with the experts its own tokens choose. Loading the most-used ones before the first
 token, as `a26d5ce` did, made a run on a new prompt slower: on one RTX 3090 its last token came
-0.4–1.6 s later, and on one RTX 3060 (PCIe gen 1) up to 9.9 s later. At `a26d5ce`, on one RTX 3090
+0.4–1.6 s later, and on one RTX 3060 (PCIe gen 1) up to 9.9 s later. The trade is a short prompt
+asked again: at `61ab103` on one RTX 3090, a 6-token prompt's second run decodes at 36.4 tok/s for
+128 tokens and 38.2 for 256, where preloading gave 64.3 and 82.3, so its 256th token comes at 8.03 s
+instead of 5.57 s. A 240- or 949-token prompt asked again is within 0.1 s either way, because the
+prompt fills the cache itself. At `a26d5ce`, on one RTX 3090
 (24 GB), the same 30B model repeating one prompt decoded the same text at:
 
 | `--vram-experts` | first run, no counts yet | next run, preloaded from the counts |

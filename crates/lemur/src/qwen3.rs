@@ -1849,14 +1849,101 @@ fn run_on(team: Option<&Team>, tasks: usize, f: &(dyn Fn(usize) + Sync)) {
 
 pub fn softmax(x: &mut [f32]) {
     let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    exp_less(x, m);
     let mut sum = 0.0;
-    for v in x.iter_mut() {
-        *v = (*v - m).exp();
+    for v in x.iter() {
         sum += *v;
     }
     for v in x.iter_mut() {
         *v /= sum;
     }
+}
+
+/// `x[i] = (x[i] - m).exp()`, to glibc expf's bit: four at a time where the CPU has AVX2 and FMA.
+pub fn exp_less(x: &mut [f32], m: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: the features the function is compiled for were just detected.
+        return unsafe { exp_less_avx2::<EXPF_CONTRACT>(x, m) };
+    }
+    for v in x.iter_mut() {
+        *v = (*v - m).exp();
+    }
+}
+
+/// glibc's expf table (sysdeps/ieee754/flt-32/e_exp2f_data.c, EXP2F_TABLE_BITS 5): entry i is the
+/// bits of 2^(i/32) less i << 47, so that adding k << 47 for k ≡ i (mod 32) scales it by 2^(k/32 - i/32).
+#[cfg(target_arch = "x86_64")]
+const EXP2F_T: [u64; 32] = [
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51, 0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d, 0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
+    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13, 0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069, 0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+];
+
+/// Which of glibc expf's steps its FMA build fuses: bit 0 z = C0 r + C1, bit 1 y = C2 r + 1, bit 2
+/// y = z r^2 + y, bit 3 kd = InvLn2N x + SHIFT, bit 4 r = InvLn2N x - kd. Bit 4 is the one that
+/// shows: without it, 2 of the 2,241,855,488 floats from -112 to 96 differ from glibc 2.39's expf
+/// by an ulp (-63.09946 and 32.564632); with it none do, whatever bits 0-3 are (the ignored test
+/// `expf_contraction`, on a 6P+4E desktop, 2026-12-10). So all five are fused, the fewest steps.
+/// UNVERIFIED on another glibc: the server's 2.41 has not been run through `expf_contraction` yet.
+#[cfg(target_arch = "x86_64")]
+const EXPF_CONTRACT: u8 = 31;
+
+/// `exp_less` eight lanes at a time, each lane glibc's expf (e_expf.c) step for step in double:
+/// z = x 32/ln2, k = z rounded by adding 1.5 * 2^52, r = z - k, s = 2^(k/32) from the table,
+/// then s (C2 r + 1 + (C0 r + C1) r^2), rounded once to float. A lane at or past |x| = 88 takes
+/// the scalar expf, as glibc's own special cases do.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_less_avx2<const C: u8>(x: &mut [f32], m: f32) {
+    use std::arch::x86_64::*;
+    let mv = _mm_set1_ps(m);
+    let mut chunks = x.chunks_exact_mut(4);
+    for c in &mut chunks {
+        // SAFETY: c holds four floats.
+        let v = _mm_sub_ps(unsafe { _mm_loadu_ps(c.as_ptr()) }, mv);
+        let big = _mm_movemask_ps(_mm_cmpge_ps(_mm_andnot_ps(_mm_set1_ps(-0.0), v), _mm_set1_ps(88.0)));
+        let mut out = [0.0f32; 4];
+        // SAFETY: out holds four floats, and this function's features are the kernel's.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), expf4_avx2::<C>(v)) };
+        for (k, o) in c.iter_mut().enumerate() {
+            *o = if big & (1 << k) != 0 { (*o - m).exp() } else { out[k] };
+        }
+    }
+    for v in chunks.into_remainder() {
+        *v = (*v - m).exp();
+    }
+}
+
+/// glibc's expf main path on four lanes; see `exp_less_avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn expf4_avx2<const C: u8>(v: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    const N: f64 = 32.0;
+    let inv_ln2_n = _mm256_set1_pd(f64::from_bits(0x3ff71547652b82fe) * N);
+    let shift = _mm256_set1_pd(f64::from_bits(0x4338000000000000));
+    let c0 = _mm256_set1_pd(f64::from_bits(0x3fac6af84b912394) / N / N / N);
+    let c1 = _mm256_set1_pd(f64::from_bits(0x3fcebfce50fac4f3) / N / N);
+    let c2 = _mm256_set1_pd(f64::from_bits(0x3fe62e42ff0c52d6) / N);
+    let xd = _mm256_cvtps_pd(v);
+    let z = _mm256_mul_pd(inv_ln2_n, xd);
+    let kd = if C & 8 != 0 { _mm256_fmadd_pd(inv_ln2_n, xd, shift) } else { _mm256_add_pd(z, shift) };
+    let ki = _mm256_castpd_si256(kd);
+    let kd = _mm256_sub_pd(kd, shift);
+    let r = if C & 16 != 0 { _mm256_fmsub_pd(inv_ln2_n, xd, kd) } else { _mm256_sub_pd(z, kd) };
+    let idx = _mm256_and_si256(ki, _mm256_set1_epi64x(31));
+    // SAFETY: every index is masked to 0..32, inside the table.
+    let t = unsafe { _mm256_i64gather_epi64::<8>(EXP2F_T.as_ptr() as *const i64, idx) };
+    let s = _mm256_castsi256_pd(_mm256_add_epi64(t, _mm256_slli_epi64::<47>(ki)));
+    let zz = if C & 1 != 0 { _mm256_fmadd_pd(c0, r, c1) } else { _mm256_add_pd(_mm256_mul_pd(c0, r), c1) };
+    let r2 = _mm256_mul_pd(r, r);
+    let one = _mm256_set1_pd(1.0);
+    let y = if C & 2 != 0 { _mm256_fmadd_pd(c2, r, one) } else { _mm256_add_pd(_mm256_mul_pd(c2, r), one) };
+    let y = if C & 4 != 0 { _mm256_fmadd_pd(zz, r2, y) } else { _mm256_add_pd(_mm256_mul_pd(zz, r2), y) };
+    _mm256_cvtpd_ps(_mm256_mul_pd(y, s))
 }
 
 /// Softmax over every expert's score, keep the `k` best, renormalise their weights to sum to one.
@@ -2847,5 +2934,109 @@ mod tests {
         softmax(&mut v);
         assert!((v.iter().sum::<f32>() - 1.0).abs() < 1e-6);
         assert_eq!(argmax(&v), 1);
+    }
+
+    /// Every float from 0 to -104 (and some past it) whose bit pattern is a multiple of `stride`, the
+    /// specials, and the same on the positive side up to 88, with each one's place in a run of 4
+    /// varied, so the vector lanes and the scalar tail both see them.
+    fn exp_inputs(stride: u32) -> Vec<f32> {
+        let mut v: Vec<f32> = (0..=0x42d0_0000u32).step_by(stride as usize).map(|b| -f32::from_bits(b)).collect();
+        v.extend((0..=0x42b0_0000u32).step_by(stride as usize).map(f32::from_bits));
+        v.extend([0.0, -0.0, f32::NEG_INFINITY, -88.0, -87.9, -88.1, -103.97, -103.98, -104.0, -1e-30, -1e-45, 88.0, 87.9, -150.0]);
+        v
+    }
+
+    /// The bits of `exp_less` against the scalar expf, the bit pattern of every mismatch.
+    fn exp_mismatches(run: impl Fn(&mut [f32], f32), xs: &[f32]) -> Vec<u32> {
+        let mut bad = Vec::new();
+        for shift in 0..4 {
+            let mut got: Vec<f32> = std::iter::repeat_n(0.0, shift).chain(xs.iter().copied()).collect();
+            run(&mut got, 0.0);
+            for (x, g) in xs.iter().zip(&got[shift..]) {
+                if g.to_bits() != x.exp().to_bits() && !(g.is_nan() && x.exp().is_nan()) {
+                    bad.push(x.to_bits());
+                }
+            }
+        }
+        bad
+    }
+
+    /// `exp_less` gives the scalar expf's bits, softmax's rows being its use: a sample of every float
+    /// it can be given, a few hundred thousand, through the vector lanes and the scalar tail.
+    #[test]
+    fn exp_less_gives_the_scalar_expfs_bits() {
+        let bad = exp_mismatches(exp_less, &exp_inputs(4099));
+        assert!(bad.is_empty(), "{} mismatches, first {:?}", bad.len(), bad.iter().take(5).map(|&b| f32::from_bits(b)).collect::<Vec<_>>());
+        let mut m = vec![3.0f32, -1.0, 0.5, 2.0, 7.0, -40.0, 1.0];
+        let want: Vec<u32> = m.iter().map(|v| (v - 1.5f32).exp().to_bits()).collect();
+        exp_less(&mut m, 1.5);
+        assert_eq!(m.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want, "with m = 1.5");
+    }
+
+    /// What softmax's exp costs, scalar against `exp_less`, on one thread: rows of 264 and 528 scores,
+    /// the CPU prompt's lengths, best of 7 passes over 4M scores each.
+    /// `cargo test --release -p lemur --lib exp_less_price -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn exp_less_price() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 2_000_001) as f32 / 1e5 - 10.0
+        };
+        for len in [264usize, 528] {
+            let rows: Vec<f32> = (0..(4 << 20) / len * len).map(|_| rnd()).collect();
+            let time = |f: &dyn Fn(&mut [f32])| {
+                (0..7).map(|_| {
+                    let mut v = rows.clone();
+                    let t = std::time::Instant::now();
+                    for row in v.chunks_mut(len) {
+                        f(row);
+                    }
+                    std::hint::black_box(&v);
+                    t.elapsed().as_secs_f64()
+                }).fold(f64::INFINITY, f64::min)
+            };
+            let scalar = time(&|row| {
+                for v in row.iter_mut() {
+                    *v = (*v - 10.0).exp();
+                }
+            });
+            let vector = time(&|row| exp_less(row, 10.0));
+            println!("exp_less_price: rows of {len}: scalar {:.2} ns/score · exp_less {:.2} ns/score · scalar/vector {:.2}", scalar / rows.len() as f64 * 1e9, vector / rows.len() as f64 * 1e9, scalar / vector);
+        }
+    }
+
+    /// Which of glibc expf's steps does its FMA build fuse? Each choice's mismatches over a sample, then
+    /// every float of the range for the best. `cargo test --release -p lemur --lib expf_contraction -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[cfg(target_arch = "x86_64")]
+    fn expf_contraction() {
+        macro_rules! each {
+            ($($c:literal)*) => { [$((|x: &mut [f32], m: f32| unsafe { exp_less_avx2::<$c>(x, m) }) as fn(&mut [f32], f32)),*] };
+        }
+        let runs = each!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+        let xs = exp_inputs(101);
+        let mut best = (usize::MAX, 0);
+        for (c, run) in runs.iter().enumerate() {
+            let bad = exp_mismatches(run, &xs).len();
+            println!("expf contraction {c:2}: {bad} mismatches of {}", xs.len() * 4);
+            best = best.min((bad, c));
+        }
+        use rayon::prelude::*;
+        let ranges: Vec<(u32, bool)> = (0..=0x42d0_0000u32 >> 20).map(|h| (h, true)).chain((0..=0x42b0_0000u32 >> 20).map(|h| (h, false))).collect();
+        for (c, &run) in runs.iter().enumerate() {
+            let (bad, seen) = ranges.par_iter().map(|&(h, neg)| {
+                let xs: Vec<f32> = (h << 20..(h + 1) << 20).map(|b| if neg { -f32::from_bits(b) } else { f32::from_bits(b) }).collect();
+                let mut got = xs.clone();
+                run(&mut got, 0.0);
+                let bad: Vec<(f32, f32, f32)> = xs.iter().zip(&got).filter(|(x, g)| g.to_bits() != x.exp().to_bits() && !(g.is_nan() && x.exp().is_nan())).map(|(x, g)| (*x, *g, x.exp())).collect();
+                (bad, xs.len())
+            }).reduce(|| (Vec::new(), 0), |mut a, b| { a.0.extend(b.0); (a.0, a.1 + b.1) });
+            println!("expf contraction {c:2}: {} mismatches of every one of {seen} floats from -{} to {} · first (x, vector, scalar) {:?}", bad.len(), f32::from_bits(0x42df_ffff), f32::from_bits(0x42bf_ffff), &bad[..bad.len().min(4)]);
+        }
     }
 }
