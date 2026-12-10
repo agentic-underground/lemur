@@ -340,10 +340,12 @@ pub fn smaps_due(decoding: bool, last: Option<Instant>, now: Instant) -> bool {
 }
 
 /// status and io always — the kernel keeps them as counters; smaps when `smaps_due`, or when
-/// `last` says this is the final reading of the run.
-fn take_sample(pid: u32, s: &mut Sample, last: bool) {
+/// `force` asks for it: once as the model reports ready, before the prompt faults the weights in,
+/// so a run that ends at its first token (and tears down as that token arrives) still has a
+/// reading of where its weights lived; and once as the run ends.
+fn take_sample(pid: u32, s: &mut Sample, force: bool) {
     let now = Instant::now();
-    let walk = last || smaps_due(s.decoding, s.walked, now);
+    let walk = force || smaps_due(s.decoding, s.walked, now);
     let rd = |f: &str| std::fs::read_to_string(format!("/proc/{pid}/{f}")).unwrap_or_default();
     let status = rd("status");
     if status_field(&status, "VmRSS").is_none() {
@@ -516,12 +518,16 @@ pub fn witness(cmd: &mut Command, out: &mut dyn Write, opts: &Options) -> std::i
         let at = t0.elapsed().as_secs_f64();
         let mut text = Vec::with_capacity(n);
         let had = tokens.len();
+        let was_ready = ready.is_some();
         for &b in &buf[..n] {
             match b {
                 TOKEN => tokens.push(at),
                 READY => ready = Some(at),
                 _ => text.push(b),
             }
+        }
+        if !was_ready && ready.is_some() {
+            take_sample(pid, &mut sample.lock().unwrap(), true);
         }
         if tokens.len() > had {
             sample.lock().unwrap().decoding = true;

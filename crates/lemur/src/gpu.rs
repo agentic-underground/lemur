@@ -2976,7 +2976,9 @@ impl Gpu {
                     for &(ex, _) in routes.iter().flatten() {
                         rows_of[ex] += 1;
                     }
-                    let cpu = cpu_runs(&rows_of, |ex| cache.mats.contains_key(&(li, ex)), cache.prompt_rows);
+                    // The CPU repeats the card's order only for columns in 128s (matmul_card_order).
+                    let in_128s = m.expert(0).iter().all(|w| w.cols.is_multiple_of(128));
+                    let cpu = if in_128s { cpu_runs(&rows_of, |ex| cache.mats.contains_key(&(li, ex)), cache.prompt_rows) } else { vec![false; ne] };
                     let mut by: BTreeMap<usize, (Vec<i32>, Vec<f32>)> = BTreeMap::new();
                     for (r, row) in routes.iter().enumerate() {
                         for &(ex, w) in row {

@@ -66,6 +66,66 @@ fn a_person_runs_qwen3_and_reads_where_it_lived() {
     assert!(n("/process/rss_file_bytes") >= resident, "{report}");
 }
 
+#[test]
+fn a_person_times_one_token_and_still_reads_where_the_weights_lived() {
+    // A run that stops at its first token tears down as the token arrives, so the witness must
+    // have read the weights' residency before then, not only once decoding has begun.
+    let _file = story::model_lock(MODEL_FILE);
+    let model_path = match model(MODEL_FILE) {
+        Ok(p) => p,
+        Err(skip) => {
+            println!("{skip}");
+            return;
+        }
+    };
+    let trace_out = std::env::temp_dir().join(format!("lemur-story-one-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&trace_out);
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-0.6b", "--vram", "0", "--raw", "--max-tokens", "1", "--trace"])
+            .args(["--prompt", "The history of the printing press begins"])
+            .arg("--trace-out")
+            .arg(&trace_out),
+    )
+    .wait();
+    assert!(out.status.success(), "lemur exited {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&trace_out).expect("trace file")).expect("json");
+    let _ = std::fs::remove_file(&trace_out);
+    let n = |k: &str| report.pointer(k).and_then(|v| v.as_f64()).unwrap_or_else(|| panic!("{k} missing in {report}"));
+    assert_eq!(n("/tokens/generated"), 1.0, "{report}");
+    let size = std::fs::metadata(&model_path).unwrap().len() as f64;
+    assert_eq!(n("/weights/file_bytes"), size, "{report}");
+    let resident = n("/weights/resident_in_process_bytes");
+    assert!(resident > 0.0 && resident <= size, "resident {resident} of {size}: {report}");
+}
+
+#[test]
+fn a_person_reads_the_first_token_time_without_the_trace() {
+    // The clock a running server's user waits on — from the model ready to the first token — with
+    // no witness process sampling the run.
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        println!("{skip}");
+        return;
+    }
+    let out = Run::spawn(
+        Command::new(lemur_bin())
+            .args(["run", "--model", "qwen3-0.6b", "--vram", "0", "--raw", "--ignore-eos", "--max-tokens", "8"])
+            .args(["--prompt", "The history of the printing press begins"]),
+    )
+    .wait();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "lemur exited {:?}\n{stderr}", out.status);
+    let line = stderr.lines().find(|l| l.starts_with("lemur: timing")).unwrap_or_else(|| panic!("no timing line:\n{stderr}"));
+    let secs = |after: &str| -> f64 {
+        let rest = line.split(after).nth(1).unwrap_or_else(|| panic!("no '{after}' in: {line}"));
+        rest.trim_start().split(' ').next().unwrap().parse().unwrap_or_else(|e| panic!("{e}: {line}"))
+    };
+    let first = secs("ready → first token");
+    assert!(first > 0.0 && first < 60.0, "{line}");
+    assert!(secs("decode") > 0.0, "8 tokens decode at a rate: {line}");
+}
+
 /// The trace of a run with `RAYON_NUM_THREADS=threads`, wholly on the CPU.
 fn traced_with_threads(threads: usize) -> serde_json::Value {
     let trace_out = std::env::temp_dir().join(format!("lemur-story-threads-{}-{threads}.json", std::process::id()));

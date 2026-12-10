@@ -2282,7 +2282,12 @@ mod tests {
     /// A random Qwen3 small enough to run in a unit test: Q8_0 matrices and f32 norms in one buffer,
     /// a layer for each of `moe`, MoE where it is true.
     fn tiny_qwen3(rnd: &mut impl FnMut() -> u64, moe: &[bool]) -> (Qwen3, Vec<u8>) {
-        let (d, hd, nh, nkv, d_ff, vocab, experts) = (64, 32, 4, 2, 96, 50, 4);
+        tiny_qwen3_shaped(rnd, moe, 4, 64, 96)
+    }
+
+    /// [`tiny_qwen3`] with `experts` experts in each MoE layer, `d` wide, `d_ff` wide in its FFNs.
+    fn tiny_qwen3_shaped(rnd: &mut impl FnMut() -> u64, moe: &[bool], experts: usize, d: usize, d_ff: usize) -> (Qwen3, Vec<u8>) {
+        let (hd, nh, nkv, vocab) = (32, 4, 2, 50);
         let mut file = Vec::new();
         let mut q8 = |file: &mut Vec<u8>, rows: usize, cols: usize| {
             let offset = file.len();
@@ -2428,6 +2433,75 @@ mod tests {
         }
         println!("experts, chunks of 64: largest difference from one token at a time {worst:.3e} of the largest value");
         assert!(worst <= CHUNK_TOL_EXPERTS, "experts, chunks of 64: logits or cache {worst:.3e} away from one token at a time");
+    }
+
+    #[test]
+    fn a_short_prompt_reads_to_the_same_bits_whether_its_rarely_chosen_experts_run_on_the_cpu_or_the_card() {
+        let _card = crate::gpu::card_shared();
+        // 64 experts, two chosen a row, 128 rows: an expert few rows choose runs on the CPU once the
+        // prompt says how long it is (prompt_begins), and on the card otherwise. The CPU repeats the
+        // card's arithmetic, so the logits and the KV cache are the same bits both ways. Its matrices
+        // are 128 wide: the CPU's copy of the card's order needs columns in 128s, as a real model's are.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0004);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 64, 128, 128);
+        let tokens: Vec<u32> = (0..128).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut runs = Vec::new();
+        for cpu in [false, true] {
+            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(0, None).unwrap();
+            gpu.begin(256).unwrap();
+            if cpu {
+                gpu.prompt_begins(tokens.len());
+            }
+            let mut s = net.session(256, KvType::F32);
+            let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+            let st = gpu.expert_stats();
+            println!("CPU experts {cpu}: {} of {} choices on the CPU, {} for a chunk", st.on_cpu, st.chosen, st.for_a_chunk);
+            if cpu {
+                assert!(st.on_cpu > 0, "no expert ran on the CPU, so the CPU's path is not under test");
+            } else {
+                assert_eq!(st.on_cpu, 0, "a prompt that did not say its length ran an expert on the CPU");
+            }
+            let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            runs.push((got, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>()));
+        }
+        assert_eq!(runs[1].0, runs[0].0, "the next token");
+        assert!(runs[1].1 == runs[0].1, "the last logits differ when rarely chosen experts run on the CPU");
+        assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "the cache differs when rarely chosen experts run on the CPU");
+    }
+
+    #[test]
+    fn experts_whose_columns_are_not_in_128s_stay_on_the_card_when_the_prompt_says_its_length() {
+        let _card = crate::gpu::card_shared();
+        // The CPU's copy of the card's order reads columns 128 at a time. A model 64 wide with an FFN
+        // 96 wide cannot use it, so prompt_begins puts none of its experts on the CPU, and the prompt
+        // reads to the bits it reads to without it.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0005);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 64, 64, 96);
+        let tokens: Vec<u32> = (0..128).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut runs = Vec::new();
+        for told in [false, true] {
+            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(0, None).unwrap();
+            gpu.begin(256).unwrap();
+            if told {
+                gpu.prompt_begins(tokens.len());
+            }
+            let mut s = net.session(256, KvType::F32);
+            let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            let (l, _, _) = gpu.on_card(tokens.len()).unwrap();
+            let st = gpu.expert_stats();
+            assert_eq!(st.on_cpu, 0, "told the prompt's length {told}: {} of {} choices ran on the CPU, which cannot read 64 or 96 columns", st.on_cpu, st.chosen);
+            runs.push((got, l.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()));
+        }
+        assert!(runs[1] == runs[0], "the next token or the last logits differ once the prompt says its length");
     }
 
     #[test]

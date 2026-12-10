@@ -564,7 +564,15 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         let _ = out.flush();
     }
     let frames = a.frames;
+    // lemur's own clock, from where READY is written: what a running server's user waits for the
+    // first token, with nothing sampling the run.
+    let ready = std::time::Instant::now();
+    let (mut first, mut last, mut n) = (None, None, 0usize);
     let r = model.generate(&ids, a.max_tokens, a.ignore_eos, |t| {
+        let now = std::time::Instant::now();
+        first.get_or_insert(now);
+        last = Some(now);
+        n += 1;
         let _ = out.write_all(t.as_bytes());
         if frames {
             let _ = out.write_all(&[lemur_trace::TOKEN]);
@@ -572,6 +580,13 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         let _ = out.flush();
     });
     let _ = writeln!(out);
+    if let Some(f) = first {
+        let decode = match last {
+            Some(l) if n > 1 && l > f => format!("{:.1} tok/s over {} tokens", (n - 1) as f64 / (l - f).as_secs_f64(), n - 1),
+            _ => "— (one token)".into(),
+        };
+        eprintln!("lemur: timing — ready → first token {:.3} s, decode {decode}", (f - ready).as_secs_f64());
+    }
     expert_report(&model);
     match r {
         Ok(_) => ExitCode::SUCCESS,
