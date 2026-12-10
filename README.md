@@ -109,14 +109,14 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 **Known issues:**
 
 - On Qwen3-30B-A3B, a prompt read in chunks can answer slightly differently from the same prompt read one token at a time: a chunk's sums run in a different order, so at a near-tie the next word can differ. This is by design.
-- On Qwen3-30B-A3B, a plain run drafts a few tokens ahead and checks them in one pass, and on some prompts that changed the text from what one token at a time would say. **Fixed:** the check now attends exactly as decode does, and a drafting run's text matches `--no-speculate` on all 31 text-check prompts.
+- On Qwen3-30B-A3B, drafting a few tokens ahead and checking them in one pass changed the text on some prompts from what one token at a time would say. **Fixed:** the check now attends exactly as decode does, and a drafting run's text matches `--no-speculate` on all 31 text-check prompts.
 - On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk could run out of card memory, and the run stopped with `CUDA_ERROR_OUT_OF_MEMORY`. **Fixed:** a card that runs out of expert room now frees 256 MiB for the chunk's own buffers, so the run goes on.
 
 ### WARP_SPEED: the gearbox
 
 `--warp-speed` trades exact wording for speed. Levels run from 1 to 10. Each level is the one below plus a few more shortcuts.
 
-**Levels 1 to 6 ship.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. Under any level, decode can draft a few tokens ahead and check them in one pass.
+**Levels 1 to 6 ship.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. Drafting is off by default, so a plain run decodes one token at a time again; `--speculate` (prompt lookup) or `--draft-model` drafts, and the large model verifies every draft, so the text is the same.
 
 - At level 1, on Qwen3-0.6B it reads prompts 1.07× and 1.09× faster, fastest of every runtime raced. It changed the text on 7 of 29 test prompts.
 - On Qwen3-30B-A3B it reached the first token 1.24× sooner on a 1,064-token prompt. Three answers came out byte for byte the same.

@@ -37,12 +37,12 @@ impl WarpSpeed {
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
 use lemur::{warp_is_built, WARP_BUILT};
 
-/// Whether a run drafts tokens and verifies them in one pass: unless --no-speculate. A verify of k
-/// rows sums each row's experts in the router's order, column by column below GEMM_MIN, so it leaves
-/// the bits k one-row steps leave and the default's text stays exact
-/// (`a_speculated_strict_decode_leaves_the_bits_of_one_token_at_a_time`).
+/// Whether a run drafts tokens and verifies them in one pass: with --speculate or --draft-model, and
+/// never with --no-speculate. Off by default because on the 30B it decodes at half the speed of one
+/// token at a time. A verify of k rows leaves the bits k one-row steps leave, so a drafted run's text
+/// is the default's (`a_speculated_strict_decode_leaves_the_bits_of_one_token_at_a_time`).
 fn speculates(a: &RunArgs) -> bool {
-    !a.no_speculate
+    (a.speculate || a.draft_model.is_some()) && !a.no_speculate
 }
 
 /// Each warp level's name, level 1 first (docs/WARP_GEARBOX.md §5): `--warp-speed=int4` is level 5.
@@ -206,10 +206,14 @@ struct RunArgs {
     /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
     kv_f32: bool,
-    /// Decode one token at a time: no drafts. Otherwise, with the whole model on the card, each step
-    /// drafts the tokens that followed the answer's last few where they occurred before and verifies
-    /// them in one pass, keeping what that pass picks, which is what one token at a time picks: the
-    /// text is the same either way, and only the speed differs.
+    /// Draft and verify: with the whole model on the card, each step drafts the tokens that followed
+    /// the answer's last few where they occurred before and verifies them in one pass, keeping what
+    /// that pass picks, which is what one token at a time picks: the text is the same either way, and
+    /// only the speed differs. Off by default: on the 30B it is the slower of the two.
+    #[arg(long)]
+    speculate: bool,
+    /// Decode one token at a time, which is the default: no drafts, even with --speculate or
+    /// --draft-model.
     #[arg(long)]
     no_speculate: bool,
     /// Draft with a smaller model of the same family, held wholly in VRAM, instead of by lookup: it
@@ -788,9 +792,6 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 if p.layers > 0 {
                     eprintln!("lemur: --warp-speed={level}: pruned — {} MoE layers route among the {} of {} experts their keep-lists keep (REAP)", p.layers, p.kept, p.experts);
                 }
-                if let Some(li) = p.dropped_layer {
-                    eprintln!("lemur: --warp-speed={level}: layer {li} dropped — the sidecar's least influential layer, its residual passed straight through");
-                }
                 if p.teal {
                     eprintln!("lemur: --warp-speed={level}: TEAL — CPU decode zeroes each matrix input under its 25% threshold and reads the columns left");
                 }
@@ -994,6 +995,9 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     if a.kv_f32 {
         cmd.arg("--kv-f32");
     }
+    if a.speculate {
+        cmd.arg("--speculate");
+    }
     if a.no_speculate {
         cmd.arg("--no-speculate");
     }
@@ -1062,13 +1066,16 @@ mod tests {
     }
 
     #[test]
-    fn a_run_drafts_and_verifies_by_default_because_the_verify_keeps_the_bits_of_one_token_at_a_time() {
-        assert!(speculates(&run_args(&[])), "the default (strict) drafts");
-        assert!(speculates(&run_args(&["--warp-speed"])), "warp speed drafts");
-        assert!(speculates(&run_args(&["--warp-speed=3"])), "at any level");
-        assert!(!speculates(&run_args(&["--no-speculate"])), "--no-speculate turns it off");
-        assert!(!speculates(&run_args(&["--warp-speed", "--no-speculate"])), "under warp speed too");
-        assert!(speculates(&run_args(&["--draft-model", "qwen3-0.6b"])), "a draft model drafts without warp speed");
+    fn a_run_decodes_one_token_at_a_time_unless_asked_to_draft_because_drafting_is_the_slower() {
+        assert!(!speculates(&run_args(&[])), "the default (strict) does not draft");
+        assert!(!speculates(&run_args(&["--warp-speed"])), "nor does warp speed");
+        assert!(!speculates(&run_args(&["--warp-speed=3"])), "at any level");
+        assert!(speculates(&run_args(&["--speculate"])), "--speculate drafts");
+        assert!(speculates(&run_args(&["--warp-speed", "--speculate"])), "under warp speed too");
+        assert!(speculates(&run_args(&["--draft-model", "qwen3-0.6b"])), "a draft model drafts");
+        assert!(!speculates(&run_args(&["--no-speculate"])), "--no-speculate is still accepted");
+        assert!(!speculates(&run_args(&["--speculate", "--no-speculate"])), "and wins over --speculate");
+        assert!(!speculates(&run_args(&["--draft-model", "qwen3-0.6b", "--no-speculate"])), "and over a draft model");
     }
 
     fn warp_of(args: &[&str]) -> Result<Option<WarpSpeed>, String> {

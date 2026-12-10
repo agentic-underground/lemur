@@ -86,8 +86,17 @@ pub struct Pruned {
     pub teal: bool,
     /// What a sidecar lacked, for the run to say: the sections `warp-pack --calib` writes.
     pub missing: Vec<&'static str>,
-    /// From level 10, the layer dropped (the sidecar's least influential one), if it took.
-    pub dropped_layer: Option<usize>,
+}
+
+/// The calibrated `.warp` sections warp's pruning gear (G24, `Model::warp_prune`) reads at `level`
+/// on a MoE model (`moe`) or a dense one: none below level 7; from 7 a MoE model's REAP keep-lists
+/// or a dense model's TEAL thresholds. No level drops the sidecar's `layer.drop` layer: on the 0.6B
+/// it cost level 10 +29 PPL points and 8 exact answers, so it rides no level until it is proven.
+fn prune_sections(level: u8, moe: bool) -> Vec<&'static str> {
+    if level < 7 {
+        return Vec::new();
+    }
+    vec![if moe { reap::SECTION } else { teal::SECTION }]
 }
 
 /// How many prompt tokens a run reads at once unless told otherwise.
@@ -409,7 +418,7 @@ impl Model {
     /// Whether greedy generation speculates: with the whole model on a card, each step drafts the
     /// tokens that followed the context's last n-gram where it occurred before, and verifies them in
     /// one pass, which leaves the bits one token at a time leaves, so the text is the same. Off by
-    /// default here; the CLI turns it on unless --no-speculate.
+    /// default here and in the CLI, which turns it on with --speculate or --draft-model.
     pub fn set_speculate(&mut self, on: bool) {
         self.speculate = on;
     }
@@ -521,35 +530,22 @@ impl Model {
     /// keep-list in the model's `.warp` sidecar routes among its kept experts alone, on the card and
     /// the CPU alike (`qwen3::Qwen3::prune`: call before placing the model), and a dense model's CPU
     /// decode takes the sidecar's TEAL 25% thresholds (`pack_for_cpu`). Both are written by
-    /// `warp-pack --calib FILE`; what the sidecar lacks is reported, not refused. Once.
-    /// From level 10 the sidecar's one calibrated layer (`layer_drop`) is dropped too, on any model
-    /// (`qwen3::Qwen3::drop_layer`): its residual passes straight through on the CPU and the card.
+    /// `warp-pack --calib FILE`; what the sidecar lacks is reported, not refused. Once. No level
+    /// drops a layer (`prune_sections`).
     pub fn warp_prune(&mut self, level: u8) -> Result<Pruned, String> {
         if !warp_is_built(level) {
             return Err(not_built(level));
         }
         let mut done = Pruned::default();
-        if level < 7 {
+        let moe = !self.net.moe_layers().is_empty();
+        let gears = prune_sections(level, moe);
+        if gears.is_empty() {
             return Ok(done);
         }
-        let moe = !self.net.moe_layers().is_empty();
         let Some(side) = self.warp_sidecar()? else {
-            done.missing.push(if moe { reap::SECTION } else { teal::SECTION });
-            if level >= 10 {
-                done.missing.push(layer_drop::SECTION);
-            }
+            done.missing.extend(gears);
             return Ok(done);
         };
-        // From level 10 the sidecar's one calibrated layer is dropped (G24), on any model.
-        if level >= 10 {
-            match layer_drop::LayerDrop::read(&side)? {
-                Some(ld) => {
-                    self.net.drop_layer(ld.drop)?;
-                    done.dropped_layer = Some(ld.drop);
-                }
-                None => done.missing.push(layer_drop::SECTION),
-            }
-        }
         if moe {
             match reap::Keep::read(&side)? {
                 Some(keep) => {
@@ -645,9 +641,7 @@ impl Model {
         let q4 = if self.q4 { 5 } else { 0 };
         // A MoE model pruned by its keep-lists (`warp_prune`) is level 7 wherever the experts run.
         let pruned = if self.pruned > 0 { 7 } else { 0 };
-        // A dropped layer (`warp_prune` from level 10) is level 10 wherever the layers run.
-        let dropped = if self.net.dropped_layer().is_some() { 10 } else { 0 };
-        card.max(cpu).max(routed).max(q4).max(pruned).max(dropped)
+        card.max(cpu).max(routed).max(q4).max(pruned)
     }
 
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or wholly in VRAM, as told: the
@@ -854,6 +848,19 @@ const CPU_ALONE_FROM: u8 = 1;
 
 #[cfg(test)]
 mod tests {
+    /// Level 10's gear set drops no layer, on the dense 0.6B or the MoE 30B: on the 0.6B dropping
+    /// its calibrated layer cost +29 PPL points and 8 exact answers (sense rail, probe 6dc2e82).
+    /// Level 10 still prunes by the level-7 section of each.
+    #[test]
+    fn level_10s_gear_set_drops_no_layer_on_the_dense_06b_or_the_moe_30b() {
+        use super::{layer_drop, prune_sections, reap, teal};
+        for (model, moe, prune) in [("0.6B", false, teal::SECTION), ("30B", true, reap::SECTION)] {
+            let gears = prune_sections(10, moe);
+            assert!(gears.contains(&prune), "{model}: level 10 prunes by {prune}: {gears:?}");
+            assert!(!gears.contains(&layer_drop::SECTION), "{model}: level 10 drops a layer: {gears:?}");
+        }
+    }
+
     #[test]
     fn a_prompt_chunk_the_run_was_told_is_the_chunk_the_card_reads_below_its_floor_too() {
         use super::card_chunk;
