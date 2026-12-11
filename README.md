@@ -219,7 +219,7 @@ lemur reserves the KV cache for the prompt and `--max-tokens` at once, and a run
 lemur: --kv-f32 and --max-tokens 119000 need 26.5 GiB on card 1 for 119003 positions of KV cache beside this placement's 28 layers, and it has 23.7 GiB free: it fits --max-tokens 104795, or drop --kv-f32: the default cache fits --max-tokens 119000
 ```
 
-Every length lemur names or accepts runs. Where it refuses, it does so less than 2% short of where the card actually runs out of memory.
+In lemur's own test, that refusal took 0.16 s, before anything loaded, and the length it names was answering after 0.4 s; before this check, the same request failed with a CUDA out-of-memory error after about 1.3 s. Every length lemur names or accepts runs. Where it refuses, it does so less than 2% short of where the card actually runs out of memory.
 
 ## Go deeper
 
