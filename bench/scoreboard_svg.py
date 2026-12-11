@@ -147,7 +147,7 @@ def alt():
     for title, commit, _, bars in DECODE:
         parts = [f"{'lemur' if k in ('lemur', 'warp') else NAME[k]}{' ' + label if label else ''} {num(v, 'tps')}"
                  for k, v, label in bars]
-        d.append(f"{title.replace(' · ', ', ')}, {commit.split(' · ', 1)[1] if ' · ' in commit else commit}: "
+        d.append(f"{title.replace(' · ', ', ')}{', ' + commit.split(' · ', 1)[1] if ' · ' in commit else ''}: "
                  + ", ".join(parts))
     p = []
     for title, _, higher, bars in PROMPT:

@@ -571,7 +571,7 @@ server, with `--layers 48 --vram-experts 8 --experts-file none` and the
 model's `.warp` file beside it. The prompt is the RULER needle-in-a-haystack document of the tables
 below; each run generates 256 tokens with the end of text ignored, and the needle was found in every
 run. Medians of 3, one process per run, a warm-up run excluded, all runs listed. **The warp rows are
-beta: the sense rail has not yet judged any level on the 30B**, and each warp level's text differs
+beta: the sense rail has judged level 1 only on the 30B, at `99b0737`: it passes (agreement 99.19%, perplexity −0.87%, exact 40/40, needles 10/10); one prompt's correct answer repeats a phrase four times while listing twenty days, and is excused by hand. Levels 2 to 10 are not yet judged**, and each warp level's text differs
 from STRICT's, as the text column says.
 
 lemur was timed alone. The llama.cpp `aa16847` figures are the ones already on this board, not re-run:
