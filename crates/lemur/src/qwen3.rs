@@ -3754,7 +3754,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_prompt_that_copies_the_next_layers_guessed_experts_ahead_reads_to_the_same_bits() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // Three MoE layers in a row, so each of the first two guesses the next one's experts and
         // copies them ahead on the copy stream (G13); the only test where a MoE layer is followed by
         // another. With room for every expert the guesses are copied, with room for three some are
@@ -3809,7 +3809,7 @@ pub(crate) mod tests {
 
     #[test]
     fn experts_copied_from_the_pinned_arena_read_the_prompt_to_the_same_bits_as_experts_repacked_as_they_go() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // With no budget every expert is copied for its chunk, with room for three residents are
         // admitted and evicted, in the prompt and in the 64 tokens decoded after it: each from the
         // arena built at load, and each repacked as it goes without one. The same bits and the
@@ -3879,7 +3879,7 @@ pub(crate) mod tests {
 
     #[test]
     fn four_bit_experts_streamed_from_their_records_give_the_bits_of_the_same_weights_widened_to_q8_0() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // Every expert of the tiny model gets random Q4_0 weights in a record. A second file holds the
         // same weights widened to Q8_0 (q - 8, the same scale) where the GGUF keeps its experts. The
         // 4-bit gear on the ORIGINAL file — whose experts are other weights entirely — must read the
@@ -4019,7 +4019,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_decoded_token_has_the_same_bits_whether_its_experts_run_on_the_cpu_or_the_card() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // Decode with no VRAM for experts runs every chosen expert on the CPU; with room for all of
         // them, each is copied to the card the first time it is chosen and runs there. Which experts
         // sit where must not reach the text: the logits of every step are the same bits both ways.

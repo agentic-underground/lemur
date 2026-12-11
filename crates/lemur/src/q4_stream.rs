@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn a_packed_sidecar_streamed_on_the_card_reads_to_the_bits_of_its_records_widened_to_q8_0() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // The pack half's records, through the adapter, on the card: the prompt and 16 decoded tokens
         // must be the bits of the same records widened to Q8_0 (q - 8, the same scale) run the default
         // way, with every expert streamed once and none on the CPU.

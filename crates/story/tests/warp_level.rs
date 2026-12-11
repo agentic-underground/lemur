@@ -59,3 +59,31 @@ fn a_script_reads_the_warp_level_a_run_engaged_from_one_field() {
     // Level 2's rows are the CPU's: a card asked for 2 runs level 1's arithmetic and says 1.
     assert_eq!(run(&["--vram", "28", "--warp-speed=2"]), vec![1], "level 2, wholly on a card, runs level 1");
 }
+
+/// STORY — someone with the 30B on one card asks for --warp-speed=2, and the experts the CPU runs
+/// beside the card take level 2's rows (`quant::matmul_expert`, G04) where the CPU has AVX-VNNI: the
+/// run says 2, not 1, because its text is not level 1's. Level 3 adds nothing a card run of the 30B
+/// takes (its int8 attention is the 0.6B's on these cards, and the CPU runs no attention here), so it
+/// runs, and says, level 2's. With no expert budget every expert runs on the CPU.
+#[test]
+fn a_30b_on_a_card_says_level_2_where_the_cpu_runs_its_experts_in_level_2s_rows() {
+    const MOE_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
+    let _file = story::model_lock(MOE_FILE);
+    let path = match model(MOE_FILE) {
+        Ok(p) => p,
+        Err(skip) => return println!("{skip}"),
+    };
+    if !Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi");
+    }
+    let m = path.to_str().unwrap();
+    let run = |level: &str| levels(&["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--experts-file", "none", level]);
+    if run("--warp-speed=1") == vec![0] {
+        return println!("SKIPPED — warp did not take on this card (it needs mma over s8)");
+    }
+    assert_eq!(run("--warp-speed=1"), vec![1], "level 1");
+    let vnni = std::fs::read_to_string("/proc/cpuinfo").map(|c| c.lines().any(|l| l.starts_with("flags") && l.split_whitespace().any(|f| f == "avx_vnni"))).unwrap_or(false);
+    let two = if vnni { 2 } else { 1 };
+    assert_eq!(run("--warp-speed=2"), vec![two], "level 2 with the experts on the CPU, which has AVX-VNNI: {vnni}");
+    assert_eq!(run("--warp-speed=3"), vec![two], "level 3 runs level 2's on the 30B");
+}
