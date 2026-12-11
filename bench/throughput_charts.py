@@ -60,11 +60,11 @@ DECODE = [
      {"lemur": 21.1, "llama.cpp": 27.8}),
 ]
 PROMPT = [
-    # lemur c82bdc9, llama.cpp and vLLM re-raced together in one hold.
-    ("Qwen3-0.6B", "264-token prompt", GPU_3090,
-     {"lemur": 39411.5, "llama.cpp": 20564.0, "vLLM": 32981.2}),
-    ("Qwen3-0.6B", "528-token prompt", GPU_3090,
-     {"lemur": 47008.8, "llama.cpp": 23776.3, "vLLM": 51040.2}),
+    # lemur 3cfb256, timed alone; llama.cpp from the 75e84bd re-race and vLLM from the ffd9621 race, both 2026-12-09.
+    ("Qwen3-0.6B", "264-token prompt · rivals as recorded 2026-12-09", GPU_3090,
+     {"lemur": 33798.5, WARP1: 48026.2, "llama.cpp": 20264.0, "vLLM": 32825.0}),
+    ("Qwen3-0.6B", "528-token prompt · rivals as recorded 2026-12-09", GPU_3090,
+     {"lemur": 44025.7, WARP1: 58034.7, "llama.cpp": 23925.0, "vLLM": 51231.0}),
     # lemur 7250d25, llama.cpp and OpenVINO GenAI re-raced together, each at its fastest median thread count.
     ("Qwen3-0.6B", "264-token prompt · each at its fastest thread count", CPU_SERVER,
      {"lemur": 1272.5, "llama.cpp": 718.6, "OpenVINO GenAI": 1523.5}),
@@ -98,7 +98,7 @@ FONT = "Inter,'Segoe UI',Helvetica,Arial,sans-serif"
 
 
 def fmt(v):
-    return f"{v:,.0f}" if v >= 1000 else f"{v:.1f}"
+    return f"{int(v + 0.5):,}" if v >= 1000 else f"{v:.1f}"
 
 
 def verdict(values):
@@ -178,7 +178,7 @@ def bars():
 
 
 def table():
-    W, L, RX = 1480, 32, 1448
+    W, L, RX = 1640, 32, 1608
     cols = present()
     CW = 112                    # one runtime column
     C0, C1 = L, 300             # benchmark, hardware
@@ -194,7 +194,8 @@ def table():
         body.append(text(C1, y, "Hardware", 11, MUTED, 600))
         for i, r in enumerate(cols):
             body.append(f'<rect x="{CR + i * CW}" y="{y - 9}" width="8" height="8" rx="1" fill="{COLOUR[r]}"/>')
-            body.append(text(CR + i * CW + 12, y, r, 11, MUTED, 600))
+            head = r.removeprefix("lemur ").replace(" (beta, opt-in)", " (beta)")
+            body.append(text(CR + i * CW + 12, y, head, 11, MUTED, 600))
         body.append(text(RX, y, "Result", 11, MUTED, 600, "end"))
         body.append(f'<line x1="{L - 8}" x2="{RX + 8}" y1="{y + 8}" y2="{y + 8}" stroke="{RULE}"/>')
         y += 8
