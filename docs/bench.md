@@ -564,6 +564,40 @@ measured.
 A process outside the race uses both cards in bursts; every run is logged against it, and a row
 with a run it overlapped was run again whole.
 
+## WARP_SPEED on the 30B, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `f62fa45`, 2026-12-11
+
+The first timed rows of the warp ladder on the 30B. Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the
+server, with `--layers 48 --vram-experts 8 --experts-file none` and the
+model's `.warp` file beside it. The prompt is the RULER needle-in-a-haystack document of the tables
+below; each run generates 256 tokens with the end of text ignored, and the needle was found in every
+run. Medians of 3, one process per run, a warm-up run excluded, all runs listed. **The warp rows are
+beta: the sense rail has not yet judged any level on the 30B**, and each warp level's text differs
+from STRICT's, as the text column says.
+
+lemur was timed alone. The llama.cpp `aa16847` figures are the ones already on this board, not re-run:
+prompt and decode from *Reading the prompt, and decode after it*, from ready from *The first token,
+from launch and from ready*. A ratio above 1 means lemur is ahead.
+
+| prompt tokens | lemur | decode tok/s | runs | × llama.cpp | from ready | runs | × llama.cpp | peak VRAM | text |
+|---|---|---|---|---|---|---|---|---|---|
+| 240 | STRICT | 43.4 | 44.5 · 43.4 · 42.3 | 1.46× | 2.34 s | 2.32 · 2.34 · 2.38 | 0.66× | 9,924 MiB | same text every run |
+| 240 | level 1 | 41.6 | 42.8 · 41.6 · 41.6 | 1.40× | 2.29 s | 2.28 · 2.30 · 2.29 | 0.68× | 10,788 MiB | differs from STRICT from byte 653 |
+| 240 | level 6 | 121.1 | 118.6 · 121.3 · 121.1 | 4.06× | 1.68 s | 1.71 · 1.68 · 1.67 | 0.92× | 13,292 MiB | differs from STRICT from the first byte |
+| 240 | level 9 | 153.2 | 154.1 · 153.2 · 152.8 | 5.14× | 1.61 s | 1.61 · 1.70 · 1.60 | 0.96× | 11,308 MiB | differs from STRICT from the first byte |
+| 240 | level 10, 4-bit experts on (see below) | 68.7 | 68.7 · 68.6 · 68.8 | 2.31× | 10.55 s | 10.55 · 10.57 · 10.54 | 0.15× | 11,340 MiB | differs from STRICT from the first byte |
+| 1008 | STRICT | 34.2 | 34.8 · 34.0 · 34.2 | 1.16× | 2.93 s | 2.92 · 2.99 · 2.93 | 1.01× | 10,116 MiB | same text every run |
+| 1008 | level 1 | 34.7 | 35.4 · 34.6 · 34.7 | 1.17× | 2.67 s | 2.63 · 2.67 · 2.68 | 1.11× | 10,980 MiB | differs from STRICT from byte 438 |
+| 1008 | level 6 | 101.8 | 101.8 · 99.8 · 103.2 | 3.44× | 1.81 s | 1.81 · 1.96 · 1.81 | 1.63× | 13,516 MiB | differs from STRICT from the first byte |
+| 1008 | level 9 | 132.7 | 133.2 · 132.7 · 132.6 | 4.48× | 1.91 s | 1.88 · 1.93 · 1.91 | 1.55× | 11,660 MiB | differs from STRICT from the first byte |
+| 1008 | level 10, 4-bit experts on (see below) | 69.6 | 69.5 · 69.6 · 69.7 | 2.35× | 11.52 s | 11.51 · 11.52 · 11.55 | 0.26× | 11,788 MiB | differs from STRICT from the first byte |
+
+llama.cpp's figures: 240 tokens, decode 29.8 tok/s and from ready 1.55 s; 1008 tokens, decode 29.6 tok/s and from ready 2.96 s.
+
+**After a 240-token prompt, lemur decodes 1.46× llama.cpp at STRICT, 4.06× at level 6 and 5.14× at level 9; after 1008 tokens, 1.16×, 3.44× and 4.48×. From ready, lemur is behind at 240 tokens at every level, from 0.66× at STRICT to 0.96× at level 9, and ahead at 1008 at STRICT and levels 1, 6 and 9, 1.01× to 1.63×. Level 10 with its 4-bit experts on is behind at both lengths.**
+
+Level 10 at this commit ran with its 4-bit experts on, and its time from ready is 10.55 s at 240 tokens and 11.52 s at 1008 tokens. A fix that holds the 4-bit experts off unless asked is landing; this table shows level 10 re-timed once it is in.
+
+Peak VRAM is the most memory lemur's processes held, sampled through the warm-up and the timed runs. **From ready here is lemur's own clock**: its timing line, from READY to the first token. It is not the clock of the lemur rows in *The first token, from launch and from ready*, so do not compare lemur's from-ready across the two tables; and llama.cpp's figure is that table's harness clock, so the from-ready ratio compares two instruments.
 ## Reading the prompt, and decode after it — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `ffd9621`, 2026-12-09
 
 Every race above times decode after a short prompt. This one also times how fast each runtime

@@ -28,9 +28,9 @@ It is small enough to read. And every speed claim below is a committed measureme
   <img src="docs/scoreboard.svg" alt="lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmark medians. Writing the answer: lemur 596.8 tokens per second on Qwen3-0.6B on an RTX 3090 against llama.cpp 426.5 and vLLM 386.5; on the Core i9-13900F CPU lemur 66.6 against OpenVINO GenAI 70.1; on Qwen3-30B-A3B lemur 76.5 against llama.cpp 29.5 on an RTX 3090 and 50.9 against 26.7 on an RTX 3060. Reading the prompt: lemur is fastest at 264 tokens on the card and on the CPU; vLLM leads by 1.015 times and OpenVINO GenAI by 1.11 times at 528 tokens. First token on the 30B: lemur is sooner from launch at every length; from a ready model llama.cpp is sooner at 240 and 1,008 tokens." width="100%">
 </p>
 
-**Where lemur leads.** Writing the answer on a graphics card: 1.40× llama.cpp and 1.54× vLLM on the small model. On the 30B model, 2.6× llama.cpp on a 24 GB card and 1.9× on a 12 GB one. Reading a 264-token prompt, on the card and on the CPU.
+**Where lemur leads.** Writing the answer on a graphics card: 1.40× llama.cpp and 1.54× vLLM on the small model. On the 30B model, 2.6× llama.cpp on a 24 GB card and 1.9× on a 12 GB one. Reading a 264-token prompt, on the card and on the CPU. With WARP_SPEED on, in beta, the 30B decodes 4.06× llama.cpp at level 6 and 5.14× at level 9 after a 240-token prompt on a 24 GB card; the sense rail has not yet judged any level on the 30B.
 
-**Where lemur is behind.** OpenVINO GenAI decodes 1.05× faster on the CPU and reads a 528-token prompt 1.11× faster. vLLM reads a 528-token prompt 1.015× faster on the card. And from a model that is already loaded, llama.cpp's server reaches the 30B's first token sooner at 240 and 1,008 tokens.
+**Where lemur is behind.** OpenVINO GenAI decodes 1.05× faster on the CPU and reads a 528-token prompt 1.11× faster. vLLM reads a 528-token prompt 1.015× faster on the card. And from a model that is already loaded, llama.cpp's server reaches the 30B's first token sooner at 240 and 1,008 tokens. In the beta warp rows it is still sooner at 240 tokens at every level timed: lemur is 0.66× its pace at STRICT and 0.96× at level 9.
 
 Those rows are the work list. [bench](docs/bench.md) has every run behind every bar, with its commit, hardware and date.
 
