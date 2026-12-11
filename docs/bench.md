@@ -1066,6 +1066,44 @@ let's try to figure out what". **No other build was run at this length**, so the
 time and no reference text to compare it with. The run shows that the fact was found, not that the
 text matches an earlier build's. The bit test above does not reach this length.
 
+## WARP level 1 reads a 30B prompt in one chunk where that is faster, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), 2026-12-12
+
+At WARP level 1, lemur reads a Qwen3-30B-A3B prompt in one chunk instead of its default chunks when
+the card's memory makes that faster. How long a prompt it takes in one piece depends on how much of
+the model's experts the card holds: up to 9,699 tokens with 21 GiB of experts on a 24 GB card, and up
+to 21,000 with 8 GiB on a 12 GB card. Longer prompts, a card holding every expert or none, and
+level 5's 4-bit experts keep the default chunks. It is a level-1 gear and not the default because an
+expert's output depends on how many rows of its chunk chose it, which picks the multiplication
+kernel and so the order of its sums: in an earlier sweep one longer prompt's text changed. The cap
+landed in `e77e196`.
+
+Both arms at `--warp-speed=1`, one forced to the default chunks (`--prompt-chunk 1312`) and one to a
+single chunk, `--vram 48`, `--experts-file none`, 16 tokens. Two rounds, the order of the arms
+swapped in the second, and each figure is the mean of the two; the clock runs from the model being
+ready to the first token. Prompt lengths are counted on the 30B's tokenizer. The 24 GB rows are the
+RTX 3090 as it is, with `--vram-experts 21`. **The 12 GB rows are emulated on the same RTX 3090**:
+12,288 MiB of the card held by another process, and `--vram-experts 8`. At every length the two arms
+wrote the same text.
+
+| card | experts on the card | prompt tokens | default chunks | one chunk | change |
+|---|---|---|---|---|---|
+| 24 GB | 21 GiB | 3,203 | 4.26 s | **3.75 s** | 0.51 s sooner |
+| 24 GB | 21 GiB | 6,965 | 7.04 s | **6.64 s** | 0.40 s sooner |
+| 24 GB | 21 GiB | 9,665 | 9.75 s | **9.52 s** | 0.23 s sooner |
+| 24 GB | 21 GiB | 13,930 | **13.96 s** | 14.14 s | 0.17 s later, so it keeps the default |
+| 24 GB | 21 GiB | 20,895 | **21.96 s** | 24.00 s | 2.04 s later, so it keeps the default |
+| 12 GB (emulated) | 8 GiB | 3,203 | 7.54 s | **5.70 s** | 1.84 s sooner |
+| 12 GB (emulated) | 8 GiB | 6,965 | 15.73 s | **11.21 s** | 4.52 s sooner |
+| 12 GB (emulated) | 8 GiB | 13,930 | 32.44 s | **20.54 s** | 11.90 s sooner |
+| 12 GB (emulated) | 8 GiB | 20,895 | 48.07 s | **26.88 s** | 21.19 s sooner, 1.79× |
+
+**On the 12 GB card, one chunk reads 20,895 tokens to the first token in 26.9 s instead of 48.1 s.**
+With few experts on the card, the default chunks copy the same experts in again for each chunk; one
+chunk copies each once (14,793 MiB copied in against 8,477 MiB at 3,203 tokens). On the 24 GB card
+the gain is under 0.6 s and turns into a loss past about 10,000 tokens, which is where the cap
+stops. Level 1's sense rail, run with this gear at its earlier, lower cap on both cards, matched
+published level 1.
+
 ## A 65k document at WARP level 1, beta, against llama.cpp — Qwen3-30B-A3B on one RTX 3090 (24 GB), 2026-12-12
 
 Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, lemur at `a9fb321`, a branch build

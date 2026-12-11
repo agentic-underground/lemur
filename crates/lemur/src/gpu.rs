@@ -4251,7 +4251,10 @@ pub fn card_level(asked: u8, g: CardGears) -> u8 {
 /// card of `sms` multiprocessors. A chunk of b rows launches nkv * ceil(b * G / 64) blocks, and the
 /// card runs sms * FLASH_BLOCKS_PER_SM at a time: a part-filled last wave costs as long as a full one.
 /// The fewest whole waves at or past floor's blocks, and the most rows that launch exactly them; the
-/// floor itself with no card, or none within twice it. No bit of a row depends on the chunk around it.
+/// floor itself with no card, or none within twice it. A dense row's bits do not depend on the chunk
+/// around it. A MoE row's expert outputs do: an expert that fewer than GEMM_MIN (32) of the chunk's
+/// rows chose multiplies in q8_0_matmul, and one that 32 or more chose in the 64×64 GEMM, which sums
+/// in another order, so a different chunk size can move a row's last bits and its text at a near-tie.
 pub fn whole_wave_chunk(floor: usize, sms: Option<usize>, n_head: usize, n_kv: usize) -> usize {
     let Some(sms) = sms else { return floor };
     let slots = sms * FLASH_BLOCKS_PER_SM;

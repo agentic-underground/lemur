@@ -43,6 +43,8 @@ pub struct Model {
     ssd_layers: usize,
     /// VRAM bytes given to a MoE's experts; 0 is none.
     expert_budget: u64,
+    /// Bytes of the experts in the card's layers, set with `expert_budget` by `cache_experts_in_vram`.
+    expert_total: u64,
     /// Where the experts' use counts are read and written; None keeps none.
     experts_file: Option<PathBuf>,
     /// Lay every expert out split in pinned RAM at load ([`gpu::Gpu::pin_experts`]); off unless asked.
@@ -91,6 +93,29 @@ pub struct Model {
 fn card_chunk(told: Option<usize>, floor: usize) -> usize {
     told.unwrap_or_else(|| (DEFAULT_PROMPT_CHUNK as usize).max(floor))
 }
+
+/// Whether a warp card reads a MoE prompt of `prompt` tokens in one chunk (prompt.whole, level 1),
+/// given `budget` bytes of VRAM for experts out of the `experts` bytes the card's layers hold.
+/// A card holding every expert, or none, keeps the default chunks. Otherwise the cap is
+/// WHOLE_PROMPT_TOKENS over the share of the experts the budget holds, at most WHOLE_PROMPT_MAX:
+/// the less a card holds, the more one chunk saves, since an expert fewer than GEMM_MIN rows of a
+/// chunk chose runs on the CPU or is copied again for the next chunk, and one chunk gives it more rows.
+pub fn whole_prompt(prompt: usize, budget: u64, experts: u64) -> bool {
+    if budget == 0 || budget >= experts {
+        return false;
+    }
+    let cap = (WHOLE_PROMPT_TOKENS as u128 * experts as u128 / budget as u128).min(WHOLE_PROMPT_MAX as u128);
+    prompt as u128 <= cap
+}
+
+/// prompt.whole's cap at a budget that holds every expert (`whole_prompt`): fitted to the 30B at WARP
+/// level 1, where one chunk was faster at 9,665 tokens and slower at 13,930 on a 3090 holding 73% of
+/// its experts.
+pub const WHOLE_PROMPT_TOKENS: usize = 7_100;
+
+/// The longest prompt prompt.whole reads in one chunk: past the longest the 30B was measured at
+/// (20,895 tokens), the default chunks.
+pub const WHOLE_PROMPT_MAX: usize = 21_000;
 
 /// What `Model::warp_prune` did: G24 at --warp level 7.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -307,6 +332,7 @@ impl Model {
             vram_layers: 0,
             ssd_layers: 0,
             expert_budget: 0,
+            expert_total: 0,
             experts_file: Some(path.with_extension("experts.json")),
             pin_experts: false,
             ssd_ranges: Vec::new(),
@@ -432,6 +458,7 @@ impl Model {
         }
         g.cache_experts(bytes, prior)?;
         self.expert_budget = bytes;
+        self.expert_total = all;
         Ok(())
     }
 
@@ -863,6 +890,7 @@ impl Model {
         let none = || format!("{} has no {} section: `lemur warp-pack` writes it", side.display(), q4::SECTION);
         let bytes = self.experts_q4_sidecar()?.ok_or_else(none)?;
         self.expert_budget = bytes;
+        self.expert_total = bytes;
         self.q4 = true;
         Ok(Some((side, bytes)))
     }
@@ -961,11 +989,14 @@ impl Model {
     /// Positions the card reads a `prompt`-token prompt at once when the whole model is in VRAM.
     pub fn gpu_prompt_chunk(&self, prompt: usize) -> usize {
         // A model with experts attends in the f32 flash kernel: past two chunks of its floor, the floor
-        // rounds up to whole waves of that kernel's blocks on the card (1312 on a 3090), the same bits
-        // a row at any chunk size.
+        // rounds up to whole waves of that kernel's blocks on the card (1312 on a 3090). Its expert
+        // outputs follow the chunk (`gpu::whole_wave_chunk`), so warp's prompt.whole is a level-1 gear.
         let c = &self.net.cfg;
+        let warp = self.gpu.as_ref().map_or(0, gpu::Gpu::warp_level);
         let floor = if self.net.moe_layers().is_empty() {
             DENSE_PROMPT_CHUNK
+        } else if warp >= 1 && whole_prompt(prompt, self.expert_budget, self.expert_total) {
+            prompt.max(1)
         } else {
             gpu::moe_prompt_chunk(MOE_PROMPT_CHUNK, prompt, gpu::sm_count(), c.n_head, c.n_kv)
         };
@@ -1164,6 +1195,34 @@ const CPU_ALONE_FROM: u8 = 1;
 
 #[cfg(test)]
 mod tests {
+    /// prompt.whole on the 30B at WARP level 1, ready to first token against level 1's default chunks
+    /// (p104): a 3090 with 21 GiB of experts won at 3,203, 6,965 and 9,665 tokens and lost at 13,930
+    /// and 20,895; a 12 GiB card with 8 GiB won at all four lengths it ran, 3,203 to 20,895. A card
+    /// with no expert cache, or one holding every expert, or a prompt past the longest measured,
+    /// keeps the default.
+    #[test]
+    fn a_whole_prompt_chunk_is_taken_where_the_30b_sweep_measured_it_faster() {
+        use super::whole_prompt;
+        const GIB: u64 = 1 << 30;
+        let experts: u64 = 48 * 128 * 3 * 768 * 2048 * 34 / 32;
+        for (prompt, budget, whole) in [
+            (3_203, 21 * GIB, true),
+            (6_965, 21 * GIB, true),
+            (9_665, 21 * GIB, true),
+            (13_930, 21 * GIB, false),
+            (20_895, 21 * GIB, false),
+            (3_203, 8 * GIB, true),
+            (6_965, 8 * GIB, true),
+            (13_930, 8 * GIB, true),
+            (20_895, 8 * GIB, true),
+            (21_001, 8 * GIB, false),
+            (3_203, 0, false),
+            (13_930, experts, false),
+        ] {
+            assert_eq!(whole_prompt(prompt, budget, experts), whole, "{prompt} tokens, {} MiB of {} MiB of experts", budget >> 20, experts >> 20);
+        }
+    }
+
     /// Level 10's gear set drops no layer, on the dense 0.6B or the MoE 30B: on the 0.6B dropping
     /// its calibrated layer cost +29 PPL points and 8 exact answers (sense rail, probe 6dc2e82).
     /// Level 10 still prunes by the level-7 section of each.

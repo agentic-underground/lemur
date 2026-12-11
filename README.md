@@ -124,6 +124,7 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 
 - At level 1, on Qwen3-0.6B it reads prompts 1.07× and 1.09× faster, fastest of every runtime raced. It changed the text on 7 of 29 test prompts.
 - On Qwen3-30B-A3B it reached the first token 1.24× sooner on a 1,064-token prompt. Three answers came out byte for byte the same.
+- On Qwen3-30B-A3B, level 1 reads a prompt in one chunk where the card's memory makes that faster: up to about 9,700 tokens on a 24 GB card holding 21 GiB of experts, and up to 21,000 on a 12 GB card holding 8 GiB. On the 12 GB card, emulated on an RTX 3090, a 20,895-token prompt reaches its first token in 26.9 s instead of 48.1 s; on the 24 GB card it is 0.23 to 0.51 s sooner. The text was the same either way on these prompts, but in general one chunk can change it, which is why this is a warp gear.
 
 Levels 3 to 6 pass the sense rail on Qwen3-0.6B on the card, measured with this release's level-3 fix (one RTX 3090, every layer on the card, greedy, 69 prompts, perplexity over 17,841 tokens):
 
