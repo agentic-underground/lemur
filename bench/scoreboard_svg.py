@@ -21,8 +21,8 @@ CPU = "Core i9-13900F, CPU only"
 # One row: (title, lemur commit line, higher_is_better, [(runtime, value, label)]).
 # runtime is lemur, warp, llama, vllm or ov. label is drawn after the number; "" for none.
 DECODE = [
-    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur f62fa45", True,
-     [("lemur", 593.1, "STRICT (default)"), ("warp", 605.9, "WARP L9 (beta, opt-in)"),
+    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur 3cfb256", True,
+     [("lemur", 593.5, "STRICT (default)"), ("warp", 605.3, "WARP L9 (beta, opt-in)"),
       ("llama", 427.4, ""), ("vllm", 386.6, "")]),
     (f"Qwen3-0.6B · {CPU} · after 264 tokens", "lemur f62fa45", True,
      [("lemur", 71.2, "STRICT (default)"), ("warp", 67.6, "WARP L1 (beta, opt-in)"),
@@ -39,10 +39,12 @@ DECODE = [
      [("lemur", 50.9, "STRICT (default)"), ("llama", 26.7, "")]),
 ]
 PROMPT = [
-    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 3cc6c36", True,
-     [("lemur", 42074, ""), ("llama", 20314, ""), ("vllm", 32493, "")]),
-    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 3cc6c36", True,
-     [("lemur", 50029, ""), ("llama", 23446, ""), ("vllm", 50766, "")]),
+    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 3cfb256", True,
+     [("lemur", 33799, "STRICT (default)"), ("warp", 48026, "WARP L1 (beta, opt-in)"), ("llama", 20264, ""),
+      ("vllm", 32825, "")]),
+    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 3cfb256", True,
+     [("lemur", 44026, "STRICT (default)"), ("warp", 58035, "WARP L1 (beta, opt-in)"), ("llama", 23925, ""),
+      ("vllm", 51231, "")]),
     (f"Qwen3-0.6B · {CPU} · 264 tokens", "lemur 2dde7b5", True,
      [("lemur", 1811, ""), ("llama", 851, ""), ("ov", 1517, "")]),
     (f"Qwen3-0.6B · {CPU} · 528 tokens", "lemur 2dde7b5", True,

@@ -30,11 +30,11 @@ COLOUR = {
 
 # (model, workload, hardware, {runtime: tok/s})
 DECODE = [
-    # lemur f62fa45, the WARP_SPEED beta rows; rivals as already on the board.
+    # lemur 3cfb256 on the card and f62fa45 on the CPU, the WARP_SPEED beta rows; rivals as already on the board.
     ("Qwen3-0.6B", "256 tokens after a 264-token prompt", GPU_3090,
-     {"lemur": 624.6, WARP9: 636.4, "llama.cpp": 442.9, "vLLM": 391.4}),
+     {"lemur": 626.9, WARP9: 636.3, "llama.cpp": 442.9, "vLLM": 391.4}),
     ("Qwen3-0.6B", "256 tokens after a 528-token prompt", GPU_3090,
-     {"lemur": 593.1, WARP9: 605.9, "llama.cpp": 427.4, "vLLM": 386.6}),
+     {"lemur": 593.5, WARP9: 605.3, "llama.cpp": 427.4, "vLLM": 386.6}),
     ("Qwen3-0.6B", "256 tokens after a 264-token prompt", CPU_SERVER,
      {"lemur": 71.2, WARP1: 67.6, "llama.cpp": 63.0, "OpenVINO GenAI": 70.1}),
     ("Qwen3-0.6B", "256 tokens after a 528-token prompt", CPU_SERVER,
