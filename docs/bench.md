@@ -609,15 +609,47 @@ Level 10 at `f62fa45` above ran with its rotated 4-bit experts on. At `faffa39` 
 | prompt tokens | lemur | decode tok/s | runs | × llama.cpp | from ready | runs | × llama.cpp | peak VRAM | text |
 |---|---|---|---|---|---|---|---|---|---|
 | 240 | level 9 | 153.2 | 154.1 · 153.2 · 152.8 | 5.14× | 1.61 s | 1.61 · 1.70 · 1.60 | 0.96× | 11,308 MiB | differs from STRICT from the first byte |
-| 240 | level 10, 4-bit experts held, at `faffa39` | 152.0 | 152.0 · 150.7 · 152.3 | 5.10× | 1.66 s | 1.66 · 1.68 · 1.66 | 0.93× | 11,340 MiB | differs from STRICT from the first byte |
+| 240 | level 10, 4-bit experts held, at `faffa39` (contains the hold `0523012`) | 152.0 | 152.0 · 150.7 · 152.3 | 5.10× | 1.66 s | 1.66 · 1.68 · 1.66 | 0.93× | 11,340 MiB | differs from STRICT from the first byte |
 | 1008 | level 9 | 132.7 | 133.2 · 132.7 · 132.6 | 4.48× | 1.91 s | 1.88 · 1.93 · 1.91 | 1.55× | 11,660 MiB | differs from STRICT from the first byte |
-| 1008 | level 10, 4-bit experts held, at `faffa39` | 132.4 | 132.7 · 132.1 · 132.4 | 4.47× | 1.81 s | 1.83 · 1.81 · 1.80 | 1.63× | 11,724 MiB | differs from STRICT from the first byte |
+| 1008 | level 10, 4-bit experts held, at `faffa39` (contains the hold `0523012`) | 132.4 | 132.7 · 132.1 · 132.4 | 4.47× | 1.81 s | 1.83 · 1.81 · 1.80 | 1.63× | 11,724 MiB | differs from STRICT from the first byte |
 | 3840 | level 9 | 123.3 | 123.3 · 123.5 · 123.3 | 4.19× | 2.85 s | 2.85 · 2.85 · 2.88 | 2.81× | 11,596 MiB | differs from STRICT from the first byte |
-| 3840 | level 10, 4-bit experts held, at `faffa39` | 124.2 | 124.4 · 123.9 · 124.2 | 4.22× | 2.76 s | 2.75 · 2.77 · 2.76 | 2.90× | 11,660 MiB | differs from STRICT from byte 44 |
+| 3840 | level 10, 4-bit experts held, at `faffa39` (contains the hold `0523012`) | 124.2 | 124.4 · 123.9 · 124.2 | 4.22× | 2.76 s | 2.75 · 2.77 · 2.76 | 2.90× | 11,660 MiB | differs from STRICT from byte 44 |
 
 **With its 4-bit experts held, level 10 times the same as level 9 on the 30B, within 10% at every length: from ready 1.66 / 1.81 / 2.76 s against level 9's 1.61 / 1.91 / 2.85 s, decode 152.0 / 132.4 / 124.2 tok/s against 153.2 / 132.7 / 123.3, at 240, 1008, 3840 tokens. On the 30B, level 10 adds no speed over level 9 yet.**
 
 Peak VRAM is the most memory lemur's processes held, sampled through the warm-up and the timed runs. **From ready here is lemur's own clock**: its timing line, from READY to the first token. It is not the clock of the lemur rows in *The first token, from launch and from ready*, so do not compare lemur's from-ready across the two tables; and llama.cpp's figure is that table's harness clock, so the from-ready ratio compares two instruments.
+## WARP_SPEED on Qwen3-0.6B, beta — one RTX 3090 (24 GB), lemur at `f62fa45`, 2026-12-11
+
+The warp ladder timed on the small model. Qwen3-0.6B Q8_0 in a container on one RTX 3090 (24 GB) of
+the server, with the model's `.warp` and placement files beside it. The prompt is the RULER
+needle-in-a-haystack document; each run generates 256 tokens with the end of text ignored, and the
+needle was found in every run. Medians of 3, one process per run, a warm-up run excluded, all runs
+listed. **The warp rows are beta**, and each warp level's text differs from STRICT's, as the text
+column says.
+
+lemur was timed alone. The llama.cpp `aa16847` and vLLM 0.25.1 (W8A8) figures are the ones already on
+this board, not re-run. A ratio above 1 means lemur decodes faster.
+
+| prompt tokens | lemur | decode tok/s | runs | × llama.cpp | × vLLM | from ready | runs | text |
+|---|---|---|---|---|---|---|---|---|
+| 264 | STRICT | 624.6 | 624.6 · 624.6 · 623.8 | 1.41× | 1.60× | 8 ms | 8 · 8 · 8 | same text every run; repeats after the answer ends† |
+| 264 | level 1 | 635.9 | 635.7 · 636.0 · 635.9 | 1.44× | 1.62× | 5 ms | 5 · 6 · 5 | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
+| 264 | level 6 | 636.2 | 636.2 · 635.8 · 636.4 | 1.44× | 1.63× | 6 ms | 6 · 6 · 6 | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
+| 264 | level 9 | 636.4 | 636.9 · 636.4 · 636.1 | 1.44× | 1.63× | 7 ms | 7 · 7 · 7 | differs from STRICT from byte 130 |
+| 264 | level 10 | 637.1 | 637.1 · 637.3 · 635.5 | 1.44× | 1.63× | 7 ms | 7 · 7 · 7 | differs from STRICT from byte 130 |
+| 528 | STRICT | 593.1 | 592.3 · 593.3 · 593.1 | 1.39× | 1.53× | 12 ms | 12 · 12 · 12 | same text every run; repeats after the answer ends† |
+| 528 | level 1 | 605.6 | 605.6 · 606.3 · 605.6 | 1.42× | 1.57× | 9 ms | 9 · 9 · 9 | differs from STRICT from byte 287; after the answer ends, a span repeats 6 or more times back to back† |
+| 528 | level 6 | 606.4 | 606.4 · 607.4 · 606.0 | 1.42× | 1.57× | 10 ms | 10 · 10 · 10 | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
+| 528 | level 9 | 605.9 | 606.4 · 605.9 · 605.5 | 1.42× | 1.57× | 11 ms | 11 · 11 · 11 | differs from STRICT from byte 130 |
+| 528 | level 10 | 606.1 | 606.5 · 606.1 · 605.4 | 1.42× | 1.57× | 11 ms | 11 · 11 · 11 | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
+
+Decode of the rivals: 264 tokens, llama.cpp 442.9 tok/s and vLLM 391.4 tok/s; 528 tokens, llama.cpp 427.4 tok/s and vLLM 386.6 tok/s.
+
+**On the 0.6B, lemur's decode leads at STRICT: 624.6 tok/s after 264 tokens, 1.41× llama.cpp and 1.60× vLLM; 593.1 tok/s after 528 tokens, 1.39× llama.cpp and 1.53× vLLM. The warp levels add at most 2.2% to that on this model.**
+
+† Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
+
+**From ready here is lemur's own clock, and it prints whole milliseconds.** These first tokens come 5 to 12 ms after ready, so one millisecond is 8 to 20% of the figure. The prompt rates it implies are not ranked against vLLM's or llama.cpp's here. Peak VRAM was not sampled: lemur ran in a container.
 ## Reading the prompt, and decode after it — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `ffd9621`, 2026-12-09
 
 Every race above times decode after a short prompt. This one also times how fast each runtime
