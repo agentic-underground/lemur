@@ -506,10 +506,12 @@ byte-identical to their texts in the race above.
 same as in the quiet race, while lemur's 44.1 is 13% under its 50.9. The code has not slowed: a
 separate measurement, lemur against lemur, interleaved on the same desktop that day
 (`--vram 48 --vram-experts 8`, 256 tokens, five runs each), put `3e9d9f6` itself at 44.8,
-`9e36399` at 45.6 and `e0a1f59` at 47.6. That measurement is not part of this race. In
-this placement lemur computes the experts left in RAM on a pool of one thread per CPU of the
-performance cores, which other processes on those CPUs compete with; this race does not measure
-which part of lemur's decode lost the time. This is lemur's to fix.
+`9e36399` at 45.6 and `e0a1f59` at 47.6. That measurement is not part of this race.
+Competing CPU load alone, measured in the same CPU shape, costs under 3%: on the server's CPU
+confined to the desktop's six performance and four efficiency cores, two busy programs pinned to
+the performance cores cost lemur 2.7% at its default 10 threads and 1.1% at 8, against 56.1
+tokens per second quiet, with identical texts. The rest of the 13% is not yet explained. This is
+lemur's to fix.
 
 ## Head to head on one RTX 3090 (24 GB) — Qwen3-30B-A3B, lemur at `c32f267`, 2026-12-09
 
