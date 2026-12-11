@@ -58,6 +58,10 @@ pub struct Model {
     speculate: bool,
     /// The experts a token runs in each MoE layer under warp (`warp_route`), where fewer than its own.
     routed: Option<usize>,
+    /// How level 8 and up take the sidecar's rotated 4-bit projections (`set_warp_proj`).
+    proj: WarpProj,
+    /// Whether level 7 and up take the sidecar's TEAL thresholds (`set_warp_teal`): off.
+    teal_on: bool,
     /// The card's experts run in 4 bits from the sidecar (`warp_experts`): warp level 5.
     q4: bool,
     /// MoE layers pruned by the sidecar's keep-lists (`warp_prune`, REAP): warp level 7.
@@ -84,19 +88,23 @@ pub struct Pruned {
     pub experts: usize,
     /// Whether decode on the CPU takes TEAL's thresholds (a dense model whose sidecar has them).
     pub teal: bool,
+    /// A dense model at level 7 and up left TEAL off (`set_warp_teal`), for the run to say.
+    pub teal_off: bool,
     /// What a sidecar lacked, for the run to say: the sections `warp-pack --calib` writes.
     pub missing: Vec<&'static str>,
 }
 
 /// The calibrated `.warp` sections warp's pruning gear (G24, `Model::warp_prune`) reads at `level`
 /// on a MoE model (`moe`) or a dense one: none below level 7; from 7 a MoE model's REAP keep-lists
-/// or a dense model's TEAL thresholds. No level drops the sidecar's `layer.drop` layer: on the 0.6B
+/// or, where `teal` asks (a held gear: `HELD_GEARS`), a dense model's TEAL thresholds. No level drops the sidecar's `layer.drop` layer: on the 0.6B
 /// it cost level 10 +29 PPL points and 8 exact answers, so it rides no level until it is proven.
-fn prune_sections(level: u8, moe: bool) -> Vec<&'static str> {
-    if level < 7 {
-        return Vec::new();
+fn prune_sections(level: u8, moe: bool, teal: bool) -> Vec<&'static str> {
+    match (level >= 7, moe, teal) {
+        (false, ..) => Vec::new(),
+        (true, true, _) => vec![reap::SECTION],
+        (true, false, true) => vec![teal::SECTION],
+        (true, false, false) => Vec::new(),
     }
-    vec![if moe { reap::SECTION } else { teal::SECTION }]
 }
 
 /// How many prompt tokens a run reads at once unless told otherwise.
@@ -125,16 +133,44 @@ pub struct WarpHeld {
     pub instead: u8,
 }
 
-/// The held warp levels. Each level adds to the one below, so a level above a held one is held.
-pub const WARP_HELD: [WarpHeld; 3] = [
-    WarpHeld { level: 8, why: "its 4-bit weights make some answers loop", tag: "loops", instead: 7 },
-    WarpHeld { level: 9, why: "it runs on level 8, whose 4-bit weights make some answers loop", tag: "loops", instead: 7 },
-    WarpHeld { level: 10, why: "it runs on level 8, whose 4-bit weights make some answers loop", tag: "loops", instead: 7 },
+/// The held warp levels: refused until checked. A gear that loops is held in `HELD_GEARS` instead.
+pub const WARP_HELD: [WarpHeld; 2] = [
+    WarpHeld { level: 9, why: "it has not yet been checked for looping answers with the held gears off", tag: "unchecked", instead: 8 },
+    WarpHeld { level: 10, why: "it has not yet been checked for looping answers with the held gears off", tag: "unchecked", instead: 8 },
+];
+
+/// A warp gear that makes some answers loop: off at every level unless `flag` (or its environment
+/// twin, `env`) asks for it. `section` is the `.warp` sidecar section it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldGear {
+    pub section: &'static str,
+    pub why: &'static str,
+    pub flag: &'static str,
+    pub env: &'static str,
+}
+
+/// The held gears: level 8's rotated 4-bit projections, and level 7's TEAL thresholds.
+pub const HELD_GEARS: [HeldGear; 2] = [
+    HeldGear { section: q4h::SECTION, why: "its 4-bit projections make some answers loop", flag: "--warp-q4h", env: "LEMUR_WARP_Q4H" },
+    HeldGear { section: teal::SECTION, why: "its thresholds make some answers loop", flag: "--warp-teal", env: "LEMUR_WARP_TEAL" },
 ];
 
 /// Whether warp level `level` is held, and why.
 pub fn warp_held(level: u8) -> Option<&'static WarpHeld> {
     WARP_HELD.iter().find(|h| h.level == level)
+}
+
+/// How warp level 8 and up take the `.warp` sidecar's rotated 4-bit projections (`proj.q4h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WarpProj {
+    /// Not taken, the default, because they make some answers loop: the projections stay level 7's
+    /// int8; the experts' 4-bit rows and top-k routing are unchanged.
+    #[default]
+    Off,
+    /// The prompt against 4-bit tokens on int4 tensor cores, decode one f32 token at a time.
+    W4A4,
+    /// The prompt too one f32 token at a time (W4A16): down and the experts keep their int8 GEMM.
+    A16,
 }
 
 /// Whether warp level `level` is built: 1 to `WARP_BUILT`.
@@ -177,6 +213,8 @@ impl Model {
             packs: std::sync::OnceLock::new(),
             speculate: false,
             routed: None,
+            proj: WarpProj::default(),
+            teal_on: false,
             q4: false,
             pruned: 0,
             teal: None,
@@ -445,6 +483,18 @@ impl Model {
         self.speculate = on;
     }
 
+    /// How warp level 8 and up take the `.warp` sidecar's rotated 4-bit projections (`proj.q4h`):
+    /// call before `warp_rotated` or `warp_q4_body`.
+    pub fn set_warp_proj(&mut self, proj: WarpProj) {
+        self.proj = proj;
+    }
+
+    /// Whether level 7 and up take the `.warp` sidecar's TEAL thresholds (`act.teal`), which make
+    /// some answers loop: off unless this turns them on. Call before `warp_prune`.
+    pub fn set_warp_teal(&mut self, on: bool) {
+        self.teal_on = on;
+    }
+
     /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
     /// call after placing the model. True when it took: on the card, any model wholly in VRAM on a
     /// card with int8 tensor cores; with no card, where every layer runs on the CPU (`warp_level`).
@@ -485,12 +535,21 @@ impl Model {
     /// and a chunk below GEMM_MIN one f32 token at a time (W4A16), via `gpu::Gpu::rotated_from`; a
     /// feed-forward's down stays int8. How many matrices took
     /// their rows (0 with no `proj.q4h` section); None below level 8 and with no card.
+    /// `set_warp_proj`: WarpProj::Off takes none (Some(0)), so the projections stay level 7's int8;
+    /// WarpProj::A16 multiplies every prompt chunk as decode does (`gpu::Gpu::q4h_a16`).
     pub fn warp_rotated(&mut self, level: u8) -> Result<Option<usize>, String> {
         if level < 8 || self.gpu.is_none() {
             return Ok(None);
         }
+        if self.proj == WarpProj::Off {
+            return Ok(Some(0));
+        }
         let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
         let Some(p) = q4h::ProjQ4H::read(&side)? else { return Ok(Some(0)) };
+        let a16 = self.proj == WarpProj::A16;
+        if let Some(g) = self.gpu.as_mut() {
+            g.q4h_a16(a16);
+        }
         self.gpu.as_mut().map(|g| g.rotated_from(&p)).transpose()
     }
 
@@ -522,9 +581,17 @@ impl Model {
     /// from the sidecar's `proj.q4h` as `q4_body` checks it (every matrix at the model's shape, or
     /// refused by name). How many matrices took their rows (0 with no `proj.q4h` section); None
     /// below level 10 and with no card.
+    /// `set_warp_proj` as for `warp_rotated`.
     pub fn warp_q4_body(&mut self, level: u8) -> Result<Option<usize>, String> {
         if level < 10 || self.gpu.is_none() {
             return Ok(None);
+        }
+        if self.proj == WarpProj::Off {
+            return Ok(Some(0));
+        }
+        let a16 = self.proj == WarpProj::A16;
+        if let Some(g) = self.gpu.as_mut() {
+            g.q4h_a16(a16);
         }
         let Some(body) = self.q4_body()? else { return Ok(Some(0)) };
         self.gpu.as_mut().map(|g| g.q4_body(&body)).transpose()
@@ -567,7 +634,8 @@ impl Model {
         }
         let mut done = Pruned::default();
         let moe = !self.net.moe_layers().is_empty();
-        let gears = prune_sections(level, moe);
+        let gears = prune_sections(level, moe, self.teal_on);
+        done.teal_off = level >= 7 && !moe && !self.teal_on;
         if gears.is_empty() {
             return Ok(done);
         }
@@ -900,10 +968,26 @@ mod tests {
     fn level_10s_gear_set_drops_no_layer_on_the_dense_06b_or_the_moe_30b() {
         use super::{layer_drop, prune_sections, reap, teal};
         for (model, moe, prune) in [("0.6B", false, teal::SECTION), ("30B", true, reap::SECTION)] {
-            let gears = prune_sections(10, moe);
+            let gears = prune_sections(10, moe, true);
             assert!(gears.contains(&prune), "{model}: level 10 prunes by {prune}: {gears:?}");
             assert!(!gears.contains(&layer_drop::SECTION), "{model}: level 10 drops a layer: {gears:?}");
         }
+    }
+
+    /// TEAL's thresholds (act.teal) make some answers loop, so a dense model takes them only when
+    /// asked; a MoE model's REAP keep-lists are unchanged. Both looping gears are in HELD_GEARS, each
+    /// with the flag that turns it back on.
+    #[test]
+    fn teal_is_off_unless_asked_and_both_looping_gears_are_held_with_their_flags() {
+        use super::{prune_sections, q4h, reap, teal, HELD_GEARS};
+        assert_eq!(prune_sections(7, false, false), Vec::<&str>::new(), "TEAL is off by default");
+        assert_eq!(prune_sections(7, false, true), vec![teal::SECTION], "and on when asked");
+        assert_eq!(prune_sections(7, true, false), vec![reap::SECTION], "REAP is not held");
+        assert_eq!(prune_sections(6, false, true), Vec::<&str>::new(), "nor is TEAL below level 7");
+        let flag = |s: &str| HELD_GEARS.iter().find(|g| g.section == s).map(|g| g.flag);
+        assert_eq!(flag(teal::SECTION), Some("--warp-teal"));
+        assert_eq!(flag(q4h::SECTION), Some("--warp-q4h"));
+        assert!(HELD_GEARS.iter().all(|g| g.why.contains("loop")), "each says why");
     }
 
     /// A near-tie reads as the gap between the top two log probabilities, wherever they sit and

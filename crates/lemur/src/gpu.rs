@@ -3676,6 +3676,8 @@ pub struct Gpu {
     moe_graph: bool,
     /// G19's static scales (`static_scales`), by layer: before Q/K/V, and before a dense gate/up.
     clip: Vec<[Option<f32>; 2]>,
+    /// `q4h_a16`: the rotated 4-bit projections multiply every chunk one f32 column at a time.
+    q4h_a16: bool,
 }
 
 /// The rope kernel's YaRN arguments (frequency scale, ramp low, ramp high, mscale): all 0 when the
@@ -3838,6 +3840,14 @@ impl Gpu {
         // SAFETY: w holds card_rows' rows*cols/2 bytes then rows*cols/32 f16; x b*cols floats, y b*rows;
         // cols a multiple of HAD and cols*4 bytes within the 48 KiB of shared memory, checked by `rotated`.
         unsafe { l.launch(cfg) }.map_err(e("q4h_matvec")).map(|_| ())
+    }
+
+    /// W4A16 for the rotated projections (`--warp-a16`): from now on a prompt chunk of any size
+    /// multiplies each matrix with rotated 4-bit rows one f32 column at a time (`q4h_matvec`), as decode
+    /// and a chunk under GEMM_MIN do, instead of against 4-bit tokens on int4 tensor cores. Down and the
+    /// experts keep their int8 GEMM. The prompt reads each matrix's rows once per token.
+    pub fn q4h_a16(&mut self, on: bool) {
+        self.q4h_a16 = on;
     }
 
     /// `rotated`, from a `.warp` sidecar's `proj.q4h` section: every matrix it holds, as packed.
@@ -4032,7 +4042,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new() })
+        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false })
     }
 
     /// The 4-bit gear of warp level 5 (G05), which CHANGES THE TEXT: from now on every expert of the
@@ -4621,7 +4631,7 @@ impl Gpu {
         // Level 10's decode-only rows (down) leave a GEMM to the matrix's own copy.
         if let (Some(w), false) = (&m.q4h, m.q4h_decode_only && b >= GEMM_MIN) {
             // Below GEMM_MIN (a small chunk, a speculation's verify) each column as decode takes it.
-            if b >= GEMM_MIN && self.int8_prompt() {
+            if b >= GEMM_MIN && self.int8_prompt() && !self.q4h_a16 {
                 return self.matmul_q4h(w, m, x, y, b, qx);
             }
             return self.matvec_q4h(w, m, x, y, b);
@@ -6742,6 +6752,83 @@ mod tests {
                 let err = (got[r] as f64 - want).abs();
                 assert!(err <= 2e-6 * mag, "{rows} x {cols}, row {r}: the card gives {}, the host {want} (sum of |terms| {mag})", got[r]);
             }
+        }
+    }
+
+    /// `q4h_a16` (`--warp-a16`): a prompt chunk of 48 columns multiplies each rotated projection as
+    /// three chunks of 16 do, decode's one f32 column at a time, to the bit. Without it the same 48
+    /// columns take W4A4 on int4 tensor cores and the bits move.
+    #[test]
+    fn with_q4h_a16_a_chunk_past_gemm_min_multiplies_the_rotated_projections_as_chunks_of_16_do() {
+        use crate::warp_pack::{Fingerprint, Sidecar, Writer};
+        let _card = super::card_alone();
+        let mut seed = 0x0023_4ada_a160_0001u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false], 1, 256, 384);
+        let dir = std::env::temp_dir().join(format!("lemur-a16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.warp");
+        let fp = Fingerprint { bytes: file.len() as u64, hash: 16 };
+        let mut w = Writer::create(&path, fp).unwrap();
+        w.section(crate::q4h::SECTION, |s| crate::q4h::fill(&net, &file, s)).unwrap();
+        w.finish().unwrap();
+        let side = Sidecar::open(&path, fp).unwrap();
+        let p = crate::q4h::ProjQ4H::read(&side).unwrap().expect("the section is there");
+        let place = |a16: bool| -> Option<super::Gpu> {
+            let mut gpu = super::Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() || gpu.rotated_from(&p).unwrap() == 0 {
+                return None;
+            }
+            gpu.q4h_a16(a16);
+            Some(gpu)
+        };
+        let Some(on) = place(true) else {
+            std::fs::remove_dir_all(&dir).ok();
+            return println!("SKIPPED — no GPU with the rotated rows' int4 and int8 tensor cores");
+        };
+        let off = place(false).expect("the same card");
+        std::fs::remove_dir_all(&dir).ok();
+        let (b, small) = (48usize, 16usize);
+        assert!(b >= super::GEMM_MIN && small < super::GEMM_MIN, "48 takes the GEMM's branch, 16 decode's");
+        // y = m x for `cols` columns of x in one call.
+        let mul = |gpu: &super::Gpu, m: &super::DevMat, x: &[f32], cols: usize| -> Vec<f32> {
+            let (n, s) = (m.cols as usize, &gpu.stream);
+            let xd = s.clone_htod(x).unwrap();
+            let mut yd = s.alloc_zeros::<f32>(cols * m.rows as usize).unwrap();
+            let mut qx = super::Q8x {
+                q: s.alloc_zeros::<u8>(cols * n).unwrap(),
+                d: s.alloc_zeros::<f32>(cols * n / 32).unwrap(),
+                tq: s.alloc_zeros::<u8>(cols * n).unwrap(),
+                t: s.alloc_zeros::<f32>(cols).unwrap(),
+            };
+            gpu.matmul(m, &xd, &mut yd, cols, &mut qx).unwrap();
+            s.clone_dtoh(&yd).unwrap()
+        };
+        fn mat<'a>(gpu: &'a super::Gpu, name: &str) -> &'a super::DevMat {
+            let l = &gpu.layers[0];
+            match (name, &l.ffn) {
+                ("q", _) => &l.q,
+                ("o", _) => &l.o,
+                ("up", super::DevFfn::Dense { up, .. }) => up,
+                _ => unreachable!("a dense layer"),
+            }
+        }
+        for name in ["q", "o", "up"] {
+            let (m_on, m_off) = (mat(&on, name), mat(&off, name));
+            assert!(m_on.q4h.is_some(), "{name} took its rotated rows");
+            let cols = m_on.cols as usize;
+            let x: Vec<f32> = (0..b * cols).map(|_| (rnd() >> 40) as f32 / (1u64 << 23) as f32 - 1.0).collect();
+            let sixteens: Vec<f32> = x.chunks(small * cols).flat_map(|c| mul(&on, m_on, c, small)).collect();
+            let a16 = mul(&on, m_on, &x, b);
+            let bad = a16.iter().zip(&sixteens).position(|(a, s)| a.to_bits() != s.to_bits());
+            assert!(bad.is_none(), "{name}: with q4h_a16 a chunk of {b} gives y[{0}] = {1}, chunks of {small} {2}", bad.unwrap_or(0), a16[bad.unwrap_or(0)], sixteens[bad.unwrap_or(0)]);
+            let w4a4 = mul(&off, m_off, &x, b);
+            assert!(w4a4.iter().zip(&sixteens).any(|(a, s)| a.to_bits() != s.to_bits()), "{name}: without q4h_a16 a chunk of {b} must take W4A4, whose bits differ");
         }
     }
 

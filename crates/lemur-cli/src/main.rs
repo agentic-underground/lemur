@@ -35,7 +35,30 @@ impl WarpSpeed {
 }
 
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
-use lemur::{warp_held, warp_is_built, WARP_BUILT, WARP_HELD};
+use lemur::{warp_held, warp_is_built, WarpHeld, WarpProj, HELD_GEARS, WARP_BUILT, WARP_HELD};
+
+/// Whether a held gear is asked for: its flag, or its environment twin (`HELD_GEARS`) at 1.
+fn gear_on(flag: bool, section: &str, env: &impl Fn(&str) -> Option<String>) -> bool {
+    let twin = HELD_GEARS.iter().find(|g| g.section == section).map(|g| g.env);
+    flag || twin.and_then(env).is_some_and(|v| v == "1")
+}
+
+/// How level 8 and up take the rotated projections: the flags, or their environment twins as `env`
+/// reads them.
+fn warp_proj(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> WarpProj {
+    if a.warp_a16 || env("LEMUR_WARP_A16").is_some_and(|v| v == "1") {
+        WarpProj::A16
+    } else if gear_on(a.warp_q4h, lemur::q4h::SECTION, &env) {
+        WarpProj::W4A4
+    } else {
+        WarpProj::Off
+    }
+}
+
+/// Whether level 7 and up take TEAL's thresholds: --warp-teal, or its environment twin.
+fn warp_teal(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
+    gear_on(a.warp_teal, lemur::teal::SECTION, &env)
+}
 
 /// Whether a run drafts tokens and verifies them in one pass: with --speculate or --draft-model, and
 /// never with --no-speculate. Off by default because on the 30B it decodes at half the speed of one
@@ -53,7 +76,7 @@ const WARP_ADDS: [&str; 8] = [
     "runs the card's experts in 4 bits from the model's .warp sidecar, which it builds once if missing",
     "takes the softmax's exponentials in integers (base 2), on the card and the CPU alike",
     "prunes: a MoE model routes among the experts its sidecar's keep-lists keep, and decode skips the inputs under the sidecar's thresholds",
-    "routes each MoE token through 4 of its experts, and reads the prompt and decodes q, k, v, o, gate and up as rotated 4-bit rows from the sidecar",
+    "routes each MoE token through 4 of its experts; with --warp-q4h it also reads the prompt and decodes q, k, v, o, gate and up as rotated 4-bit rows from the sidecar, which make some answers loop",
     "weighs the attention's values in int8 by its probabilities in u8",
     "is every gear at once",
 ];
@@ -63,15 +86,17 @@ fn warp_help() -> String {
     let adds: Vec<String> = (3..=WARP_BUILT).map(|l| format!("level {l} {}", WARP_ADDS[l as usize - 3])).collect();
     let held: Vec<String> = WARP_HELD.iter().filter(|h| warp_is_built(h.level)).map(|h| format!("{} ({})", h.level, h.tag)).collect();
     let held = if held.is_empty() { String::new() } else { format!("; held: {}", held.join(", ")) };
+    let gears: Vec<String> = HELD_GEARS.iter().map(|g| format!("{} ({}: {})", g.section, g.flag, g.why)).collect();
     format!(
         "Read the prompt faster on the card, AND CHANGE THE TEXT: a model wholly in VRAM, on a card with int8 tensor \
          cores, multiplies the prompt's matrices in int8 with one scale per weight row and one per token, instead of the \
          exact default's scale per 32 values. The answer can differ from the default's and from the CPU's. Off by \
          default. Elsewhere it says so and does nothing. About 0.45 GB more VRAM on Qwen3-0.6B. LEVEL is 1 to 10, after \
          = or a space, or its name: {}. Bare is level 1. Built so far: 1 to {WARP_BUILT}{held}. Each level adds to the one \
-         below: {}. --warp and --fast-prompt are the same switch.",
+         below: {}. Held gears, off at every level unless asked: {}. --warp and --fast-prompt are the same switch.",
         WARP_NAMES.join(" "),
-        adds.join("; ")
+        adds.join("; "),
+        gears.join("; ")
     )
 }
 
@@ -81,18 +106,25 @@ const WARP_NAMES: [&str; 10] =["int8", "int8-cpu", "int8-attn", "route6", "int4"
 const WARP_HELD_ENV: &str = "LEMUR_WARP_HELD";
 
 fn warp_level(s: &str) -> Result<WarpSpeed, String> {
-    warp_level_with(s, std::env::var_os(WARP_HELD_ENV).is_some_and(|v| v == "1"))
+    warp_level_in(s, std::env::var_os(WARP_HELD_ENV).is_some_and(|v| v == "1"), &WARP_HELD)
 }
 
 /// The one line a held level that runs anyway prints first.
 fn held_line(w: WarpSpeed) -> Option<String> {
-    warp_held(w.0).map(|h| format!("lemur: warp level {} is held, because {}; it runs because {WARP_HELD_ENV}=1", h.level, h.why))
+    held_line_in(w, &WARP_HELD)
 }
 
-fn warp_level_with(s: &str, held_ok: bool) -> Result<WarpSpeed, String> {
+/// `held_line` against the held levels `held`.
+fn held_line_in(w: WarpSpeed, held: &[WarpHeld]) -> Option<String> {
+    held.iter().find(|h| h.level == w.0).map(|h| format!("lemur: warp level {} is held, because {}; it runs because {WARP_HELD_ENV}=1", h.level, h.why))
+}
+
+/// A warp level from its number or name, against the held levels `held`: a held one is refused
+/// unless `held_ok`.
+fn warp_level_in(s: &str, held_ok: bool, held: &[WarpHeld]) -> Result<WarpSpeed, String> {
     let named = WARP_NAMES.iter().position(|n| *n == s).map(|i| i as i64 + 1);
     match named.map_or_else(|| s.parse::<i64>(), Ok) {
-        Ok(n @ 1..=10) if warp_is_built(n as u8) => match warp_held(n as u8) {
+        Ok(n @ 1..=10) if warp_is_built(n as u8) => match held.iter().find(|h| h.level == n as u8) {
             Some(h) if !held_ok => Err(format!("--warp-speed={n} is held: {}. The highest level available is {}.", h.why, h.instead)),
             _ => Ok(WarpSpeed(n as u8)),
         },
@@ -277,6 +309,19 @@ struct RunArgs {
     /// `warp_help`: written from WARP_BUILT, so the levels it describes are the levels that run.
     #[arg(long = "warp-speed", value_name = "LEVEL", aliases = ["warp", "fast-prompt"], num_args = 0..=1, require_equals = true, default_missing_value = "int8", value_parser = warp_level, help = warp_help())]
     warp_speed: Option<WarpSpeed>,
+    /// From --warp-speed=8: the rotated 4-bit projections read the prompt one f32 token at a time,
+    /// as decode does (W4A16), instead of against 4-bit tokens; down and the experts stay int8.
+    /// Slower prompts. LEMUR_WARP_A16=1 is the same.
+    #[arg(long = "warp-a16")]
+    warp_a16: bool,
+    /// From --warp-speed=8: take the sidecar's rotated 4-bit projections (proj.q4h), which make some
+    /// answers loop and are off by default; off, they stay level 7's int8. LEMUR_WARP_Q4H=1 is the same.
+    #[arg(long = "warp-q4h")]
+    warp_q4h: bool,
+    /// From --warp-speed=7: CPU decode on a dense model takes the sidecar's TEAL thresholds
+    /// (act.teal), which make some answers loop and are off by default. LEMUR_WARP_TEAL=1 is the same.
+    #[arg(long = "warp-teal")]
+    warp_teal: bool,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -842,8 +887,12 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     // From level 7 (G24) a MoE model routes among its REAP keep-lists' experts, before placement, and
     // a dense model's CPU decode takes TEAL's thresholds; both from the sidecar's calibrated sections.
     if let Some(WarpSpeed(level)) = a.warp_speed {
+        model.set_warp_teal(warp_teal(a, |k| std::env::var(k).ok()));
         match model.warp_prune(level) {
             Ok(p) => {
+                if p.teal_off {
+                    eprintln!("lemur: --warp-speed={level}: TEAL is off: its thresholds (act.teal) make some answers loop; --warp-teal turns them on");
+                }
                 if p.layers > 0 {
                     eprintln!("lemur: --warp-speed={level}: pruned — {} MoE layers route among the {} of {} experts their keep-lists keep (REAP)", p.layers, p.kept, p.experts);
                 }
@@ -898,16 +947,21 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         }
         // From level 10 the 4-bit body (G23) takes warp_rotated's place: the same projections and each
         // dense layer's down, for decode. Never both: each would upload the same rows to the card.
+        let proj = warp_proj(a, |k| std::env::var(k).ok());
+        model.set_warp_proj(proj);
         let rotated = if level >= 10 { model.warp_q4_body(level) } else { model.warp_rotated(level) };
-        match &rotated {
-            Ok(None) => {}
-            Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: the projections stay int8 (no proj.q4h in a .warp sidecar: warp-pack writes one)"),
-            Ok(Some(n)) if level >= 10 => eprintln!("lemur: --warp-speed={level}: {n} matrices of the dense body, down included, decode as rotated 4-bit rows; the prompt reads each down as int8"),
-            Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} projections read the prompt and decode as rotated 4-bit rows (the prompt on int4 tensor cores); each down stays int8"),
-            Err(e) => {
+        match (&rotated, proj) {
+            (Err(e), _) => {
                 eprintln!("lemur: {e}");
                 return Err(ExitCode::from(EXIT_NO_VRAM));
             }
+            (Ok(None), WarpProj::Off) => {}
+            (Ok(None), _) => eprintln!("lemur: --warp-q4h and --warp-a16 do nothing here: they need --warp-speed=8 or more, on a card"),
+            (Ok(Some(_)), WarpProj::Off) => eprintln!("lemur: --warp-speed={level}: the projections stay level 7's int8: the sidecar's 4-bit projections (proj.q4h), which make some answers loop, are off unless --warp-q4h; the experts' 4-bit rows and top-k routing are as the level has them"),
+            (Ok(Some(0)), _) => eprintln!("lemur: --warp-speed={level}: the projections stay int8 (no proj.q4h in a .warp sidecar: warp-pack writes one)"),
+            (Ok(Some(n)), WarpProj::A16) => eprintln!("lemur: --warp-speed={level}: --warp-a16: {n} matrices read decode and the prompt as rotated 4-bit rows, the prompt one f32 token at a time (W4A16); each down and the experts stay int8"),
+            (Ok(Some(n)), _) if level >= 10 => eprintln!("lemur: --warp-speed={level}: {n} matrices of the dense body, down included, decode as rotated 4-bit rows; the prompt reads each down as int8"),
+            (Ok(Some(n)), _) => eprintln!("lemur: --warp-speed={level}: {n} projections read the prompt and decode as rotated 4-bit rows (the prompt on int4 tensor cores); each down stays int8"),
         }
         if matches!(rotated, Ok(Some(1..))) {
             match model.warp_int8() {
@@ -919,6 +973,8 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 }
             }
         }
+    } else if a.warp_q4h || a.warp_a16 {
+        eprintln!("lemur: --warp-q4h and --warp-a16 do nothing here: they need --warp-speed=8 or more, on a card");
     }
     if let Some(n) = a.prompt_chunk {
         model.set_prompt_chunk(n as usize);
@@ -1187,29 +1243,58 @@ mod tests {
     }
 
     #[test]
+    fn level_8s_4_bit_projections_are_off_unless_warp_q4h_or_warp_a16_asks_by_flag_or_environment() {
+        let none = |_: &str| None;
+        let of = |args: &[&str], env: &dyn Fn(&str) -> Option<String>| warp_proj(&run_args(args), env);
+        assert_eq!(of(&[], &none), WarpProj::Off, "the looping gear is off by default");
+        assert_eq!(of(&["--warp-q4h"], &none), WarpProj::W4A4, "--warp-q4h takes the rows as level 8 built them");
+        assert_eq!(of(&["--warp-a16"], &none), WarpProj::A16, "--warp-a16 takes them with the prompt in f32");
+        assert_eq!(of(&["--warp-q4h", "--warp-a16"], &none), WarpProj::A16, "and wins over --warp-q4h");
+        let q4h = |k: &str| (k == "LEMUR_WARP_Q4H").then(|| "1".to_string());
+        let a16 = |k: &str| (k == "LEMUR_WARP_A16").then(|| "1".to_string());
+        assert_eq!(of(&[], &q4h), WarpProj::W4A4, "a rail's child inherits LEMUR_WARP_Q4H=1");
+        assert_eq!(of(&[], &a16), WarpProj::A16, "and LEMUR_WARP_A16=1");
+        assert_eq!(of(&[], &|_: &str| Some("0".to_string())), WarpProj::Off, "only 1 turns a twin on");
+    }
+
+    /// A held level, as WARP_HELD would hold one that is built.
+    const HELD_8: [WarpHeld; 1] = [WarpHeld { level: 8, why: "it has not yet been checked", tag: "unchecked", instead: 7 }];
+
+    #[test]
     fn a_held_warp_level_is_refused_with_why_and_the_highest_level_to_pick_instead() {
-        let e = warp_level_with("8", false).expect_err("level 8 is held");
-        assert_eq!(e, "--warp-speed=8 is held: its 4-bit weights make some answers loop. The highest level available is 7.");
-        assert_eq!(warp_level_with("route4", false), Err(e), "by name too");
-        assert_eq!(warp_level_with("7", false), Ok(WarpSpeed(7)), "the level below is not held");
+        let e = warp_level_in("8", false, &HELD_8).expect_err("level 8 is held");
+        assert_eq!(e, "--warp-speed=8 is held: it has not yet been checked. The highest level available is 7.");
+        assert_eq!(warp_level_in("route4", false, &HELD_8), Err(e), "by name too");
+        assert_eq!(warp_level_in("7", false, &HELD_8), Ok(WarpSpeed(7)), "the level below is not held");
     }
 
     #[test]
     fn a_held_warp_level_runs_when_lemur_warp_held_is_1() {
-        assert_eq!(warp_level_with("8", true), Ok(WarpSpeed(8)));
-        assert!(warp_level_with("9", true).is_err(), "a level not built stays refused");
-        let line = held_line(WarpSpeed(8)).expect("level 8 says it is held");
-        assert!(line.contains("warp level 8 is held") && line.contains("loop") && line.contains("LEMUR_WARP_HELD=1"), "{line}");
-        assert_eq!(held_line(WarpSpeed(7)), None, "a level not held says nothing");
+        assert_eq!(warp_level_in("8", true, &HELD_8), Ok(WarpSpeed(8)));
+        assert!(warp_level_in("9", true, &HELD_8).is_err(), "a level not built stays refused");
+        let line = held_line_in(WarpSpeed(8), &HELD_8).expect("level 8 says it is held");
+        assert!(line.contains("warp level 8 is held") && line.contains("checked") && line.contains("LEMUR_WARP_HELD=1"), "{line}");
+        assert_eq!(held_line_in(WarpSpeed(7), &HELD_8), None, "a level not held says nothing");
     }
 
     #[test]
-    fn run_help_lists_the_held_levels_and_never_the_way_past_them() {
+    fn level_7s_teal_thresholds_are_off_unless_warp_teal_asks_by_flag_or_environment() {
+        let none = |_: &str| None;
+        assert!(!warp_teal(&run_args(&[]), none), "TEAL is off by default: it makes some answers loop");
+        assert!(warp_teal(&run_args(&["--warp-teal"]), none));
+        assert!(warp_teal(&run_args(&[]), |k: &str| (k == "LEMUR_WARP_TEAL").then(|| "1".to_string())), "a rail's child inherits LEMUR_WARP_TEAL=1");
+        assert!(!warp_teal(&run_args(&[]), |_: &str| Some("0".to_string())), "only 1 turns the twin on");
+    }
+
+    #[test]
+    fn run_help_lists_the_held_gears_with_their_flags_and_never_the_way_past_a_held_level() {
         let help = match parse_cli(["lemur", "run", "--help"].into_iter().map(String::from)) {
             Err(e) => e.to_string().split_whitespace().collect::<Vec<_>>().join(" "),
             Ok(_) => panic!("lemur run --help did not print help"),
         };
-        assert!(help.contains(&format!("Built so far: 1 to {WARP_BUILT}; held: 8 (loops).")), "{help}");
+        assert!(help.contains("Held gears, off at every level unless asked: proj.q4h (--warp-q4h: its 4-bit projections make some answers loop); act.teal (--warp-teal: its thresholds make some answers loop)."), "{help}");
+        assert!(help.contains(&format!("Built so far: 1 to {WARP_BUILT}")), "{help}");
+        assert!(!help.contains("held: 8"), "level 8 is not held: its looping gear is");
         assert!(!help.contains("LEMUR_WARP_HELD"), "the way past a held level is ours, not the help's");
     }
 
@@ -1246,8 +1331,8 @@ mod tests {
         assert_eq!(warp_of(&["--warp-speed", "7"]), Ok(Some(WarpSpeed(7))));
         assert_eq!(warp_of(&["--warp-speed=intexp"]), Ok(Some(WarpSpeed(6))), "intexp, below it, is built");
         // Level 8 (route4: top-k 4 with LDA, and the projections as rotated 4-bit rows) is built, and held.
-        assert_eq!(warp_level_with("route4", true), Ok(WarpSpeed(8)), "route4 is level 8");
-        assert_eq!(warp_level_with("8", true), Ok(WarpSpeed(8)));
+        assert_eq!(warp_of(&["--warp-speed=route4"]), Ok(Some(WarpSpeed(8))), "route4 is level 8, and not held");
+        assert_eq!(warp_of(&["--warp-speed", "8"]), Ok(Some(WarpSpeed(8))));
         for bad in ["0", "11", "-1"] {
             let e = warp_of(&[&format!("--warp-speed={bad}")]).expect_err(bad);
             assert!(e.contains("1 to 10"), "{bad}: {e}");

@@ -1,7 +1,9 @@
 //! STORY — someone with the 0.6B on a CPU writes its `.warp` sidecar with `lemur warp-pack --calib
-//! FILE`, then asks for `--warp-speed=prune` (level 7): the run says TEAL is on, reports
-//! `warp_level=7`, writes text, and ends by saying what share of decode's matrix inputs it zeroed,
-//! about a quarter. Without the calibrated sidecar the same request says which section is missing.
+//! FILE`, then asks for `--warp-speed=prune` (level 7): TEAL stays off, because its thresholds make
+//! some answers loop, and the run says so and reports the level its CPU ran. With `--warp-teal` the
+//! run says TEAL is on, reports `warp_level=7`, writes text, and ends by saying what share of decode's
+//! matrix inputs it zeroed, about a quarter. Without the calibrated sidecar, `--warp-teal` says which
+//! section is missing.
 
 use std::process::Command;
 use story::{lemur_bin, model, Run};
@@ -35,7 +37,8 @@ fn a_person_calibrates_the_0_6b_and_its_cpu_decode_runs_teal_at_level_7() {
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let m = link.to_str().unwrap();
-    let ask = ["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--vram", "0", "--warp-speed=prune"];
+    let plain = ["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--vram", "0", "--warp-speed=prune"];
+    let ask: Vec<&str> = plain.iter().copied().chain(["--warp-teal"]).collect();
 
     let bare = stderr_of(&ask);
     assert!(bare.contains("no act.teal section in the model's .warp sidecar: `lemur warp-pack --calib FILE` writes it"), "without a sidecar the run names the missing section:\n{bare}");
@@ -50,6 +53,14 @@ fn a_person_calibrates_the_0_6b_and_its_cpu_decode_runs_teal_at_level_7() {
     std::fs::write(&calib, text).unwrap();
     let packed = stderr_of(&["warp-pack", "--model", m, "--calib", calib.to_str().unwrap()]);
     assert!(packed.contains("act.teal"), "warp-pack names the TEAL section it wrote:\n{packed}");
+
+    // Asked for plainly, level 7 leaves TEAL off, because its thresholds make some answers loop: the
+    // run says so, zeroes nothing, and reports the level its CPU ran.
+    let off = stderr_of(&plain);
+    assert!(off.contains("TEAL is off: its thresholds (act.teal) make some answers loop; --warp-teal turns them on"), "level 7 says TEAL is off:\n{off}");
+    assert!(!off.contains("lemur: TEAL"), "no TEAL unless asked:\n{off}");
+    let levels: Vec<&str> = off.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+    assert_eq!(levels, vec!["3"], "the CPU at level 7 without TEAL runs level 3's gears:\n{off}");
 
     let err = stderr_of(&ask);
     let _ = std::fs::remove_dir_all(&dir);

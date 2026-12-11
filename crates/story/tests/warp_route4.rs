@@ -1,7 +1,9 @@
 //! STORY — someone with the 0.6B on a card writes its `.warp` sidecar with `lemur warp-pack`, then
-//! asks for `--warp-speed=route4` (level 8): the run says how many projections the prompt and decode
-//! multiply as the sidecar's rotated 4-bit rows, reports `warp_level=8`, and writes text. Without a
-//! sidecar the same request says the projections stay int8 and which section is missing.
+//! asks for `--warp-speed=route4` (level 8): the sidecar's 4-bit projections stay off, because they
+//! make some answers loop, and the run says so and reports the level that ran. With `--warp-q4h` the
+//! run says how many projections the prompt and decode multiply as the sidecar's rotated 4-bit rows,
+//! reports `warp_level=8` and writes text; with `--warp-a16` it says the same rows read the prompt one
+//! f32 token at a time. Without a sidecar, `--warp-q4h` names the missing section.
 
 use std::process::Command;
 use story::{lemur_bin, model, Run};
@@ -36,8 +38,9 @@ fn a_person_packs_the_0_6b_and_its_card_reads_prompt_and_decode_as_4_bit_rows_at
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let m = link.to_str().unwrap();
     let ask = ["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=route4"];
+    let with = |flag: &'static str| ask.iter().copied().chain([flag]).collect::<Vec<_>>();
 
-    let (_, bare) = run(&ask);
+    let (_, bare) = run(&with("--warp-q4h"));
     assert!(bare.contains("the projections stay int8 (no proj.q4h in a .warp sidecar"), "without a sidecar the run names the missing section:\n{bare}");
     // Without the rows the card runs the level below whose gear runs, and the field a script reads
     // says so: for the dense 0.6B that is level 6 (level 7's gear on the card is REAP's masks, which
@@ -50,11 +53,29 @@ fn a_person_packs_the_0_6b_and_its_card_reads_prompt_and_decode_as_4_bit_rows_at
     let (_, packed) = run(&["warp-pack", "--model", m]);
     assert!(packed.contains("proj.q4h"), "warp-pack names the 4-bit rows' section it wrote:\n{packed}");
 
+    // Asked for plainly, level 8 leaves the sidecar's 4-bit projections off, because they make some
+    // answers loop: the dense 0.6B runs level 7's projections, and the card says the level that ran.
     let (text, err) = run(&ask);
-    let _ = std::fs::remove_dir_all(&dir);
     if err.contains("lemur: warp_level=0") {
+        let _ = std::fs::remove_dir_all(&dir);
         return println!("SKIPPED — warp did not take on this card (it needs mma over s8):\n{err}");
     }
+    assert!(err.contains("the projections stay level 7's int8") && err.contains("off unless --warp-q4h"), "level 8 says its 4-bit projections are off:\n{err}");
+    let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+    assert_eq!(levels, vec!["6"], "the dense 0.6B at level 8 without its rows runs level 6's gears:\n{err}");
+    assert!(!text.trim().is_empty(), "the run wrote no text:\n{err}");
+
+    // --warp-a16 takes the rows with the prompt one f32 token at a time.
+    let (text, err) = run(&with("--warp-a16"));
+    let line = err.lines().find(|l| l.contains("--warp-a16: ") && l.contains("(W4A16)")).unwrap_or_else(|| panic!("no line saying the rows took with the prompt in f32:\n{err}"));
+    assert!(line.contains(&format!(": {} matrices", 28 * 6)), "every layer's six projections: {line}");
+    let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+    assert_eq!(levels, vec!["8"], "{err}");
+    assert!(!text.trim().is_empty(), "the run wrote no text:\n{err}");
+
+    // --warp-q4h takes them as level 8 was built: the prompt on int4 tensor cores.
+    let (text, err) = run(&with("--warp-q4h"));
+    let _ = std::fs::remove_dir_all(&dir);
     let line = err.lines().find(|l| l.contains("projections read the prompt and decode as rotated 4-bit rows")).unwrap_or_else(|| panic!("no line saying the 4-bit rows took:\n{err}"));
     println!("{line}");
     let n: usize = line.split(": ").nth(2).and_then(|t| t.split(' ').next()).and_then(|t| t.parse().ok()).unwrap_or_else(|| panic!("{line}"));

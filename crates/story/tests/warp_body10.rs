@@ -34,7 +34,7 @@ fn a_person_packs_the_0_6b_and_at_level_10_its_card_decodes_over_the_whole_4_bit
     let _ = std::fs::remove_file(&link);
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let m = link.to_str().unwrap();
-    let ask = ["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=10"];
+    let ask = ["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=10", "--warp-q4h"];
 
     let (ok, _, bare) = run(&ask);
     if bare.contains("warp level 10 is not built yet") {

@@ -45,7 +45,7 @@ Those rows are the work list. [bench](docs/bench.md) has every run behind every 
 
 - **Runs models bigger than your card.** Layers, the output head and the hottest experts go in VRAM. The rest stays in RAM, or on the SSD. You choose, or lemur measures and chooses.
 - **STRICT by default.** Every optimisation in the default mode leaves the text identical. Not close. Identical.
-- **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 and 8 are built but held until they pass the sense rail. More speed, slightly different wording, and a rail that checks each level before it ships.
+- **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 and 8 run with the two gears that make some answers loop held off unless you ask for them. More speed, slightly different wording, and a rail that checks each level before it ships.
 - **It shows its working.** `--trace` reports speed, VRAM, RAM residency and SSD reads, taken from the driver and the kernel rather than from lemur's own bookkeeping.
 - **It tunes itself.** `lemur tune` times real placements on your machine and keeps the best.
 - **It scores text.** `lemur score` gives the log-probability of any text, token by token, and how far the model's first choice leads its second at each position.
@@ -97,7 +97,7 @@ Now each task scores its rows, normalises them and uses them while they are stil
 ## Two modes: STRICT and WARP_SPEED
 
 <p align="center">
-  <img src="docs/strict-warp.svg" alt="lemur's two modes. STRICT, the default, is faster with identical text, witnessed by 0 of 29 prompts changing. WARP_SPEED is opt-in with levels 1 to 10; levels 1 to 6 ship, levels 7 and 8 are built but held, and levels 9 and 10 are coming. A sense rail of four checks decides whether a level ships." width="100%">
+  <img src="docs/strict-warp.svg" alt="lemur's two modes. STRICT, the default, is faster with identical text, witnessed by 0 of 29 prompts changing. WARP_SPEED is opt-in with levels 1 to 10; levels 1 to 6 ship, levels 7 and 8 run with their two looping gears off unless asked, and levels 9 and 10 are coming. A sense rail of four checks decides whether a level ships." width="100%">
 </p>
 
 ### STRICT: the guarantee
@@ -132,9 +132,9 @@ Levels 3 to 6 pass the sense rail on Qwen3-0.6B on the card, measured with this 
 
 Levels 4 and 5 add nothing on a dense model: on Qwen3-0.6B their text is byte-identical to level 3's on 69 of 69 prompts. On the CPU, level 3 misses the rail by one prompt, where STRICT's own first word is a near-tie (0.2 to 0.3 nats) that any lossy level can flip. The rail now excuses a degenerate answer in that case only: where the level's text forks from STRICT's at the first token, and STRICT's own first choice leads its second by under 0.5 nats. Every excused prompt is named, with its margin, on the verdict line. Level 3 on the CPU has not been judged again under that rule. Level 6 on the CPU, and levels 3 to 6 on Qwen3-30B-A3B, have not been measured.
 
-**Levels 7 and 8 are held.** They are built and reachable with `--warp-speed`, but they have not passed the sense rail.
+**Levels 1 to 8 all run; two gears are held instead.** Each makes some answers loop, so it is off at every level unless you ask for it, and the run line names it with the flag that turns it on: level 8's 4-bit projections (`--warp-q4h`) and TEAL, which skips the smallest activations in CPU decode (`--warp-teal`). `--warp-a16` takes level 8's 4-bit projections with 16-bit activations instead; it is opt-in too. On a dense model, a level whose own gear is off reports the level it actually runs: level 7 on the CPU reports 3. Levels 7 and 8 have not yet been judged by the sense rail with the held gears off.
 
-Level 3 scores attention in 8 bits, on the card and on the CPU. Level 4 runs each token of a MoE model through three quarters of its experts (6 of 8 on Qwen3-30B-A3B), with a correction for the ones it skips. Level 5 runs the card's experts in 4 bits. Level 6 takes attention's exponentials in integers. Level 7 routes a MoE model among its most salient experts, and skips the smallest activations in the 0.6B's CPU decode. Level 8 multiplies the projections as rotated 4-bit rows. Levels 4, 5, 7 and 8 use what `lemur warp-pack` writes into a `.warp` file beside the model. `lemur warp-pack --int8 <matrices>` (any of q, k, v, o, gate, up, down, comma-separated) keeps the named projections at 8 bits in that file, so a level-8 run reads them as the model's own int8 rows and says which it kept. It is a packing option; it does not change whether level 8 passes the rail.
+Level 3 scores attention in 8 bits, on the card and on the CPU. Level 4 runs each token of a MoE model through three quarters of its experts (6 of 8 on Qwen3-30B-A3B), with a correction for the ones it skips. Level 5 runs the card's experts in 4 bits. Level 6 takes attention's exponentials in integers. Level 7 routes a MoE model among its most salient experts, and skips the smallest activations in the 0.6B's CPU decode. Level 8 multiplies the projections as rotated 4-bit rows. Levels 4, 5, 7 and 8 use what `lemur warp-pack` writes into a `.warp` file beside the model. `lemur warp-pack --int8 <matrices>` (any of q, k, v, o, gate, up, down, comma-separated) keeps the named projections at 8 bits in that file, so a level-8 run with `--warp-q4h` reads them as the model's own int8 rows and says which it kept. It is a packing option; it does not change whether level 8 passes the rail.
 
 **Levels 9 and 10 are coming.** Ask for a level that is not built and lemur refuses by name.
 
