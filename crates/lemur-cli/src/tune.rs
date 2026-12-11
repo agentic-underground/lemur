@@ -176,6 +176,18 @@ pub fn fit_to_card(free_mib: f64, d: &Demand, positions: usize) -> Placement {
     Placement { vram, ssd: 0, experts_gib, threads: 0 }
 }
 
+/// What a placement of `vram` layers asks of its card for `positions` of context, in MiB: the card's
+/// overhead, the prompt and decode buffers, those layers with their share of the KV cache (the cache
+/// is reserved, at once, only for the layers on the card), the head when every layer is there, and
+/// `experts_mib` of experts. [`fit_to_card`]'s sum, for a placement already chosen, with no margin.
+pub fn card_need_mib(d: &Demand, vram: usize, experts_mib: f64, positions: usize) -> f64 {
+    let n = d.layer_mib.len();
+    let v = vram.min(n);
+    let kv_layer = d.kv_mib_per_position * positions as f64 / n.max(1) as f64;
+    let head = if v == n { d.head_mib } else { 0.0 };
+    CARD_OVERHEAD_MIB + d.prompt_mib + d.decode_mib + d.layer_mib[..v].iter().map(|l| l + kv_layer).sum::<f64>() + head + experts_mib
+}
+
 /// The most VRAM other processes held on card `device` around a run of ours that peaked at
 /// `ours_mib`: the card read with none of ours on it (`idle_mib`, before and after), and the card's
 /// samples during the run less ours, so a display's or another program's share is not offered to
@@ -978,6 +990,24 @@ mod tests {
         assert_eq!(fit_to_card(2000.0, &long, 100), at(6, 0));
         // No room for one layer: the CPU.
         assert_eq!(fit_to_card(500.0, &dense, 100), at(0, 0));
+    }
+
+    #[test]
+    fn what_a_chosen_placement_asks_of_its_card_is_the_sum_the_fit_fills_it_by() {
+        // The 0.6B's shape with an f32 cache: the layers the fit puts on a card fit by card_need_mib
+        // with the fit's margin, and one layer more does not, at a short and at a long context.
+        let d = Demand { layer_mib: vec![21.0; 28], head_mib: 300.0, experts_mib: 0.0, kv_mib_per_position: kv_mib_per_position(28, 8, 128, 4), prompt_mib: 4.0, decode_mib: 6.0 };
+        for (free, positions) in [(2000.0, 100), (12000.0, 60_000), (24000.0, 119_002)] {
+            let v = fit_to_card(free, &d, positions).vram;
+            assert!(card_need_mib(&d, v, 0.0, positions) + FIT_MARGIN_MIB <= free, "{v} layers at {positions}: {free}");
+            if v < 28 {
+                assert!(card_need_mib(&d, v + 1, 0.0, positions) + FIT_MARGIN_MIB > free, "{} layers fit at {positions}, the fit put {v}", v + 1);
+            }
+        }
+        // Every layer on the card brings the head; the KV cache is the layers' only.
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} against {b}");
+        near(card_need_mib(&d, 28, 0.0, 1000), CARD_OVERHEAD_MIB + 4.0 + 6.0 + 28.0 * 21.0 + 300.0 + 1000.0 * d.kv_mib_per_position);
+        near(card_need_mib(&d, 14, 2048.0, 1000), CARD_OVERHEAD_MIB + 4.0 + 6.0 + 14.0 * 21.0 + 500.0 * d.kv_mib_per_position + 2048.0);
     }
 
     #[test]

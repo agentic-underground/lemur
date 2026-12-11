@@ -560,6 +560,14 @@ fn prepare(args: &mut RunArgs, answer: impl FnOnce(&lemur::Model) -> Option<usiz
             return Err(ExitCode::from(EXIT_NO_VRAM));
         }
     };
+    // The placement is settled and nothing is on the card yet: a KV cache it cannot hold is refused
+    // here in one line, not by the driver after the weights load.
+    if let Some(m) = opened.as_ref() {
+        if let Err(e) = fits_card(args, m, place) {
+            eprintln!("lemur: {e}");
+            return Err(ExitCode::from(EXIT_TOO_LONG));
+        }
+    }
     Ok((place, from, opened))
 }
 
@@ -599,26 +607,102 @@ fn chosen_placement(a: &RunArgs) -> Result<Option<(tune::Placement, Option<PathB
 /// cache its prompt and `--max-tokens` grow; None without a card or a model to measure.
 fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
     let (device, free_mib) = tune::card_free_mib()?;
-    let mib = |b: usize| b as f64 / f64::from(1u32 << 20);
-    let (layers, head) = m.net.vram_bytes();
     let prompt = prompt_ids(m, a).len();
     let positions = prompt + a.max_tokens;
-    let experts: u64 = m.expert_ranges().map_or(0, |(_, l)| l.iter().flatten().flatten().map(|(a, b)| b - a).sum());
     let c = &m.net.cfg;
-    let demand = tune::Demand {
-        layer_mib: layers.into_iter().map(mib).collect(),
-        head_mib: mib(head),
-        experts_mib: experts as f64 / f64::from(1u32 << 20),
-        kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim, if a.kv_f32 { 4 } else { 2 }),
-        prompt_mib: mib(m.prompt_buffer_bytes(prompt, positions)),
-        decode_mib: mib(4 * lemur::gpu::decode_part_floats(c, positions)),
-    };
-    let p = tune::fit_to_card(free_mib, &demand, positions);
+    let p = tune::fit_to_card(free_mib, &demand(m, prompt, positions, a.kv_f32), positions);
     eprintln!(
         "lemur: fitted {} of {} layers + {} GiB experts to {free_mib:.0} MiB free on card {device}, for {positions} positions of context — no placement file; `lemur tune` measures the fastest",
         p.vram, c.n_layer, p.experts_gib
     );
     Some(p)
+}
+
+/// What `m` asks of a card for a prompt of `prompt` tokens and `positions` of context, its KV cache
+/// f32 when `kv_f32`: read by the fit ([`fitted`]) and the KV check ([`fits_card`]) alike.
+fn demand(m: &lemur::Model, prompt: usize, positions: usize, kv_f32: bool) -> tune::Demand {
+    let mib = |b: usize| b as f64 / f64::from(1u32 << 20);
+    let (layers, head) = m.net.vram_bytes();
+    let experts: u64 = m.expert_ranges().map_or(0, |(_, l)| l.iter().flatten().flatten().map(|(a, b)| b - a).sum());
+    let c = &m.net.cfg;
+    tune::Demand {
+        layer_mib: layers.into_iter().map(mib).collect(),
+        head_mib: mib(head),
+        experts_mib: experts as f64 / f64::from(1u32 << 20),
+        kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim, if kv_f32 { 4 } else { 2 }),
+        prompt_mib: mib(m.prompt_buffer_bytes(prompt, positions)),
+        decode_mib: mib(4 * lemur::gpu::decode_part_floats(c, positions)),
+    }
+}
+
+/// Err with the refusal when `place` puts layers on a card that cannot hold them with the KV cache
+/// the prompt and --max-tokens reserve: checked against the card's free MiB now, so another process
+/// on it counts, before the weights load. The refusal names the --max-tokens that fits at this
+/// placement and cache type, and under --kv-f32 what the default cache fits: the largest length the
+/// same test accepts, so the sentence and the refusal are one computation.
+///
+/// The expert budget is not counted: the expert cache fills it as the prompt runs and frees experts
+/// when the card runs out of room (gpu.rs ROOM_LEFT_FREE), while the KV cache is reserved whole at
+/// the start. Measured on the 30B at --vram 48 --vram-experts 21 on a 24 GB card: main answers at
+/// every --max-tokens to 120 000, where counting the 21 GiB refused from 10 758. On the 0.6B, which
+/// has no experts, main runs out of memory at --kv-f32 --max-tokens 105 965 and answers at 104 795,
+/// the length this test names with the fit's margin.
+/// No card, or no layer on one: Ok, as the CPU's RAM is not checked here.
+fn fits_card(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> Result<(), String> {
+    if place.vram == 0 {
+        return Ok(());
+    }
+    let Some((device, free_mib)) = tune::card_free_mib() else {
+        return Ok(());
+    };
+    let prompt = prompt_ids(m, a).len();
+    let need = |tokens: usize, kv_f32: bool| {
+        let positions = prompt + tokens;
+        tune::card_need_mib(&demand(m, prompt, positions, kv_f32), place.vram, 0.0, positions)
+    };
+    // The one test: the refusal below and every length it names. With the fit's margin: on the 0.6B
+    // --kv-f32 the sum without it named 105 965, which main's alloc KV cache could not hold.
+    let fits = |tokens: usize, kv_f32: bool| need(tokens, kv_f32) + tune::FIT_MARGIN_MIB <= free_mib;
+    if fits(a.max_tokens, a.kv_f32) {
+        return Ok(());
+    }
+    let asked = need(a.max_tokens, a.kv_f32);
+    // The longest answer, up to `hi` tokens, the test accepts; 0 for none.
+    let longest = |kv_f32: bool, hi: usize| {
+        let ok = |t: usize| t > 0 && fits(t, kv_f32);
+        let (mut lo, mut hi) = (0usize, hi);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if ok(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+    let cache = if a.kv_f32 { "--kv-f32 and " } else { "" };
+    let what = format!(
+        "{cache}--max-tokens {} need {:.1} GiB on card {device} for {} positions of KV cache beside this placement's {} layers, and it has {:.1} GiB free",
+        a.max_tokens,
+        asked / 1024.0,
+        prompt + a.max_tokens,
+        place.vram,
+        free_mib / 1024.0
+    );
+    let fits = longest(a.kv_f32, a.max_tokens.saturating_sub(1));
+    let mut line = if fits > 0 {
+        format!("{what}: it fits --max-tokens {fits}")
+    } else {
+        format!("{what}: no answer fits beside this placement's layers; fewer layers on the card (--vram N) leave the cache room")
+    };
+    if a.kv_f32 {
+        match longest(false, a.max_tokens) {
+            0 => line.push_str(", and the default cache fits no answer either"),
+            n => line.push_str(&format!(", or drop --kv-f32: the default cache fits --max-tokens {n}")),
+        }
+    }
+    Err(line)
 }
 
 /// The expert budget a run uses, in GiB: the flag's, else its placement's.

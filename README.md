@@ -213,6 +213,14 @@ lemur score --model qwen3-0.6b \
 
 `--vram N` puts the first N layers on the card. `--vram-experts GIB` gives a mixture of experts room there too, filled with the experts your prompts actually use. `--ssd N` leaves the last N layers on disk. Everything else is memory-mapped in RAM. `lemur tune` measures candidates and keeps the smallest placement that is as fast as the fastest and gives the same answer. [placement](docs/placement.md) has every flag.
 
+lemur reserves the KV cache for the prompt and `--max-tokens` at once, and a run whose cache the card cannot hold is refused before anything loads, rather than failing in the driver after the weights are on the card. The refusal is one line naming the largest `--max-tokens` that fits, and with `--kv-f32`, what the default cache fits. Asking Qwen3-0.6B on an RTX 3090 for more than its card holds:
+
+```
+lemur: --kv-f32 and --max-tokens 119000 need 26.5 GiB on card 1 for 119003 positions of KV cache beside this placement's 28 layers, and it has 23.7 GiB free: it fits --max-tokens 104795, or drop --kv-f32: the default cache fits --max-tokens 119000
+```
+
+Every length lemur names or accepts runs. Where it refuses, it does so less than 2% short of where the card actually runs out of memory.
+
 ## Go deeper
 
 [placement](docs/placement.md) · [trace](docs/trace.md) · [tune](docs/tune.md) · [bench](docs/bench.md) · [models](docs/models.md) · [status](docs/status.md)

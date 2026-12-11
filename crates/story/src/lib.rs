@@ -86,6 +86,16 @@ impl Run {
         self.child.as_ref().expect("a running child").id()
     }
 
+    /// The child's stdout, to read while it runs; [`Run::wait`] then returns none of it.
+    pub fn take_stdout(&mut self) -> std::process::ChildStdout {
+        self.child.as_mut().expect("a running child").stdout.take().expect("stdout not yet taken")
+    }
+
+    /// Whether the child has exited, without waiting.
+    pub fn exited(&mut self) -> bool {
+        self.child.as_mut().expect("a running child").try_wait().map(|s| s.is_some()).unwrap_or(true)
+    }
+
     pub fn wait(mut self) -> Output {
         self.child.take().unwrap().wait_with_output().expect("wait")
     }
