@@ -531,6 +531,12 @@ impl Model {
         self.experts_q4h_on = on;
     }
 
+    /// Whether every prompt on the card attends in int8 at warp level 3 and up, not only where int8
+    /// was measured to beat f16 (`gpu::int8_prompt_attn`): for timing the two. True when a card took it.
+    pub fn set_warp_int8_attn(&mut self, on: bool) -> bool {
+        self.gpu.as_mut().map(|g| g.set_int8_prompt_attn(on)).is_some()
+    }
+
     /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
     /// call after placing the model. True when it took: on the card, any model wholly in VRAM on a
     /// card with int8 tensor cores; with no card, where every layer runs on the CPU (`warp_level`).

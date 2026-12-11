@@ -629,10 +629,12 @@ column says.
 
 lemur was timed alone. The llama.cpp `aa16847` and vLLM 0.25.1 (W8A8) figures are the ones already on
 this board, not re-run. A ratio above 1 means lemur is faster. From launch is the bench's clock on the
-pipe, from spawning lemur, the container's start included, to its first token; from ready is lemur's
-own timing line, to the microsecond, and the prompt rate is the prompt's tokens over it.
+pipe, from spawning lemur, the container's start included, to its first token. Every launch here is a
+first launch, kernels compiled at launch: each run is a fresh container with no kernel cache mounted, so
+the driver compiles every kernel each time, and a repeat launch on a warm cache would be sooner. From
+ready is lemur's own timing line, to the microsecond, and the prompt rate is the prompt's tokens over it.
 
-| prompt tokens | lemur | decode tok/s | runs | × llama.cpp | × vLLM | prompt tok/s | × llama.cpp | × vLLM | from launch | runs | from ready | text |
+| prompt tokens | lemur | decode tok/s | runs | × llama.cpp | × vLLM | prompt tok/s | × llama.cpp | × vLLM | from first launch | runs | from ready | text |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 264 | STRICT | 624.1 | 625.1 · 624.1 · 623.7 | 1.41× | 1.59× | 40,659 | 2.01× | 1.24× | 5.91 s | 5.91 · 6.02 · 5.85 | 6.493 ms | same text every run; repeats after the answer ends† |
 | 264 | level 1 | 634.0 | 633.1 · 634.2 · 634.0 | 1.43× | 1.62× | 47,009 | 2.32× | 1.43× | 5.83 s | 5.70 · 5.86 · 5.83 | 5.616 ms | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
@@ -645,14 +647,14 @@ own timing line, to the microsecond, and the prompt rate is the prompt's tokens 
 | 528 | level 9 (interim) | 603.5 | 606.4 · 603.0 · 603.5 | 1.41× | 1.56× | 54,054 | 2.26× | 1.06× | 5.80 s | 5.80 · 5.75 · 5.81 | 9.768 ms | differs from STRICT from byte 130 |
 | 528 | level 10 (interim) | 603.1 | 604.8 · 603.1 · 603.0 | 1.41× | 1.56× | 55,879 | 2.34× | 1.09× | 5.90 s | 5.90 · 6.06 · 5.88 | 9.449 ms | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
 
-Levels 6, 9 and 10 are interim rows: their prompt attention is changing again, so their prompt
-figures will be timed again once it lands. STRICT and level 1 are final for this build.
+Levels 6, 9 and 10 are interim rows: since this build their prompts attend in f16, as level 1's do,
+so their prompt figures will be timed again. STRICT and level 1 are final for this build.
 
 The rivals: 264 tokens, decode llama.cpp 442.9 and vLLM 391.4 tok/s, prompt llama.cpp 20,264 and vLLM 32,825 tok/s; 528 tokens, decode llama.cpp 427.4 and vLLM 386.6 tok/s, prompt llama.cpp 23,925 and vLLM 51,231 tok/s.
 
 **On the 0.6B, lemur's decode leads at STRICT: 624.1 tok/s after 264 tokens, 1.41× llama.cpp and 1.59× vLLM; 591.4 tok/s after 528 tokens, 1.38× llama.cpp and 1.53× vLLM. The warp levels add at most 2.2% to that on this model.**
 
-**From launch, every warp level now reaches its first token as soon as STRICT does: 5.78 to 5.90 s at the warp levels and 5.86 to 5.91 s at STRICT.** At `f62fa45`, where warp compiled its kernels a second time, the warp levels took 10.37 to 10.51 s and STRICT 5.55 to 5.58 s, on the same machine and prompts.
+**From a first launch, kernels compiled at launch, every warp level now reaches its first token as soon as STRICT does: 5.78 to 5.90 s at the warp levels and 5.86 to 5.91 s at STRICT.** At `f62fa45`, where warp compiled its kernels a second time, the warp levels took 10.37 to 10.51 s and STRICT 5.55 to 5.58 s, on the same machine and prompts.
 
 **Reading the prompt, lemur leads llama.cpp at every level and length. After 264 tokens it also leads vLLM at every level: 40,659 tok/s at STRICT, 1.24× vLLM's 32,825. After 528 tokens lemur is behind vLLM W8A8 at STRICT, by 5%: 48,503 tok/s against vLLM's 51,231 (0.95× its pace).** Level 1 (1.19×) reads it faster than vLLM, and so, in the interim rows, do levels 6 (1.11×), 9 (1.06×) and 10 (1.09×).
 

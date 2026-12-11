@@ -3907,7 +3907,8 @@ struct State {
     carry_sums: Vec<CudaSlice<f32>>,
     carry_maxes: Vec<CudaSlice<f32>>,
     carry_top: Option<usize>,
-    carry_open: bool,
+    /// While a prompt is open (`prompt_open`), the position its last chunk ends at.
+    prompt_end: Option<usize>,
     /// The position being computed, for the kernels to read.
     pos: CudaSlice<i32>,
     /// The greedy next token, picked from the logits on the device, and the per-block bests it is
@@ -3970,6 +3971,23 @@ pub fn sm_count() -> Option<usize> {
         let n = unsafe { result::device::get_attribute(dev, CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) }.ok()?;
         usize::try_from(n).ok().filter(|&n| n > 0)
     })
+}
+
+/// Where warp's int8 prompt attention was measured to read a prompt sooner than f16 attention:
+/// (the card's multiprocessors, query heads, KV heads, warp level, prompt tokens from which it wins).
+/// Ready to first token, medians of 5, the 0.6B on prompts of 2 489, 3 645 and 5 050 tokens. On the
+/// 3060 (28) level 3 ties level 1 at 2 489 and wins by 3% at 3 645 and 4% at 5 050. On the 3090 (82),
+/// in two alternated rounds, level 3 ties level 1 at 3 645 (75.11 against 75.18 ms) and wins by 2.4–2.8%
+/// at 5 050. Levels 6, 9 and 10 lose on both cards at every length.
+const INT8_PROMPT_WINS: &[(usize, usize, usize, u8, usize)] = &[(28, 16, 8, 3, 3072), (82, 16, 8, 3, 4096)];
+
+/// Whether a warp prompt of `prompt` tokens read on the card (`prefill`) attends in int8 (level 3's
+/// keys_q8, queries_q8 and attn_mma_q8, and the levels past it) rather than in f16 as level 1 does:
+/// only where INT8_PROMPT_WINS has it winning, and not where the card's multiprocessors cannot be
+/// read. A prompt on the CPU and decode are not asked.
+pub fn int8_prompt_attn(sms: Option<usize>, n_head: usize, n_kv: usize, level: u8, prompt: usize) -> bool {
+    let Some(sms) = sms else { return false };
+    INT8_PROMPT_WINS.iter().any(|&(s, h, kv, l, from)| s == sms && h == n_head && kv == n_kv && l == level && prompt >= from)
 }
 
 /// The prompt chunk from `floor` rows up whose attention fills whole waves of attn_flash blocks on a
@@ -4111,6 +4129,8 @@ pub struct Gpu {
     /// Whether `f` holds warp's kernels (`FAST_MATH`): placed so when warp was planned
     /// (`place_with`), or since `warp` took. A card without warp in force holds the strict ones.
     fast_math: bool,
+    /// `set_int8_prompt_attn`: every warp prompt at level 3 and up attends in int8.
+    int8_attn: bool,
 }
 
 /// The rope kernel's YaRN arguments (frequency scale, ramp low, ramp high, mscale): all 0 when the
@@ -4512,7 +4532,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math })
+        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false })
     }
 
     /// The 4-bit gear of warp level 5 (G05), which CHANGES THE TEXT: from now on every expert of the
@@ -4795,7 +4815,7 @@ impl Gpu {
             carry_sums: Vec::new(),
             carry_maxes: Vec::new(),
             carry_top: None,
-            carry_open: false,
+            prompt_end: None,
             pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
             next: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
             am_v: z(AM_BLOCKS as usize)?,
@@ -5250,6 +5270,12 @@ impl Gpu {
         self.f.mma.is_some() && (self.experts == 0 || self.warp > 0)
     }
 
+    /// Every warp prompt at level 3 and up attends in int8, not only where `int8_prompt_attn` has it
+    /// winning: to time it against f16 on a card or a model INT8_PROMPT_WINS does not name yet.
+    pub fn set_int8_prompt_attn(&mut self, on: bool) {
+        self.int8_attn = on;
+    }
+
     /// Whether a prompt chunk over an f16 cache attends on the tensor cores (`attn_mma_h`): a dense
     /// model always; a model with experts only under warp, because f16 products change the 30B's text.
     pub fn tensor_prompt_attn(&self) -> bool {
@@ -5378,7 +5404,10 @@ impl Gpu {
         let tensor_attn = st.kv16 && self.tensor_prompt_attn();
         // Warp level 3 (G15): the tensor-core attention scores in int8, every position of the chunk's
         // cache rounded once a layer and each query head once. Room for both, made once a chunk.
-        let q8 = f.attn_q8.as_ref().filter(|_| tensor_attn && flash && self.warp >= 3);
+        // Only where it was measured to win: elsewhere a warp prompt attends in f16, as level 1 does.
+        let prompt_end = st.prompt_end.unwrap_or(pos0 + b);
+        let int8_wins = self.int8_attn || int8_prompt_attn(sm_count(), c.n_head, c.n_kv, self.warp, prompt_end);
+        let q8 = f.attn_q8.as_ref().filter(|_| tensor_attn && flash && self.warp >= 3 && int8_wins);
         let mut q8_room = match q8 {
             Some(_) => {
                 let (top, kvd) = (pos0 + b, c.n_kv * c.head_dim);
@@ -5408,7 +5437,7 @@ impl Gpu {
         // this one starts where it ended, and walked from position 0 otherwise. Until this chunk ends,
         // the carry stands for no positions.
         let carry_f = match (q8, &f.prep_carry) {
-            (Some(_), Some(k)) if st.carry_open => Some(k),
+            (Some(_), Some(k)) if st.prompt_end.is_some() => Some(k),
             _ => None,
         };
         let from = if carry_f.is_some() && st.carry_top == Some(pos0) { pos0 as i32 } else { 0 };
@@ -5991,20 +6020,21 @@ impl Gpu {
         Ok(out)
     }
 
-    /// Opens a prompt read in chunks, in order, by `prefill` alone, so the warp levels' key centre and
-    /// value scales are carried from each chunk to the next rather than walked again from position 0.
-    /// `prompt_close` ends it; between the two nothing else may write the cache.
-    pub fn prompt_open(&self) {
+    /// Opens a prompt that ends at position `end`, read in chunks, in order, by `prefill` alone: every
+    /// chunk attends in int8 or in f16 by the whole prompt (`int8_prompt_attn`), and the warp levels'
+    /// key centre and value scales are carried from each chunk to the next rather than walked again
+    /// from position 0. `prompt_close` ends it; between the two nothing else may write the cache.
+    pub fn prompt_open(&self, end: usize) {
         if let Some(st) = self.state.lock().unwrap().as_mut() {
-            st.carry_open = true;
+            st.prompt_end = Some(end);
             st.carry_top = None;
         }
     }
 
-    /// Ends what `prompt_open` began: every chunk after this walks from position 0.
+    /// Ends what `prompt_open` began: every chunk after this is a prompt of its own, walked from 0.
     pub fn prompt_close(&self) {
         if let Some(st) = self.state.lock().unwrap().as_mut() {
-            st.carry_open = false;
+            st.prompt_end = None;
             st.carry_top = None;
         }
     }
@@ -9320,6 +9350,30 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
             rates.push(tops);
         }
         println!("mma_shape_bench s4k32 / s8k32 {:.2}x · s4k64 / s8k32 {:.2}x", rates[1] / rates[0], rates[2] / rates[0]);
+    }
+
+    #[test]
+    fn a_warp_prompt_attends_in_int8_only_where_int8_was_measured_to_win() {
+        use super::int8_prompt_attn as int8;
+        // The 0.6B (16 query heads on 8) on a 3060 (28 multiprocessors): level 3 from ~3k tokens.
+        assert!(int8(Some(28), 16, 8, 3, 3072), "the 3060, level 3, ~3k tokens");
+        assert!(int8(Some(28), 16, 8, 3, 16_000), "the 3060, level 3, a long prompt");
+        assert!(!int8(Some(28), 16, 8, 3, 2489), "the 3060, level 3, ~2.5k tokens: a tie, f16");
+        assert!(!int8(Some(28), 16, 8, 3, 64), "the 3060, level 3, a short prompt");
+        for level in [6u8, 9, 10] {
+            assert!(!int8(Some(28), 16, 8, level, 4096), "the 3060, level {level}: never wins");
+        }
+        // The 3090 (82): level 3 from ~4k tokens; at ~3.6k it ties level 1, so f16.
+        assert!(int8(Some(82), 16, 8, 3, 4096), "the 3090, level 3, ~4k tokens");
+        assert!(int8(Some(82), 16, 8, 3, 5050), "the 3090, level 3, ~5k tokens");
+        assert!(!int8(Some(82), 16, 8, 3, 3645), "the 3090, level 3, ~3.6k tokens: a tie, f16");
+        for level in [6u8, 9, 10] {
+            assert!(!int8(Some(82), 16, 8, level, 5050), "the 3090, level {level}: never wins");
+        }
+        // Unmeasured: another model's heads, another card, a card whose multiprocessors are unread.
+        assert!(!int8(Some(28), 32, 4, 3, 4096), "the 3060, the 30B's heads");
+        assert!(!int8(Some(46), 16, 8, 3, 4096), "a card of 46");
+        assert!(!int8(None, 16, 8, 3, 4096), "a card whose multiprocessors cannot be read");
     }
 
     #[test]

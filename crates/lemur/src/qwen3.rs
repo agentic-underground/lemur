@@ -929,7 +929,7 @@ impl Qwen3 {
         // below GEMM_MIN that runs decode's per-row sums.
         let parts = tokens.len().div_ceil(chunk.max(1));
         // The chunks are one prompt, read in order: the card carries what each leaves for the next.
-        gpu.prompt_open();
+        gpu.prompt_open(s.pos + tokens.len());
         let read = (|| -> Result<(), String> {
             for part in tokens.chunks(tokens.len().div_ceil(parts)) {
                 // A tied head on the card holds the embeddings: send the ids, not the rows.
@@ -4499,30 +4499,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn at_warp_three_the_card_scores_a_prompts_attention_in_int8_close_to_level_one() {
+    fn at_warp_three_a_prompt_attends_in_f16_unless_int8_wins_or_is_asked_for() {
         let _card = crate::gpu::card_alone();
-        // Heads of 128 over an f16 cache, so the prompt attends on the tensor cores: level 3's int8
-        // scores move the logits from level 1's (whose scores are f16), and not far.
+        // Heads of 128 over an f16 cache, so the prompt attends on the tensor cores. Int8 was never
+        // measured to win for this model, so level 3 attends in f16, as level 1 does, to its logits'
+        // bits; asked to (set_int8_prompt_attn), its int8 scores move them from level 1's, not far.
         let mut rnd = xorshift(0x6015_0003_c4d0_0003);
         let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 128, 128, 128);
         let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        let run = |level: u8| -> Option<Vec<f32>> {
+        let run = |level: u8, int8: bool| -> Option<Vec<f32>> {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
             if !gpu.has_int8_mma() || !gpu.warp(level).unwrap() {
                 return None;
             }
+            gpu.set_int8_prompt_attn(int8);
             gpu.begin_kv(256, true).unwrap();
             let mut s = net.session(256, KvType::F16);
             net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
             Some(gpu.on_card(tokens.len()).unwrap().0)
         };
-        let Some(one) = run(1) else {
+        let Some(one) = run(1, false) else {
             return println!("SKIPPED — no GPU with mma over s8");
         };
-        let three = run(3).expect("the same card");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let three = run(3, false).expect("the same card");
+        assert_eq!(bits(&three), bits(&one), "level 3 attends in int8 where int8 was never measured to win");
+        assert_eq!(bits(&run(1, true).expect("the same card")), bits(&one), "level 1 has no int8 attention to ask for");
+        let three = run(3, true).expect("the same card");
         let worst = one.iter().zip(&three).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         let top = one.iter().map(|x| x.abs()).fold(0f32, f32::max);
-        assert!(worst > 0.0, "level 3 reads the prompt to level 1's logits: its scores are not int8");
+        assert!(worst > 0.0, "level 3 asked for int8 attention reads the prompt to level 1's logits: its scores are not int8");
         assert!(worst < 0.05 * top, "level 3's logits are {worst} from level 1's, whose largest is {top}");
     }
 

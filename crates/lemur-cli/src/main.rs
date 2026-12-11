@@ -71,6 +71,11 @@ fn warp_q4h_experts(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
     gear_on(a.warp_q4h_experts, lemur::q4h::EXPERT_SECTION, &env)
 }
 
+/// Whether every warp prompt attends in int8: --warp-int8-attn, or LEMUR_WARP_INT8_ATTN=1.
+fn warp_int8_attn(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
+    a.warp_int8_attn || env("LEMUR_WARP_INT8_ATTN").is_some_and(|v| v == "1")
+}
+
 /// Whether a run drafts tokens and verifies them in one pass: with --speculate or --draft-model, and
 /// never with --no-speculate. Off by default because on the 30B it decodes at half the speed of one
 /// token at a time. A verify of k rows leaves the bits k one-row steps leave, so a drafted run's text
@@ -342,6 +347,11 @@ struct RunArgs {
     /// is the same.
     #[arg(long = "warp-q4h-experts")]
     warp_q4h_experts: bool,
+    /// From --warp-speed=3: every prompt attends in int8, not only on the cards and lengths where
+    /// int8 was measured to beat f16 (elsewhere a warp prompt attends in f16, as level 1 does). For
+    /// timing the two on a card not yet measured. LEMUR_WARP_INT8_ATTN=1 is the same.
+    #[arg(long = "warp-int8-attn")]
+    warp_int8_attn: bool,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -1067,6 +1077,9 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         }
         // From level 10 each expert's gate and up are the sidecar's rotated 4-bit rows (G23).
         model.set_warp_q4h_experts(warp_q4h_experts(a, |k| std::env::var(k).ok()));
+        if warp_int8_attn(a, |k| std::env::var(k).ok()) && model.set_warp_int8_attn(true) {
+            eprintln!("lemur: --warp-speed={level}: every prompt attends in int8 (--warp-int8-attn)");
+        }
         match model.warp_rotated_experts(level) {
             Ok(None) => {}
             Ok(Some(ExpertsQ4h::Held)) => eprintln!("lemur: --warp-speed={level}: the experts stay as level 9's: their rotated 4-bit rows (expert.q4h), not yet checked for looping answers, are off unless --warp-q4h-experts"),
@@ -1369,6 +1382,16 @@ mod tests {
     fn the_timing_line_gives_ready_to_first_token_to_the_microsecond() {
         let line = timing_line(std::time::Duration::from_micros(5_347), "— (one token)");
         assert_eq!(line, "lemur: timing — ready → first token 0.005347 s, decode — (one token)");
+    }
+
+    #[test]
+    fn int8_prompt_attention_everywhere_is_off_unless_warp_int8_attn_asks_by_flag_or_environment() {
+        let none = |_: &str| None;
+        assert!(!warp_int8_attn(&run_args(&[]), none), "off: int8 only where it was measured to win");
+        assert!(!warp_int8_attn(&run_args(&["--warp-speed=3"]), none), "a level alone does not ask");
+        assert!(warp_int8_attn(&run_args(&["--warp-int8-attn"]), none));
+        assert!(warp_int8_attn(&run_args(&[]), |k: &str| (k == "LEMUR_WARP_INT8_ATTN").then(|| "1".to_string())));
+        assert!(!warp_int8_attn(&run_args(&[]), |_: &str| Some("0".to_string())), "only 1 turns the twin on");
     }
 
     #[test]
