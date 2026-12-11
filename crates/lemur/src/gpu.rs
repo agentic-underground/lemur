@@ -2993,10 +2993,89 @@ fn card_routable(ms: &[DevMat; 3], r: Routed) -> bool {
 /// A chunk's activations rounded to Q8_0 for the int8 GEMM: 32 values a block, one scale. With the
 /// fast prompt, also each token rounded again with one scale (`q8_tokens`): tq and t.
 struct Q8x {
-    q: CudaSlice<u8>,
-    d: CudaSlice<f32>,
-    tq: CudaSlice<u8>,
-    t: CudaSlice<f32>,
+    q: Lent<u8>,
+    d: Lent<f32>,
+    tq: Lent<u8>,
+    t: Lent<f32>,
+}
+
+/// A buffer cut from a larger allocation: a `CudaSlice` over part of its bytes that, dropped, hands
+/// its pointer back unfreed. The allocation it was cut from frees the whole, and must outlive it.
+struct Lent<T>(std::mem::ManuallyDrop<CudaSlice<T>>);
+
+impl<T> Lent<T> {
+    /// `n` values of `T` at byte `off` of `base`.
+    ///
+    /// # Safety
+    /// `off` is aligned for `T`, `off + n * size_of::<T>()` lies within `base`, and `base` is freed
+    /// only after every `Lent` cut from it is dropped or never used again.
+    unsafe fn cut(stream: &Arc<CudaStream>, base: sys::CUdeviceptr, off: usize, n: usize) -> Lent<T> {
+        Lent(std::mem::ManuallyDrop::new(unsafe { stream.upgrade_device_ptr(base + off as u64, n) }))
+    }
+}
+
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and never touched again.
+        let _ = unsafe { std::mem::ManuallyDrop::take(&mut self.0) }.leak();
+    }
+}
+
+impl<T> std::ops::Deref for Lent<T> {
+    type Target = CudaSlice<T>;
+    fn deref(&self) -> &CudaSlice<T> {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for Lent<T> {
+    fn deref_mut(&mut self) -> &mut CudaSlice<T> {
+        &mut self.0
+    }
+}
+
+// SAFETY: a kernel argument exactly as the CudaSlice inside it, which cudarc's own impls push.
+unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b Lent<T>> for cudarc::driver::LaunchArgs<'a> {
+    #[inline(always)]
+    fn arg(&mut self, arg: &'b Lent<T>) -> &mut Self {
+        let inner: &'b CudaSlice<T> = &arg.0;
+        self.arg(inner)
+    }
+}
+
+// SAFETY: as above.
+unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b mut Lent<T>> for cudarc::driver::LaunchArgs<'a> {
+    #[inline(always)]
+    fn arg(&mut self, arg: &'b mut Lent<T>) -> &mut Self {
+        let inner: &'b mut CudaSlice<T> = &mut arg.0;
+        self.arg(inner)
+    }
+}
+
+/// A prompt chunk's scratch, every buffer zeroed and cut from one allocation, `base`, made and
+/// cleared in two calls rather than 25 and 24: `ChunkFloats` sizes most of it.
+struct ChunkScratch {
+    /// Holds every buffer below; it must be kept while any of them is in use.
+    base: CudaSlice<u8>,
+    /// The chunk's embeddings, then the residual stream.
+    x: Lent<f32>,
+    h: Lent<f32>,
+    q: Lent<f32>,
+    k: Lent<f32>,
+    v: Lent<f32>,
+    att: Lent<f32>,
+    g: Lent<f32>,
+    u: Lent<f32>,
+    part: Lent<f32>,
+    qx: Q8x,
+    qg: Q8x,
+    sc: Lent<f32>,
+    moe: Lent<f32>,
+    hg: Lent<f32>,
+    ey: Lent<f32>,
+    slots: Lent<f32>,
+    route_ids: Lent<i32>,
+    route_w: Lent<f32>,
 }
 
 enum DevFfn {
@@ -5459,6 +5538,86 @@ impl Gpu {
         self.prefill_rows(rows, pos0, b, net, file, true)
     }
 
+    /// The scratch of a chunk of `b` rows, sized by `n`, with `used` experts a row.
+    fn chunk_scratch(&self, n: &ChunkFloats, b: usize, used: usize) -> Result<ChunkScratch, String> {
+        use cudarc::driver::DevicePtr;
+        let c = &self.cfg;
+        let fast = self.layers.iter().any(|l| l.q.fast.is_some());
+        let (tq, tn) = if fast { (n.q8.max(1), b) } else { (1, 1) };
+        // swiglu's output rounded for down by gate_up_rounded, while qx still holds its input.
+        let gq = if self.f.gate_up_q8.is_some() && self.rounds(b) { n.q8.max(1) } else { 1 };
+        let routes = (b * used).max(1);
+        // Every buffer's length in values and its size in bytes, in the order they are cut; each
+        // starts on a 256-byte boundary, as one allocation of its own would.
+        let (f, i) = (std::mem::size_of::<f32>(), std::mem::size_of::<i32>());
+        let lens = [
+            (b * c.d_model, f),
+            (n.h, f),
+            (n.q, f),
+            (n.kv, f),
+            (n.kv, f),
+            (n.q, f),
+            (n.ff, f),
+            (n.ff, f),
+            (n.part, f),
+            (n.q8.max(1), 1),
+            ((n.q8 / 32).max(1), f),
+            (tq, 1),
+            (tn, f),
+            (gq, 1),
+            ((gq / 32).max(1), f),
+            (1, 1),
+            (1, f),
+            (n.scores, f),
+            (n.moe, f),
+            (n.moe, f),
+            (n.moe, f),
+            (n.slots, f),
+            (routes, i),
+            (routes, f),
+        ];
+        let mut at = 0usize;
+        let offs: Vec<usize> = lens
+            .iter()
+            .map(|&(n, size)| {
+                let off = at.next_multiple_of(256);
+                at = off + n.max(1) * size;
+                off
+            })
+            .collect();
+        let base = self.stream.alloc_zeros::<u8>(at).map_err(e("alloc chunk"))?;
+        let p = base.device_ptr(&self.stream).0;
+        // SAFETY: buffer k is lens[k].0 values at offs[k], 256-aligned and inside the `at` bytes of
+        // `base`, with room for its type's size, which lens[k].1 names; `base` travels with them in the
+        // ChunkScratch and is kept while they are in use.
+        let fl = |k: usize| unsafe { Lent::<f32>::cut(&self.stream, p, offs[k], lens[k].0) };
+        let by = |k: usize| unsafe { Lent::<u8>::cut(&self.stream, p, offs[k], lens[k].0) };
+        let it = |k: usize| unsafe { Lent::<i32>::cut(&self.stream, p, offs[k], lens[k].0) };
+        Ok(ChunkScratch {
+            x: fl(0),
+            h: fl(1),
+            q: fl(2),
+            k: fl(3),
+            v: fl(4),
+            att: fl(5),
+            g: fl(6),
+            u: fl(7),
+            part: fl(8),
+            qx: Q8x { q: by(9), d: fl(10), tq: by(11), t: fl(12) },
+            qg: Q8x { q: by(13), d: fl(14), tq: by(15), t: fl(16) },
+            sc: fl(17),
+            moe: fl(18),
+            hg: fl(19),
+            ey: fl(20),
+            // Each row's chosen experts' outputs, one slot each, copied in as they are.
+            slots: fl(21),
+            // Each row's chosen experts, best first, and their weights, as moe_route writes them.
+            route_ids: it(22),
+            route_w: fl(23),
+            base,
+        })
+    }
+
     fn prefill_rows(&self, rows: PromptRows, pos0: usize, b: usize, net: &Qwen3, file: &[u8], every: bool) -> Result<Vec<u32>, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
@@ -5480,53 +5639,27 @@ impl Gpu {
         let n = ChunkFloats::of_rows(c, self.experts, net.moe_layers().first().map_or(0, |m| m.used), b, st.cap, !every);
         let (slice, tiled, flash) = (n.slice, n.tiled, n.flash);
         let z = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(e("alloc chunk"));
-        let mut x = match rows {
-            PromptRows::Embeds(xs) => self.stream.clone_htod(xs).map_err(e("upload chunk"))?,
+        let used = net.moe_layers().first().map_or(0, |m| m.used);
+        // `_arena` holds every buffer here: named, not `_`, so it is kept until the chunk is done.
+        let ChunkScratch { base: _arena, mut x, mut h, mut q, mut k, mut v, mut att, mut g, mut u, mut part, mut qx, mut qg, mut sc, mut moe, mut hg, mut ey, mut slots, mut route_ids, mut route_w } =
+            self.chunk_scratch(&n, b, used)?;
+        match rows {
+            PromptRows::Embeds(xs) => self.stream.memcpy_htod(xs, &mut *x).map_err(e("upload chunk"))?,
             PromptRows::Tokens(ts) => {
                 if let Some(t) = ts.iter().find(|&&t| t as usize >= head.w.rows as usize) {
                     return Err(format!("GPU: token {t} is past the vocabulary of {}", head.w.rows));
                 }
                 let ids: Vec<i32> = ts.iter().map(|&t| t as i32).collect();
                 let ids = self.stream.clone_htod(&ids).map_err(e("upload ids"))?;
-                let mut x = z(b * c.d_model)?;
                 let cfg = LaunchConfig { grid_dim: ((d as u32).div_ceil(256), b as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                 let mut l = self.stream.launch_builder(&self.f.embed_q8);
                 l.arg(&mut x).arg(&head.w.w).arg(&ids).arg(&head.w.rows).arg(&d);
                 // SAFETY: the head is the Q8_0 embedding (checked above) in split_q8_0's layout, rows by
                 // d; ids holds b token ids, each below rows (the tokenizer's); x holds b*d floats.
                 unsafe { l.launch(cfg) }.map_err(e("embed_q8"))?;
-                x
             }
-        };
-        let (mut h, mut q, mut k, mut v, mut att) = (z(n.h)?, z(n.q)?, z(n.kv)?, z(n.kv)?, z(n.q)?);
-        let (mut g, mut u) = (z(n.ff)?, z(n.ff)?);
-        let mut part = z(n.part)?;
-        let fast = self.layers.iter().any(|l| l.q.fast.is_some());
-        let (tq, tn) = if fast { (n.q8.max(1), b) } else { (1, 1) };
-        let mut qx = Q8x {
-            q: self.stream.alloc_zeros::<u8>(n.q8.max(1)).map_err(e("alloc chunk"))?,
-            d: z((n.q8 / 32).max(1))?,
-            tq: self.stream.alloc_zeros::<u8>(tq).map_err(e("alloc chunk"))?,
-            t: z(tn)?,
-        };
-        // swiglu's output rounded for down by gate_up_rounded, while qx still holds its input.
-        let gq = if self.f.gate_up_q8.is_some() && self.rounds(b) { n.q8.max(1) } else { 1 };
-        let mut qg = Q8x {
-            q: self.stream.alloc_zeros::<u8>(gq).map_err(e("alloc chunk"))?,
-            d: z((gq / 32).max(1))?,
-            tq: self.stream.alloc_zeros::<u8>(1).map_err(e("alloc chunk"))?,
-            t: z(1)?,
-        };
+        }
         let ne = self.experts;
-        let (mut sc, mut moe, mut hg, mut ey) = (z(n.scores)?, z(n.moe)?, z(n.moe)?, z(n.moe)?);
-        // Each row's chosen experts' outputs, one slot each, copied in as they are.
-        let used = net.moe_layers().first().map_or(0, |m| m.used);
-        let mut slots = z(n.slots)?;
-        // Each row's chosen experts, best first, and their weights, as moe_route writes them.
-        let (mut route_ids, mut route_w) = (
-            self.stream.alloc_zeros::<i32>((b * used).max(1)).map_err(e("alloc routes"))?,
-            z((b * used).max(1))?,
-        );
         // The next layer's guessed scores, and the host memory they come down into while this
         // layer's experts run: made at the first MoE layer that has a copy stream.
         let mut guess: Option<(CudaSlice<f32>, CudaSlice<f32>, cudarc::driver::PinnedHostSlice<f32>)> = None;
@@ -6128,7 +6261,7 @@ impl Gpu {
                     // SAFETY: slots holds b*used rows of d, slot_w b*used weights, moe b rows of d.
                     unsafe { l2.launch(LaunchConfig { grid_dim: (rows_g, b as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("moe_reduce"))?;
                     self.moe_affine(fix.as_ref(), &mut moe, d, b)?;
-                    self.stream.memcpy_dtod(&moe.slice(0..b * c.d_model), &mut h).map_err(e("experts out"))?;
+                    self.stream.memcpy_dtod(&moe.slice(0..b * c.d_model), &mut *h).map_err(e("experts out"))?;
                 }
             }
             // The last layer's norm feeds the head, which reads f32.
@@ -7575,6 +7708,40 @@ mod tests {
         }
     }
 
+    /// A prompt chunk's scratch is one allocation, as the driver reports it: 25 allocations and 24
+    /// clears a chunk held the card idle 228 us at the start of a 528-token prompt on a 3060.
+    #[test]
+    fn a_prompt_chunks_scratch_is_one_allocation_on_the_card() {
+        use cudarc::driver::DevicePtr;
+        let _card = super::card_alone();
+        let mut seed = 0x0023_4ada_5c4a_0001u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false], 1, 256, 384);
+        let Ok(gpu) = super::Gpu::place(&file, &net, net.cfg.n_layer, true) else { return println!("SKIPPED — no GPU to place the model on") };
+        let b = 37;
+        let n = super::ChunkFloats::of_rows(&gpu.cfg, gpu.experts, 0, b, 512, true);
+        let s = gpu.chunk_scratch(&n, b, 0).unwrap();
+        let st = &gpu.stream;
+        let base = |p: u64, what: &str| -> (u64, usize) {
+            let (mut base, mut size) = (0u64, 0usize);
+            // SAFETY: writes the base and size of the allocation holding p.
+            unsafe { super::sys::cuMemGetAddressRange_v2(&mut base, &mut size, p) }.result().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            (base, size)
+        };
+        macro_rules! at {
+            ($($f:expr),*) => { vec![$( (stringify!($f), $f.device_ptr(st).0) ),*] };
+        }
+        let ptrs = at!(s.x, s.h, s.q, s.k, s.v, s.att, s.g, s.u, s.part, s.qx.q, s.qx.d, s.qx.tq, s.qx.t, s.qg.q, s.qg.d, s.qg.tq, s.qg.t, s.sc, s.moe, s.hg, s.ey, s.slots, s.route_ids, s.route_w);
+        let first = base(ptrs[0].1, ptrs[0].0);
+        let apart: Vec<&str> = ptrs.iter().filter(|(w, p)| base(*p, w) != first).map(|(w, _)| *w).collect();
+        assert!(apart.is_empty(), "{} of {} buffers are outside the chunk's first allocation: {apart:?}", apart.len(), ptrs.len());
+    }
+
     /// A card placed for warp compiles warp's kernels once, at placement; a warp that is refused puts
     /// the strict ones back, so a run without warp never rounds with warp's intrinsics.
     #[test]
@@ -7673,11 +7840,15 @@ mod tests {
             let (n, s) = (m.cols as usize, &gpu.stream);
             let xd = s.clone_htod(x).unwrap();
             let mut yd = s.alloc_zeros::<f32>(cols * m.rows as usize).unwrap();
+            // Each its own allocation, never freed: the test's context frees them as it ends.
+            fn own<T>(s: cudarc::driver::CudaSlice<T>) -> super::Lent<T> {
+                super::Lent(std::mem::ManuallyDrop::new(s))
+            }
             let mut qx = super::Q8x {
-                q: s.alloc_zeros::<u8>(cols * n).unwrap(),
-                d: s.alloc_zeros::<f32>(cols * n / 32).unwrap(),
-                tq: s.alloc_zeros::<u8>(cols * n).unwrap(),
-                t: s.alloc_zeros::<f32>(cols).unwrap(),
+                q: own(s.alloc_zeros::<u8>(cols * n).unwrap()),
+                d: own(s.alloc_zeros::<f32>(cols * n / 32).unwrap()),
+                tq: own(s.alloc_zeros::<u8>(cols * n).unwrap()),
+                t: own(s.alloc_zeros::<f32>(cols).unwrap()),
             };
             gpu.matmul(m, &xd, &mut yd, cols, &mut qx).unwrap();
             s.clone_dtoh(&yd).unwrap()

@@ -664,6 +664,17 @@ The rivals: 264 tokens, decode llama.cpp 442.9 and vLLM 391.4 tok/s, prompt llam
 
 † Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
 
+### First launch and repeat launch — lemur at `9c33422`, 528 prompt tokens
+
+The kernel cache, timed on the same RTX 3090. A first launch keeps no kernel cache, so a fresh container compiles every kernel; a repeat launch keeps the cache between runs, and every timed repeat run was checked to have read all of its kernels from the cache. From launch is bench-press's clock from spawning the container to lemur's first token, so the container's start is inside every figure. 2 rounds of 3 timed runs each, first and repeat in opposite order in each round; every timed run's answer was correct.
+
+| lemur | first launch | runs | repeat launch | runs | from ready, first · repeat |
+|---|---|---|---|---|---|
+| STRICT | 6.00 s | 5.90 · 6.05 · 5.99 · 5.97 · 6.02 · 6.01 | 0.78 s | 0.78 · 0.69 · 0.76 · 0.83 · 0.77 · 0.81 | 10.874 · 10.923 ms |
+| level 6 | 5.83 s | 5.84 · 5.80 · 5.89 · 5.88 · 5.82 · 5.80 | 0.68 s | 0.63 · 0.67 · 0.68 · 0.75 · 0.77 · 0.64 | 8.535 · 8.539 ms |
+
+**With the kernel cache warm, lemur reaches its first token 0.68 to 0.78 s after the container is spawned, against 5.83 to 6.00 s on a first launch.** From ready to the first token is the same either way: the cache changes how lemur starts, not how fast it reads the prompt.
+
 Peak VRAM was not sampled: lemur ran in a container.
 
 ## WARP_SPEED on Qwen3-0.6B on the CPU, beta — lemur at `f62fa45`, 2026-12-11
@@ -671,7 +682,7 @@ Peak VRAM was not sampled: lemur ran in a container.
 The same model and prompt as the card section above, in a container on the server's CPU only, with
 the model's `.warp` and placement files beside it. Each run generates 256 tokens with the end of
 text ignored, and the needle was found in every run. Medians of 3, one process per run, a warm-up
-run excluded, all runs listed. **The warp rows are beta; the sense rail passes level 3 on the CPU at `99b0737` (perplexity +0.21%, 0 of 65 answers looping).** **Level 2 fails it on the CPU (Core i9-13900F and Core i5-12600K, identical text) at `0afac1b`: one of 65 test continuations repeats itself; being fixed.** The rest of level 2's rail holds: agreement 99.34%, perplexity +0.33%, exact 40/40, needles 10/10.
+run excluded, all runs listed. **The warp rows are beta; the sense rail passes level 3 on the CPU at `99b0737` (perplexity +0.21%, 0 of 65 answers looping).** **Level 2 passes it on the CPU (Core i9-13900F) at `21c09b8`: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.**
 
 lemur was timed alone. The llama.cpp `aa16847` and OpenVINO 2026.5 (INT8) figures are the ones already
 on this board, not re-run. A ratio above 1 means lemur is faster.

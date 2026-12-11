@@ -990,15 +990,20 @@ pub fn matmul_rowtok(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y:
             }
         },
     );
-    // The rows past the last whole eight: the tile's integer dot and single scaling, one at a time.
+    // The rows past the last whole eight: the tile's integer dot and scaling a chunk, one at a time.
     let mut v = vec![0f32; cols];
     for row in pk.groups() * 8..rows {
         dequant(DType::Q8_0, &w[row * stride..(row + 1) * stride], &mut v);
         let (qw, sw) = round_row(&v);
         for b in 0..n {
             let u = &xs.u[b * cols..(b + 1) * cols];
-            let dot: i32 = qw.iter().zip(u).map(|(&a, &x)| a as i32 * (x ^ 0x80) as i8 as i32).sum();
-            y[b * rows + row] = dot as f32 * (sw * xs.d[b]);
+            let mut acc: Option<f32> = None;
+            for (k, (wk, uk)) in qw.chunks(TOK_CHUNK).zip(u.chunks(TOK_CHUNK)).enumerate() {
+                let dot: i32 = wk.iter().zip(uk).map(|(&a, &x)| a as i32 * (x ^ 0x80) as i8 as i32).sum();
+                let p = dot as f32 * (sw * xs.scale(b, k));
+                acc = Some(acc.map_or(p, |a| a + p));
+            }
+            y[b * rows + row] = acc.unwrap_or(0.0);
         }
     }
     Some(())
@@ -1008,9 +1013,10 @@ pub fn matmul_rowtok(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y:
 /// a ROW, so a row's integer sum runs over all of it and is turned into f32 once, where `Packed8`
 /// turns each block of 32 into f32 and scales it. Rows in groups of eight, interleaved as
 /// `Packed8`'s are (per block, eight 32-byte registers of four bytes from each row), without the
-/// per-block scales; beside them each row's scale and its bytes summed and negated (`-Σw`, an i32,
-/// as a row of 3072 sums past an i16). NOT the file's numbers: each row is its Q8_0 values rounded
-/// to 255 steps of its largest magnitude, which changes the text, hence warp.
+/// per-block scales; beside them each row's scale and, for each of the tokens' chunks of
+/// `TOK_CHUNK` values (`tok_chunks`), its bytes there summed and negated (`-Σw`, an i32, as a row
+/// of 3072 sums past an i16), eight rows' to a chunk. NOT the file's numbers: each row is its Q8_0
+/// values rounded to 255 steps of its largest magnitude, which changes the text, hence warp.
 pub struct RowQ8x8 {
     data: Vec<u8>,
     scale: Vec<f32>,
@@ -1024,19 +1030,21 @@ impl RowQ8x8 {
     /// past the last whole group are not held.
     pub fn of(bytes: &[u8], rows: usize, n: usize) -> RowQ8x8 {
         use rayon::prelude::*;
-        let (nb, groups) = (n / 32, rows / 8);
+        let (nb, groups, ch) = (n / 32, rows / 8, tok_chunks(n));
         let rb = nb * 34;
         assert!(n % 32 == 0 && bytes.len() >= rows * rb);
         let mut data = vec![0u8; groups * nb * 256];
         let mut scale = vec![0f32; groups * 8];
-        let mut neg_sums = vec![0i32; groups * 8];
-        data.par_chunks_mut(nb * 256).zip(scale.par_chunks_mut(8)).zip(neg_sums.par_chunks_mut(8)).enumerate().for_each(|(g, ((grp, sc), ns))| {
+        let mut neg_sums = vec![0i32; groups * 8 * ch];
+        data.par_chunks_mut(nb * 256).zip(scale.par_chunks_mut(8)).zip(neg_sums.par_chunks_mut(8 * ch)).enumerate().for_each(|(g, ((grp, sc), ns))| {
             let mut v = vec![0f32; n];
             for r in 0..8 {
                 dequant(DType::Q8_0, &bytes[(g * 8 + r) * rb..(g * 8 + r + 1) * rb], &mut v);
                 let (q, s) = round_row(&v);
                 sc[r] = s;
-                ns[r] = -q.iter().map(|&w| w as i32).sum::<i32>();
+                for (k, qk) in q.chunks(TOK_CHUNK).enumerate() {
+                    ns[k * 8 + r] = -qk.iter().map(|&w| w as i32).sum::<i32>();
+                }
                 for b in 0..nb {
                     for j in 0..8 {
                         for t in 0..4 {
@@ -1054,7 +1062,7 @@ impl RowQ8x8 {
         self.groups
     }
 
-    /// The bytes held: the rows' bytes, and a scale and a sum for each.
+    /// The bytes held: the rows' bytes, and for each a scale and a sum a chunk.
     pub fn bytes(&self) -> usize {
         self.data.len() + 4 * self.scale.len() + 4 * self.neg_sums.len()
     }
@@ -1062,7 +1070,7 @@ impl RowQ8x8 {
     /// The bytes `of` would hold for `rows` rows of `n` values.
     pub fn bytes_for(rows: usize, n: usize) -> usize {
         let held = rows / 8 * 8;
-        held * n + 8 * held
+        held * n + 4 * held + 4 * held * tok_chunks(n)
     }
 
     /// Group `g`'s eight rows against columns `c0..` of `xs`: column `c0 + c`'s eight results in
@@ -1071,7 +1079,8 @@ impl RowQ8x8 {
     pub fn dot(&self, g: usize, xs: &TokQ8, c0: usize, out: &mut [f32]) {
         assert!(Packed8::available() && g < self.groups && xs.n == self.nb * 32 && out.len() % 64 == 0);
         let grp = &self.data[g * self.nb * 256..(g + 1) * self.nb * 256];
-        let (sc, ns) = (&self.scale[g * 8..g * 8 + 8], &self.neg_sums[g * 8..g * 8 + 8]);
+        let ch = tok_chunks(xs.n);
+        let (sc, ns) = (&self.scale[g * 8..g * 8 + 8], &self.neg_sums[g * 8 * ch..(g + 1) * 8 * ch]);
         for c in (0..out.len() / 8).step_by(8) {
             // SAFETY: `available` was just asserted, so the features the tile is compiled for are here.
             #[cfg(target_arch = "x86_64")]
@@ -1091,12 +1100,26 @@ fn round_row(v: &[f32]) -> (Vec<i8>, f32) {
     (v.iter().map(|x| (x * id).round_ties_even() as i8).collect(), s)
 }
 
-/// Columns of activations rounded to 8 bits at one scale a column (a token), for `RowQ8x8`: the
-/// bytes plus 128 as unsigned bytes, as `Q8Cols::u`, and each column's scale.
+/// Columns of activations rounded to 8 bits at one scale a chunk of `TOK_CHUNK` values of a column
+/// (a token), for `RowQ8x8`: the bytes plus 128 as unsigned bytes, as `Q8Cols::u`, and each
+/// column's scales, `tok_chunks(n)` of them one after another (`scale`). A column of up to
+/// `TOK_CHUNK` values has the one scale.
 pub struct TokQ8 {
     pub u: Vec<u8>,
     pub d: Vec<f32>,
     pub n: usize,
+}
+
+/// The values of a token G10 rounds at one scale. One scale over a whole token of the 0.6B's down
+/// projection input (3072, after SwiGLU) let its outlier channels take the bits of the rest: the
+/// CPU sense rail at level 2 looped on a continuation STRICT does not (runs/gearbox/DECISIONS.md,
+/// 0afac1b), and a scale a 1024 values moved its first token back to STRICT's side.
+pub const TOK_CHUNK: usize = 1024;
+
+/// The chunks of `TOK_CHUNK` values a token of `n` values rounds in, the last of them short where
+/// `n` is not a multiple.
+pub const fn tok_chunks(n: usize) -> usize {
+    n.div_ceil(TOK_CHUNK)
 }
 
 impl TokQ8 {
@@ -1105,34 +1128,41 @@ impl TokQ8 {
         TokQ8::of_on(xs, n, None)
     }
 
+    /// Column `c`'s scale for its chunk `k` of `TOK_CHUNK` values.
+    pub fn scale(&self, c: usize, k: usize) -> f32 {
+        self.d[c * tok_chunks(self.n) + k]
+    }
+
     /// `of`, its columns shared out over `team` (the rayon pool without one). Each column is
     /// rounded alone, so the bytes are the same however they are shared out. The columns are
     /// padded to a whole eight with zeros (scale 0), so `RowQ8x8::dot` can take any column's eight.
     pub fn of_on(xs: &[f32], n: usize, team: Option<&crate::threads::Team>) -> TokQ8 {
         use rayon::prelude::*;
         assert!(n % 32 == 0 && xs.len() % n == 0);
-        let cols = xs.len() / n;
+        let (cols, ch) = (xs.len() / n, tok_chunks(n));
         let mut u = vec![0x80u8; cols.next_multiple_of(8) * n];
-        let mut d = vec![0f32; cols.next_multiple_of(8)];
+        let mut d = vec![0f32; cols.next_multiple_of(8) * ch];
         struct Out(*mut u8, *mut f32);
         // SAFETY: each task writes its own column of both buffers, which outlive the dispatch.
         unsafe impl Sync for Out {}
         let out = Out(u.as_mut_ptr(), d.as_mut_ptr());
         let one = |c: usize| {
             let out = &out;
-            // SAFETY: column c's n bytes and its scale are this task's alone, inside both buffers.
-            let (uc, dc) = unsafe { (std::slice::from_raw_parts_mut(out.0.add(c * n), n), &mut *out.1.add(c)) };
+            // SAFETY: column c's n bytes and its ch scales are this task's alone, inside both buffers.
+            let (uc, dc) = unsafe { (std::slice::from_raw_parts_mut(out.0.add(c * n), n), std::slice::from_raw_parts_mut(out.1.add(c * ch), ch)) };
             let xc = &xs[c * n..(c + 1) * n];
-            #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") {
-                // SAFETY: the feature this function is compiled for was just detected.
-                *dc = unsafe { round_tok_avx2(xc, uc) };
-                return;
-            }
-            let (q, s) = round_row(xc);
-            *dc = s;
-            for (o, w) in uc.iter_mut().zip(q) {
-                *o = w as u8 ^ 0x80;
+            for ((uk, xk), dk) in uc.chunks_mut(TOK_CHUNK).zip(xc.chunks(TOK_CHUNK)).zip(dc.iter_mut()) {
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the feature this function is compiled for was just detected.
+                    *dk = unsafe { round_tok_avx2(xk, uk) };
+                    continue;
+                }
+                let (q, s) = round_row(xk);
+                *dk = s;
+                for (o, w) in uk.iter_mut().zip(q) {
+                    *o = w as u8 ^ 0x80;
+                }
             }
         };
         match team {
@@ -1176,41 +1206,53 @@ unsafe fn round_tok_avx2(xs: &[f32], u: &mut [u8]) -> f32 {
     }
 }
 
-/// Eight rows against eight columns: per column one chain of AVX-VNNI steps over every block from the
-/// bias `128 · -Σw`, so the i32 is the row's exact integer dot with the column (within ±127 · 127 · n
-/// plus the bias, far inside an i32 for any row this model has), then one convert and one multiply
-/// by the row's scale times the column's.
+/// Eight rows against eight columns, a chunk of `TOK_CHUNK` values at a time: per column one chain
+/// of AVX-VNNI steps over the chunk's blocks from the bias `128 · -Σw` of the row's bytes there, so
+/// the i32 is the row's exact integer dot with the chunk (within ±127 · 127 · 1024 plus the bias,
+/// far inside an i32), then one convert and one multiply by the row's scale times the chunk's, the
+/// chunks added in order. A column of up to `TOK_CHUNK` values is one chunk: one integer dot over
+/// the whole row, scaled once.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
 unsafe fn row_tile8(grp: &[u8], sc: &[f32], ns: &[i32], xs: &TokQ8, c0: usize, out: &mut [f32]) {
     use std::arch::x86_64::*;
     const N: usize = 8;
-    let (n, nb) = (xs.n, xs.n / 32);
-    assert!(grp.len() >= nb * 256 && sc.len() >= 8 && ns.len() >= 8 && xs.u.len() >= (c0 + N) * n && xs.d.len() >= c0 + N && out.len() >= N * 8);
-    // SAFETY: block b is grp[b*256 .. b*256+256]; column c's bytes up[c*n .. c*n + n] and its scale
-    // xs.d[c0 + c]; out holds N groups of 8; all in bounds by the assert.
+    const KB: usize = TOK_CHUNK / 32;
+    let (n, nb, ch) = (xs.n, xs.n / 32, tok_chunks(xs.n));
+    assert!(grp.len() >= nb * 256 && sc.len() >= 8 && ns.len() >= 8 * ch && xs.u.len() >= (c0 + N) * n && xs.d.len() >= (c0 + N) * ch && out.len() >= N * 8);
+    // SAFETY: block b is grp[b*256 .. b*256+256]; column c's bytes up[c*n .. c*n + n] and its
+    // scales xs.d[(c0 + c) * ch ..][..ch]; chunk k's eight sums ns[k*8 .. k*8+8]; out holds N
+    // groups of 8; all in bounds by the assert.
     unsafe {
         let (gp, up) = (grp.as_ptr(), xs.u.as_ptr().add(c0 * n));
-        let bias = _mm256_slli_epi32::<7>(_mm256_loadu_si256(ns.as_ptr() as *const __m256i));
-        let mut s = [bias; N];
-        for b in 0..nb {
-            // A fresh chain of eight steps a block, added into the total: one chain of 8 · nb steps
-            // a column waits on each step's latency, where short chains overlap block to block.
-            let mut blk = [_mm256_setzero_si256(); N];
-            for j in 0..8 {
-                let wj = _mm256_loadu_si256(gp.add(b * 256 + j * 32) as *const __m256i);
-                for (c, st) in blk.iter_mut().enumerate() {
-                    let x = (up.add(c * n + b * 32) as *const i32).add(j).read_unaligned();
-                    *st = _mm256_dpbusd_avx_epi32(*st, _mm256_set1_epi32(x), wj);
+        let rs = _mm256_loadu_ps(sc.as_ptr());
+        let mut acc = [_mm256_setzero_ps(); N];
+        for k in 0..ch {
+            let bias = _mm256_slli_epi32::<7>(_mm256_loadu_si256(ns.as_ptr().add(k * 8) as *const __m256i));
+            let mut s = [bias; N];
+            for b in k * KB..((k + 1) * KB).min(nb) {
+                // A fresh chain of eight steps a block, added into the total: one chain of 8 · nb steps
+                // a column waits on each step's latency, where short chains overlap block to block.
+                let mut blk = [_mm256_setzero_si256(); N];
+                for j in 0..8 {
+                    let wj = _mm256_loadu_si256(gp.add(b * 256 + j * 32) as *const __m256i);
+                    for (c, st) in blk.iter_mut().enumerate() {
+                        let x = (up.add(c * n + b * 32) as *const i32).add(j).read_unaligned();
+                        *st = _mm256_dpbusd_avx_epi32(*st, _mm256_set1_epi32(x), wj);
+                    }
+                }
+                for (st, bk) in s.iter_mut().zip(blk) {
+                    *st = _mm256_add_epi32(*st, bk);
                 }
             }
-            for (st, bk) in s.iter_mut().zip(blk) {
-                *st = _mm256_add_epi32(*st, bk);
+            for (c, (st, a)) in s.iter().zip(acc.iter_mut()).enumerate() {
+                let p = _mm256_mul_ps(_mm256_cvtepi32_ps(*st), _mm256_mul_ps(rs, _mm256_set1_ps(xs.d[(c0 + c) * ch + k])));
+                // The first chunk is stored, not added to zero, so one chunk is the single scaling.
+                *a = if k == 0 { p } else { _mm256_add_ps(*a, p) };
             }
         }
-        let rs = _mm256_loadu_ps(sc.as_ptr());
-        for (c, st) in s.iter().enumerate() {
-            _mm256_storeu_ps(out.as_mut_ptr().add(c * 8), _mm256_mul_ps(_mm256_cvtepi32_ps(*st), _mm256_mul_ps(rs, _mm256_set1_ps(xs.d[c0 + c]))));
+        for (c, a) in acc.iter().enumerate() {
+            _mm256_storeu_ps(out.as_mut_ptr().add(c * 8), *a);
         }
     }
 }
@@ -1333,11 +1375,62 @@ mod tests {
                 dequant(DType::Q8_0, &w[(g * 8 + r) * cols / 32 * 34..][..cols / 32 * 34], &mut v);
                 let (qw, sw) = round_row(&v);
                 for c in 0..n {
-                    let (qx, sx) = round_row(&x[c * cols..(c + 1) * cols]);
-                    let dot: i32 = qw.iter().zip(&qx).map(|(&a, &b)| a as i32 * b as i32).sum();
-                    let want = dot as f32 * (sw * sx);
+                    let want = tile_reference(&qw, sw, &x[c * cols..(c + 1) * cols]);
                     assert_eq!(got[c * 8 + r].to_bits(), want.to_bits(), "group {g} row {r} column {c}: {} against {want}", got[c * 8 + r]);
                 }
+            }
+        }
+    }
+
+    /// The scalar reference for G10's tile: the row's bytes `qw` at scale `sw` against column `x`,
+    /// rounded a chunk of `TOK_CHUNK` values at a time (`round_row` of each chunk); per chunk the
+    /// exact integer dot turned into f32 once and multiplied by the row's scale times the chunk's,
+    /// the chunks added in order. A column of up to `TOK_CHUNK` values is one chunk: one integer dot
+    /// over the whole row, scaled once.
+    fn tile_reference(qw: &[i8], sw: f32, x: &[f32]) -> f32 {
+        let mut acc: Option<f32> = None;
+        for (wk, xk) in qw.chunks(TOK_CHUNK).zip(x.chunks(TOK_CHUNK)) {
+            let (qx, sx) = round_row(xk);
+            let dot: i32 = wk.iter().zip(&qx).map(|(&a, &b)| a as i32 * b as i32).sum();
+            let p = dot as f32 * (sw * sx);
+            acc = Some(acc.map_or(p, |a| a + p));
+        }
+        acc.unwrap_or(0.0)
+    }
+
+    /// G10's tokens keep one scale per 1024 values, so a channel 30 times the rest in one chunk
+    /// costs the other chunks none of their bits. A token of the 0.6B's down projection input (3072,
+    /// after SwiGLU, where such channels live) with its outlier in the last chunk: the first two
+    /// chunks round at their own scale, and the tile is the chunked reference to the bit, for every
+    /// row (rows past the last whole eight too, through `matmul_rowtok`) and column.
+    #[test]
+    fn the_row_tile_keeps_a_tokens_scale_per_1024_values() {
+        if !Packed8::available() {
+            return println!("SKIPPED: no AVX-VNNI");
+        }
+        let (rows, cols, n) = (19usize, 3072usize, 9usize);
+        let (w, mut x) = card_order_case(rows, cols, n, 0x510e_527f_ade6_82d1);
+        for c in 0..n {
+            x[c * cols + 2048 + 7 * c] = 30.0;
+        }
+        let xq = TokQ8::of(&x, cols);
+        for c in 0..n {
+            let col = &x[c * cols..(c + 1) * cols];
+            for k in 0..3 {
+                let (_, s) = round_row(&col[k * 1024..(k + 1) * 1024]);
+                assert_eq!(xq.scale(c, k).to_bits(), s.to_bits(), "column {c} chunk {k}: its own scale");
+            }
+            assert!(xq.scale(c, 0) < xq.scale(c, 2) / 10.0, "column {c}: the outlier's chunk alone takes its scale");
+        }
+        let mut y = vec![f32::NAN; n * rows];
+        assert_eq!(matmul_rowtok(&w, rows, cols, &x, n, &mut y), Some(()));
+        let mut v = vec![0f32; cols];
+        for r in 0..rows {
+            dequant(DType::Q8_0, &w[r * cols / 32 * 34..][..cols / 32 * 34], &mut v);
+            let (qw, sw) = round_row(&v);
+            for c in 0..n {
+                let want = tile_reference(&qw, sw, &x[c * cols..(c + 1) * cols]);
+                assert_eq!(y[c * rows + r].to_bits(), want.to_bits(), "row {r} column {c}: {} against {want}", y[c * rows + r]);
             }
         }
     }
@@ -1360,9 +1453,7 @@ mod tests {
             dequant(DType::Q8_0, &w[r * cols / 32 * 34..][..cols / 32 * 34], &mut v);
             let (qw, sw) = round_row(&v);
             for c in 0..n {
-                let (qx, sx) = round_row(&x[c * cols..(c + 1) * cols]);
-                let dot: i32 = qw.iter().zip(&qx).map(|(&a, &b)| a as i32 * b as i32).sum();
-                let want = dot as f32 * (sw * sx);
+                let want = tile_reference(&qw, sw, &x[c * cols..(c + 1) * cols]);
                 assert_eq!(y[c * rows + r].to_bits(), want.to_bits(), "row {r} column {c}: {} against {want}", y[c * rows + r]);
             }
         }

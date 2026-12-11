@@ -144,11 +144,12 @@ impl KeysQ8 {
     /// bytes and scale), each times `scale`: lane l is position `blk * LANES + l`. Needs AVX-VNNI
     /// (`quant::Packed8::available()`).
     pub fn scores(&self, blk: usize, kvh: usize, qs: &TokQ8, row: usize, scale: f32) -> [f32; LANES] {
-        assert!(crate::quant::Packed8::available() && qs.n == self.hd && kvh < self.nkv);
+        // A head is one of the queries' chunks (`quant::TOK_CHUNK`), so its one scale is `scale(row, 0)`.
+        assert!(crate::quant::Packed8::available() && qs.n == self.hd && self.hd <= crate::quant::TOK_CHUNK && kvh < self.nkv);
         let g = blk * self.nkv + kvh;
         let (w, sc, ns) = (&self.data[g * self.hd * LANES..(g + 1) * self.hd * LANES], &self.scale[g * LANES..(g + 1) * LANES], &self.neg_sums[g * LANES..(g + 1) * LANES]);
         let u = &qs.u[row * self.hd..(row + 1) * self.hd];
-        let f = qs.d[row] * scale;
+        let f = qs.scale(row, 0) * scale;
         // SAFETY: `available` was just asserted, so the features the kernel is compiled for are here.
         #[cfg(target_arch = "x86_64")]
         unsafe {
