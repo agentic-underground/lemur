@@ -3039,22 +3039,160 @@ struct DevHead {
     w: DevMat,
 }
 
+/// How a launch came by its kernels: modules read from the kernel cache, modules compiled, and a note
+/// for each entry that could not be read or kept.
+#[derive(Debug, Default)]
+struct KernelTally {
+    cached: usize,
+    compiled: usize,
+    notes: Vec<String>,
+}
+
+impl KernelTally {
+    fn add(&mut self, from: crate::kernel_cache::From) {
+        match from {
+            crate::kernel_cache::From::Cached => self.cached += 1,
+            crate::kernel_cache::From::Compiled(note) => {
+                self.compiled += 1;
+                self.notes.extend(note);
+            }
+        }
+    }
+
+    /// The launch line's account: where the kernels came from.
+    fn said(&self) -> String {
+        match (self.cached, self.compiled) {
+            (_, 0) => "from the kernel cache".into(),
+            (0, _) => "compiled".into(),
+            (c, n) => format!("{c} of {} modules from the kernel cache, {n} compiled", c + n),
+        }
+    }
+}
+
 /// Every kernel, compiled and loaded: strict, or with warp's arithmetic (`FAST_MATH`) when `fast`.
+/// Read from the kernel cache where this build has been run on this card before; one stderr line says
+/// which, and how long it took.
 fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
+    let t = std::time::Instant::now();
+    let dir = crate::kernel_cache::dir(|k| std::env::var(k).ok());
+    let (k, tally) = load_kernels_in(ctx, fast, dir.as_deref())?;
+    for n in &tally.notes {
+        eprintln!("lemur: kernel cache: {n}");
+    }
+    eprintln!("lemur: kernels {} in {:.2} s", tally.said(), t.elapsed().as_secs_f64());
+    Ok(k)
+}
+
+/// The key a module's cubin is kept under: everything that decides its machine code.
+fn kernel_key(ctx: &Arc<CudaContext>, src: &str, arch: Option<&'static str>) -> Result<String, String> {
+    let (major, minor) = ctx.compute_capability().map_err(e("compute capability"))?;
+    let mut driver = 0;
+    // SAFETY: writes one int.
+    unsafe { sys::cuDriverGetVersion(&mut driver) }.result().map_err(e("driver version"))?;
+    let (mut a, mut b) = (0, 0);
+    // SAFETY: writes two ints.
+    let r = unsafe { cudarc::nvrtc::sys::nvrtcVersion(&mut a, &mut b) };
+    if r != cudarc::nvrtc::sys::nvrtcResult::NVRTC_SUCCESS {
+        return Err(format!("NVRTC version: {r:?}"));
+    }
+    Ok(format!(
+        "nvrtc-cubin src {:032x} len {} arch {arch:?} nvrtc {a}.{b} sm {major}.{minor} driver {driver}",
+        crate::kernel_cache::hash128(src.as_bytes()),
+        src.len()
+    ))
+}
+
+/// The card's machine code for `src`, compiled by NVRTC as one whole program for the card's own
+/// architecture (`sm_XY`). Not the driver's linker: that compiles PTX as relocatable code for linking,
+/// and the prompt read measurably slower through it (+0.28 ms of 10.84 at 528 tokens on a 3090).
+fn nvrtc_cubin(ctx: &Arc<CudaContext>, src: &str) -> Result<Vec<u8>, String> {
+    use cudarc::nvrtc::{result, sys as nv};
+    let (major, minor) = ctx.compute_capability().map_err(e("compute capability"))?;
+    let code = std::ffi::CString::new(src).map_err(|_| "the source holds a NUL".to_string())?;
+    let prog = result::create_program(&code, None).map_err(|err| format!("NVRTC program: {err:?}"))?;
+    // SAFETY: prog is made above and destroyed on every path below; each buffer is sized by NVRTC
+    // before NVRTC writes into it.
+    unsafe {
+        let made = (|| {
+            if let Err(err) = result::compile_program(prog, &[format!("--gpu-architecture=sm_{major}{minor}")]) {
+                let log = result::get_program_log(prog).map(|l| l.iter().map(|&c| c as u8 as char).collect::<String>()).unwrap_or_default();
+                return Err(format!("NVRTC sm_{major}{minor}: {err:?} {}", log.trim_end_matches('\0').trim()));
+            }
+            let mut size = 0usize;
+            let r = nv::nvrtcGetCUBINSize(prog, &mut size);
+            if r != nv::nvrtcResult::NVRTC_SUCCESS || size == 0 {
+                return Err(format!("NVRTC cubin size: {r:?}"));
+            }
+            let mut out = vec![0u8; size];
+            let r = nv::nvrtcGetCUBIN(prog, out.as_mut_ptr() as *mut std::ffi::c_char);
+            if r != nv::nvrtcResult::NVRTC_SUCCESS {
+                return Err(format!("NVRTC cubin: {r:?}"));
+            }
+            Ok(out)
+        })();
+        let _ = result::destroy_program(prog);
+        made
+    }
+}
+
+/// One module, loaded from `dir`'s entry for exactly this source, options, card and driver, or
+/// compiled (and kept there): `what` names it in errors, `name` in the cache.
+fn load_module_cached(
+    ctx: &Arc<CudaContext>,
+    dir: Option<&std::path::Path>,
+    name: &str,
+    what: &str,
+    src: &str,
+    arch: Option<&'static str>,
+    tally: &mut KernelTally,
+) -> Result<Arc<cudarc::driver::CudaModule>, String> {
+    let compile = || cudarc::nvrtc::compile_ptx_with_opts(src, cudarc::nvrtc::CompileOptions { arch, ..Default::default() }).map_err(|err| format!("GPU: {what} compile: {err}"));
+    let load = |ptx| ctx.load_module(ptx).map_err(|err| format!("GPU: load {what}s: {err}"));
+    let key = match dir.map(|_| kernel_key(ctx, src, arch)) {
+        Some(Ok(key)) => key,
+        Some(Err(err)) => {
+            tally.add(crate::kernel_cache::From::Compiled(Some(format!("{name}: no key ({err}); compiled"))));
+            return load(compile()?);
+        }
+        None => {
+            tally.add(crate::kernel_cache::From::Compiled(None));
+            return load(compile()?);
+        }
+    };
+    // NVRTC that cannot build this card's code (a card newer than it knows): the PTX path, noted.
+    let (cubin, from) = match crate::kernel_cache::get(dir, name, &key, || nvrtc_cubin(ctx, src)) {
+        Ok(got) => got,
+        Err(err) => {
+            tally.add(crate::kernel_cache::From::Compiled(Some(format!("{name}: no machine code ({err}); compiled"))));
+            return load(compile()?);
+        }
+    };
+    match load(cudarc::nvrtc::Ptx::from_binary(cubin)) {
+        Ok(m) => {
+            tally.add(from);
+            Ok(m)
+        }
+        // A cubin the driver refuses (a damaged entry the checks passed): compile as the PTX path.
+        Err(err) => {
+            tally.add(crate::kernel_cache::From::Compiled(Some(format!("{name}: the driver refused its kept code ({err}); compiled"))));
+            load(compile()?)
+        }
+    }
+}
+
+/// `load_kernels` with the cache at `dir` (None: compile everything), and its tally.
+fn load_kernels_in(ctx: &Arc<CudaContext>, fast: bool, dir: Option<&std::path::Path>) -> Result<(Kernels, KernelTally), String> {
+    let mut tally = KernelTally::default();
     let prefix = if fast { FAST_MATH } else { "" };
-    let ptx = cudarc::nvrtc::compile_ptx(format!("{prefix}{KERNELS}")).map_err(|err| format!("GPU: kernel compile: {err}"))?;
-    let module = ctx.load_module(ptx).map_err(e("load kernels"))?;
+    let (name, mma_name) = if fast { ("fast", "mma.fast") } else { ("strict", "mma.strict") };
+    let module = load_module_cached(ctx, dir, name, "kernel", &format!("{prefix}{KERNELS}"), None, &mut tally)?;
     let k = |name: &str| module.load_function(name).map_err(|err| format!("GPU: kernel {name}: {err}"));
     let mma_module = match ctx.compute_capability().map_err(e("compute capability"))? {
-        (major, _) if major >= 8 => {
-            let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
-            let ptx = cudarc::nvrtc::compile_ptx_with_opts(format!("{prefix}{KERNELS_MMA}"), opts).map_err(|err| format!("GPU: int8 kernel compile: {err}"))?;
-            Some(ctx.load_module(ptx).map_err(e("load int8 kernels"))?)
-        }
+        (major, _) if major >= 8 => Some(load_module_cached(ctx, dir, mma_name, "int8 kernel", &format!("{prefix}{KERNELS_MMA}"), Some("compute_80"), &mut tally)?),
         _ => None,
     };
     let km = |name: &str| mma_module.as_ref().map(|m| m.load_function(name).map_err(|err| format!("GPU: kernel {name}: {err}"))).transpose();
-    Ok(Kernels {
+    let kernels = Kernels {
         matvec: k("q8_0_matvec")?,
         matvec3: k("q8_0_matvec3")?,
         matmul: k("q8_0_matmul")?,
@@ -3143,7 +3281,8 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         attn_partial_h: k("attn_partial_h")?,
         attn_rows_h: k("attn_rows_h")?,
         attn_flash_h: k("attn_flash_h")?,
-    })
+    };
+    Ok((kernels, tally))
 }
 
 struct Kernels {
@@ -9374,6 +9513,23 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert!(!int8(Some(28), 32, 4, 3, 4096), "the 3060, the 30B's heads");
         assert!(!int8(Some(46), 16, 8, 3, 4096), "a card of 46");
         assert!(!int8(None, 16, 8, 3, 4096), "a card whose multiprocessors cannot be read");
+    }
+
+    #[test]
+    fn a_second_launch_loads_every_kernel_from_the_cache_and_compiles_nothing() {
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let dir = std::env::temp_dir().join(format!("lemur-kernels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for fast in [false, true] {
+            let (_, first) = super::load_kernels_in(&ctx, fast, Some(&dir)).unwrap();
+            assert!(first.cached == 0 && first.compiled > 0, "fast {fast}: an empty cache gave {first:?}");
+            let (_, second) = super::load_kernels_in(&ctx, fast, Some(&dir)).unwrap();
+            assert_eq!((second.compiled, second.cached), (0, first.compiled), "fast {fast}: the second launch compiled: {second:?}");
+            assert!(second.notes.is_empty(), "fast {fast}: {second:?}");
+        }
+        let (_, none) = super::load_kernels_in(&ctx, false, None).unwrap();
+        assert_eq!(none.cached, 0, "no cache asked for, yet {none:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

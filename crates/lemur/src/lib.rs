@@ -8,6 +8,7 @@ pub mod gpu;
 pub mod attn8;
 pub mod clip;
 pub mod head_sketch;
+pub mod kernel_cache;
 pub mod layer_drop;
 pub mod lda;
 pub mod prefault;
