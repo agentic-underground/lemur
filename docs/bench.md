@@ -598,7 +598,7 @@ from launch and from ready*. A ratio above 1 means lemur is ahead.
 
 llama.cpp's figures: 240 tokens, decode 29.8 tok/s and from ready 1.55 s; 1008 tokens, decode 29.6 tok/s and from ready 2.96 s; 3840 tokens, decode 29.4 tok/s and from ready 8.01 s.
 
-**After a 240-token prompt, lemur decodes 1.46× llama.cpp at STRICT, 4.06× at level 6 and 5.14× at level 9; after 1008 tokens, 1.16×, 3.44× and 4.48×; after 3840, 1.09×, 3.24× and 4.19×. From ready, lemur is behind at 240 tokens at every level, from 0.66× at STRICT to 0.96× at level 9, and ahead at 1008 and 3840 at STRICT and levels 1, 6 and 9, 1.01× to 2.88×. Level 10 with its 4-bit experts on is behind at every length.**
+**After a 240-token prompt, lemur decodes 1.46× llama.cpp at STRICT, 4.06× at level 6 and 5.14× at level 9; after 1008 tokens, 1.16×, 3.44× and 4.48×; after 3840, 1.09×, 3.24× and 4.19×. From ready, lemur is behind at 240 tokens at every level, from 0.66× at STRICT to 0.96× at level 9, and ahead at 1008 and 3840 at STRICT and levels 1, 6 and 9, 1.01× to 2.88×. Level 10 with its 4-bit experts on is behind at every length. Levels 6 and 9 are not yet judged for sense: both run 6 of the 8 experts a token (moe.lda), the gear that fails level 4.**
 
 † Level 1 at 3840 tokens: every run answers the question and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), and from there the model copies the prompt's filler. The repeated span is in that copied tail, not in the answer. Decode over those copied tokens ran faster than STRICT's, so this row's decode is not comparable to STRICT's or llama.cpp's. Its time from ready is unaffected.
 
