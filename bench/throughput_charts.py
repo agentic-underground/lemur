@@ -30,11 +30,11 @@ COLOUR = {
 
 # (model, workload, hardware, {runtime: tok/s})
 DECODE = [
-    # lemur 3cfb256 on the card and f62fa45 on the CPU, the WARP_SPEED beta rows; rivals as already on the board.
+    # lemur 6eaf6ea on the card and f62fa45 on the CPU, the WARP_SPEED beta rows; rivals as already on the board.
     ("Qwen3-0.6B", "256 tokens after a 264-token prompt", GPU_3090,
-     {"lemur": 626.9, WARP9: 636.3, "llama.cpp": 442.9, "vLLM": 391.4}),
+     {"lemur": 624.1, WARP1: 634.0, "llama.cpp": 442.9, "vLLM": 391.4}),
     ("Qwen3-0.6B", "256 tokens after a 528-token prompt", GPU_3090,
-     {"lemur": 593.5, WARP9: 605.3, "llama.cpp": 427.4, "vLLM": 386.6}),
+     {"lemur": 591.4, WARP1: 603.8, "llama.cpp": 427.4, "vLLM": 386.6}),
     ("Qwen3-0.6B", "256 tokens after a 264-token prompt", CPU_SERVER,
      {"lemur": 71.2, WARP1: 67.6, "llama.cpp": 63.0, "OpenVINO GenAI": 70.1}),
     ("Qwen3-0.6B", "256 tokens after a 528-token prompt", CPU_SERVER,
@@ -60,11 +60,11 @@ DECODE = [
      {"lemur": 21.1, "llama.cpp": 27.8}),
 ]
 PROMPT = [
-    # lemur 3cfb256, timed alone; llama.cpp from the 75e84bd re-race and vLLM from the ffd9621 race, both 2026-12-09.
+    # lemur 6eaf6ea, timed alone; llama.cpp from the 75e84bd re-race and vLLM from the ffd9621 race, both 2026-12-09.
     ("Qwen3-0.6B", "264-token prompt · rivals as recorded 2026-12-09", GPU_3090,
-     {"lemur": 33798.5, WARP1: 48026.2, "llama.cpp": 20264.0, "vLLM": 32825.0}),
+     {"lemur": 40659.2, WARP1: 47008.5, "llama.cpp": 20264.0, "vLLM": 32825.0}),
     ("Qwen3-0.6B", "528-token prompt · rivals as recorded 2026-12-09", GPU_3090,
-     {"lemur": 44025.7, WARP1: 58034.7, "llama.cpp": 23925.0, "vLLM": 51231.0}),
+     {"lemur": 48502.7, WARP1: 60998.2, "llama.cpp": 23925.0, "vLLM": 51231.0}),
     # lemur 7250d25, llama.cpp and OpenVINO GenAI re-raced together, each at its fastest median thread count.
     ("Qwen3-0.6B", "264-token prompt · each at its fastest thread count", CPU_SERVER,
      {"lemur": 1272.5, "llama.cpp": 718.6, "OpenVINO GenAI": 1523.5}),

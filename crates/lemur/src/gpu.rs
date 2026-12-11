@@ -53,11 +53,54 @@ template <bool Q4> __device__ __forceinline__ int4 wq16(const unsigned char* w, 
     };
 }
 
+/// The device helpers that turn and round a head of 128 to int8 (warp level 3's keys and queries),
+/// shared by both kernel sources: the rope that rounds its queries is in one, keys_q8 in the other.
+macro_rules! head_q8 {
+    () => {
+        r#"
+// One warp rounds 128 values to i8 at amax / 127, ties to even (quant::round_row), lane l holding
+// values 4l..4l+3; their bytes go to q[0 .. 128] and the scale to *d.
+__device__ __forceinline__ void round_head(const float (&v)[4], signed char* q, float* d, int lane) {
+    float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    float s = a / 127.0f;
+    float id = s > 0.0f ? 1.0f / s : 0.0f;
+    char4 b = make_char4((signed char)__float2int_rn(v[0] * id), (signed char)__float2int_rn(v[1] * id),
+                         (signed char)__float2int_rn(v[2] * id), (signed char)__float2int_rn(v[3] * id));
+    *(char4*)&q[4 * lane] = b;
+    if (lane == 0) *d = s;
+}
+
+// attn8::turn on one warp's head of 128, lane l holding dims 4l..4l+3: q4h::hadamard's butterflies in
+// its order (pairs 1 and 2 apart in the lane, 4 to 64 apart across lanes), each the lower index's
+// a + c and the upper's a - c, then times hs (1 / sqrt(128), from the host).
+__device__ __forceinline__ void turn_head(float (&v)[4], int lane, float hs) {
+    float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    v[0] = a0 + a1; v[1] = a0 - a1; v[2] = a2 + a3; v[3] = a2 - a3;
+    a0 = v[0]; a1 = v[1]; a2 = v[2]; a3 = v[3];
+    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        bool up = lane & o;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float p = __shfl_xor_sync(0xffffffffu, v[j], o);
+            v[j] = up ? p - v[j] : v[j] + p;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; j++) v[j] *= hs;
+}
+"#
+    };
+}
+
 /// Prefixed to the kernel sources, warp's arithmetic: the card's intrinsics where the kernels
 /// exponentiate, take a reciprocal square root or divide.
 const FAST_MATH: &str = "#define LX_FAST 1\n";
 
-const KERNELS: &str = concat!(q4_weights!(), r#"
+const KERNELS: &str = concat!(q4_weights!(), head_q8!(), r#"
 #ifdef LX_FAST
 #define LX_EXP(x) __expf(x)
 #define LX_RSQRT(x) rsqrtf(x)
@@ -585,6 +628,38 @@ extern "C" __global__ void add_rmsnorm_q8(float* x, const float* h, const float*
         q8_lane(v, q, dq, row + i);
     }
 }
+// add_rmsnorm_q8 for n at most 1024 in 256 threads, to its bits: thread t holds values t, t + 256,
+// t + 512 and t + 768, so each warp still sums whole 32s by the shuffle-down tree, and the 32 sums (0
+// past n) are folded by block_sum's second tree over 1024 threads' warps, in the same order.
+extern "C" __global__ void __launch_bounds__(256) add_rmsnorm_q8w(float* x, const float* h, const float* w, int n, float eps, signed char* q, float* dq) {
+    __shared__ float red[32];
+    size_t row = (size_t)blockIdx.x * n;
+    x += row;
+    h += row;
+    int t = threadIdx.x, lane = t & 31;
+    float a[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int i = t + 256 * j;
+        float s = 0.0f;
+        if (i < n) { a[j] = x[i] + h[i]; x[i] = a[j]; s = a[j] * a[j]; }
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+        if (lane == 0) red[(t >> 5) + 8 * j] = s;
+    }
+    __syncthreads();
+    if (t < 32) {
+        float s = red[lane];
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+        if (lane == 0) red[0] = s;
+    }
+    __syncthreads();
+    float r = LX_RSQRT(red[0] / (float)n + eps);
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int i = t + 256 * j;
+        if (i < n) q8_lane(a[j] * r * w[i], q, dq, row + i);
+    }
+}
 
 // The position is read from device memory, here and below, so a captured graph replays every token.
 
@@ -617,6 +692,24 @@ __device__ __forceinline__ void kv_st(unsigned short* c, size_t i, float v) {
     c[i] = h;
 }
 
+// NeoX RoPE's pair i of hd at pos: (x0, x1) turned to (y0, y1). The one definition of the rotation,
+// so every kernel that rotates a head gives the same bits.
+__device__ __forceinline__ void rope_pair(int i, int hd, int pos, float theta, float yfs, float ylo, float yhi, float yms,
+                                          float x0, float x1, float* y0, float* y1) {
+    float freq = powf(theta, -((float)(2 * i)) / (float)hd);
+    // YaRN (yfs, the frequency scale, is 0 when off): the same ramp as qwen3.rs's Yarn::freq.
+    if (yfs != 0.0f) {
+        float y = ((float)i - ylo) / fmaxf(0.001f, yhi - ylo);
+        float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
+        freq = freq * yfs * (1.0f - keep) + freq * keep;
+    }
+    float sn, cs;
+    sincosf((float)pos * freq, &sn, &cs);
+    if (yfs != 0.0f) { sn *= yms; cs *= yms; }
+    *y0 = x0 * cs - x1 * sn;
+    *y1 = x0 * sn + x1 * cs;
+}
+
 // One head, hd threads: RMSNorm with w, then NeoX RoPE at pos, written to h and, when `also` is not
 // null, to `also` as well.
 template <typename C>
@@ -632,18 +725,8 @@ __device__ void head_norm_rope(float* h, C* also, const float* w, int hd, int po
     __syncthreads();
     int half = hd / 2;
     if (i < half) {
-        float freq = powf(theta, -((float)(2 * i)) / (float)hd);
-        // YaRN (yfs, the frequency scale, is 0 when off): the same ramp as qwen3.rs's Yarn::freq.
-        if (yfs != 0.0f) {
-            float y = ((float)i - ylo) / fmaxf(0.001f, yhi - ylo);
-            float keep = 1.0f - fminf(1.0f, fmaxf(0.0f, y));
-            freq = freq * yfs * (1.0f - keep) + freq * keep;
-        }
-        float sn, cs;
-        sincosf((float)pos * freq, &sn, &cs);
-        if (yfs != 0.0f) { sn *= yms; cs *= yms; }
-        float x0 = buf[i], x1 = buf[i + half];
-        float y0 = x0 * cs - x1 * sn, y1 = x0 * sn + x1 * cs;
+        float y0, y1;
+        rope_pair(i, hd, pos, theta, yfs, ylo, yhi, yms, buf[i], buf[i + half], &y0, &y1);
         h[i] = y0;
         h[i + half] = y1;
         if (also) { kv_st(also, i, y0); kv_st(also, i + half, y1); }
@@ -678,6 +761,83 @@ extern "C" __global__ void qk_rope_store_h(float* q, float* k, const float* v, c
                                            unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, float theta, float eps,
                                            float yfs, float ylo, float yhi, float yms) {
     qk_rope_store_t(q, k, v, qw, kw, kc, vc, nh, hd, posp, theta, eps, yfs, ylo, yhi, yms);
+}
+// qk_rope_store for heads 128 wide, a warp a head and four to a block of 128 threads, with no shared
+// memory and no barrier: lane l holds dimensions l, l + 32, l + 64 and l + 96, so both of its rotation
+// pairs are its own. block_sum's order is kept: each 32's shuffle-down tree, then (r0 + r2) + (r1 + r3),
+// which is what its second tree makes of four warps' sums. Grid: (heads / 4, rows). With RQ, each
+// query head is then turned and rounded to int8 as queries_q8 does, into qq and qd at (row * nh + head).
+template <typename C, bool RQ = false>
+__device__ __forceinline__ void qk_rope_store_wt(float* q, float* k, const float* v, const float* qw, const float* kw,
+                                                 C* kc, C* vc, int nh, const int* posp, float theta, float eps,
+                                                 float yfs, float ylo, float yhi, float yms, int nkv,
+                                                 signed char* qq = nullptr, float* qd = nullptr, float hs = 0.0f) {
+    const int hd = 128;
+    int lane = threadIdx.x & 31, head = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (head >= nh + nkv) return;
+    int pos = *posp + blockIdx.y, kvd = nkv * hd, kh = head - nh;
+    float* h;
+    const float* w;
+    if (head < nh) {
+        h = q + (size_t)blockIdx.y * nh * hd + head * hd;
+        w = qw;
+    } else {
+        h = k + (size_t)blockIdx.y * kvd + kh * hd;
+        w = kw;
+    }
+    float a[4], r[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        a[j] = h[j * 32 + lane];
+        r[j] = a[j] * a[j];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) r[j] += __shfl_down_sync(0xffffffffu, r[j], o);
+    }
+    float s = __shfl_sync(0xffffffffu, (r[0] + r[2]) + (r[1] + r[3]), 0);
+    float rs = LX_RSQRT(s / (float)hd + eps);
+    float x[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) x[j] = a[j] * rs * w[j * 32 + lane];
+    C* also = head < nh ? (C*)0 : kc + (size_t)pos * kvd + kh * hd;
+    #pragma unroll
+    for (int p = 0; p < 2; p++) {
+        int i = lane + 32 * p;
+        float y0, y1;
+        rope_pair(i, hd, pos, theta, yfs, ylo, yhi, yms, x[p], x[p + 2], &y0, &y1);
+        h[i] = y0;
+        h[i + 64] = y1;
+        if (also) { kv_st(also, i, y0); kv_st(also, i + 64, y1); }
+    }
+    if (RQ && head < nh) {
+        // The warp's own writes, read back four adjacent dimensions a lane: queries_q8's layout.
+        __syncwarp();
+        float4 t = *(const float4*)&h[4 * lane];
+        float u[4] = {t.x, t.y, t.z, t.w};
+        turn_head(u, lane, hs);
+        size_t at = (size_t)blockIdx.y * nh + head;
+        round_head(u, qq + at * 128, qd + at, lane);
+        return;
+    }
+    if (head >= nh) {
+        const float* vr = v + (size_t)blockIdx.y * kvd + kh * hd;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) kv_st(vc, (size_t)pos * kvd + kh * hd + j * 32 + lane, vr[j * 32 + lane]);
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) qk_rope_store_w(float* q, float* k, const float* v, const float* qw, const float* kw,
+                                           float* kc, float* vc, int nh, int hd, const int* posp, float theta, float eps,
+                                           float yfs, float ylo, float yhi, float yms, int nkv) {
+    qk_rope_store_wt(q, k, v, qw, kw, kc, vc, nh, posp, theta, eps, yfs, ylo, yhi, yms, nkv);
+}
+extern "C" __global__ void __launch_bounds__(128) qk_rope_store_hw(float* q, float* k, const float* v, const float* qw, const float* kw,
+                                            unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, float theta, float eps,
+                                            float yfs, float ylo, float yhi, float yms, int nkv) {
+    qk_rope_store_wt(q, k, v, qw, kw, kc, vc, nh, posp, theta, eps, yfs, ylo, yhi, yms, nkv);
+}
+extern "C" __global__ void __launch_bounds__(128) qk_rope_store_hwq(float* q, float* k, const float* v, const float* qw, const float* kw,
+                                            unsigned short* kc, unsigned short* vc, int nh, int hd, const int* posp, float theta, float eps,
+                                            float yfs, float ylo, float yhi, float yms, int nkv, signed char* qq, float* qd, float hs) {
+    qk_rope_store_wt<unsigned short, true>(q, k, v, qw, kw, kc, vc, nh, posp, theta, eps, yfs, ylo, yhi, yms, nkv, qq, qd, hs);
 }
 
 // Split-K attention. attn_partial: one block per (KV head, run of positions) serves every query head
@@ -1297,7 +1457,7 @@ extern "C" __global__ void moe_gate_up_q4h(const float* x, float* act, int rows,
 
 /// Kernels that need `mma.sync` over s8, compute capability 8.0 on; compiled for compute_80 only on
 /// such a card, so every other kernel keeps its own compile.
-const KERNELS_MMA: &str = concat!(q4_weights!(), r#"
+const KERNELS_MMA: &str = concat!(q4_weights!(), head_q8!(), r#"
 #ifdef LX_FAST
 #define LX_EXP(x) __expf(x)
 #define LX_RSQRT(x) rsqrtf(x)
@@ -1331,6 +1491,11 @@ extern "C" __global__ void quant_q8(const float* x, signed char* q, float* d, in
 // Shared rows are 36 words (32 + 4 of padding), so a fragment load touches 32 distinct banks.
 #define MS 36
 #define KB 4
+// q8_mma_sum's stage: 2 blocks of 32 columns, its shared rows 20 words (16 + 4 of padding, so the 8
+// rows of a fragment load start 20 words apart and touch 32 distinct banks). Half q4h_mma_gemm's
+// stage, so more blocks share an SM.
+#define MS2 20
+#define KB2 2
 // (float)c for an mma's int32 sum of one block of 32, exactly: c + 0x4B400000 in the bits of a float
 // is 12582912 + c while |c| < 2^22, and subtracting 12582912 leaves c. One integer add and one float
 // add, where an I2F runs at a quarter of the float rate. A block's sum is at most 32 * 128 * 127 in
@@ -1348,48 +1513,46 @@ __device__ __forceinline__ float i2f_exact(int c) {
 // Q4: w is a 4-bit matrix (split_q4_0's layout), its nibbles unpacked to int8 as they are read.
 template <bool FAST, bool Q4 = false>
 __device__ __forceinline__ void q8_mma_sum(const unsigned char* w, const signed char* xq, const float* xd, int rows, int cols, int B, int row0, int b0, float (&acc)[2][4][4], int (&ci)[2][4][4]) {
-    __shared__ __align__(16) int as_[2][64 * MS];
-    __shared__ __align__(16) int bs_[2][64 * MS];
-    __shared__ float dw[2][64 * KB], dx[2][64 * KB];
+    __shared__ __align__(16) int as_[2][64 * MS2];
+    __shared__ __align__(16) int bs_[2][64 * MS2];
+    __shared__ float dw[2][64 * KB2], dx[2][64 * KB2];
     int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     int g = lane >> 2, tq = lane & 3;
     int wm = warp >> 1, wn = warp & 1;
     const unsigned short* d = wscales<Q4>(w, rows, cols);
     int nblk = cols / 32;
-    int nst = (nblk + KB - 1) / KB;
-    int4 ra[4], rb[4];
-    float sa[2], sb[2];
-    // Stage st into registers: 16-byte chunk i (of 512) is row i / 8, chunk i % 8 of its 128 bytes;
-    // scale i (of 256) is row i / 4, block i % 4. Past the last block, zeros: they add nothing.
+    int nst = (nblk + KB2 - 1) / KB2;
+    int4 ra[2], rb[2];
+    float sa, sb;
+    // Stage st into registers: 16-byte chunk i (of 256) is row i / 4, chunk i % 4 of its 64 bytes;
+    // scale i (of 128) is row i / 2, block i % 2. Past the last block, zeros: they add nothing.
     auto load = [&](int st) {
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int i = t + 128 * j, r = i >> 3, c = i & 7, kb = st * KB + (c >> 1);
+        for (int j = 0; j < 2; j++) {
+            int i = t + 128 * j, r = i >> 2, c = i & 3, kb = st * KB2 + (c >> 1);
             bool k = kb < nblk;
             ra[j] = (k && row0 + r < rows) ? wq16<Q4>(w, cols, (size_t)(row0 + r), kb, c & 1) : make_int4(0, 0, 0, 0);
             rb[j] = (k && b0 + r < B) ? *(const int4*)(xq + (size_t)(b0 + r) * cols + kb * 32 + (c & 1) * 16) : make_int4(0, 0, 0, 0);
         }
-        #pragma unroll
-        for (int j = 0; j < 2 && !FAST; j++) {
-            int i = t + 128 * j, r = i >> 2, kb = st * KB + (i & 3);
+        if (!FAST) {
+            int r = t >> 1, kb = st * KB2 + (t & 1);
             float x = 0.0f, v = 0.0f;
             if (kb < nblk && row0 + r < rows) asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(d[(size_t)(row0 + r) * nblk + kb]));
             if (kb < nblk && b0 + r < B) v = xd[(size_t)(b0 + r) * nblk + kb];
-            sa[j] = x;
-            sb[j] = v;
+            sa = x;
+            sb = v;
         }
     };
     auto store = [&](int buf) {
         #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            int i = t + 128 * j, r = i >> 3, c = i & 7;
-            *(int4*)&as_[buf][r * MS + c * 4] = ra[j];
-            *(int4*)&bs_[buf][r * MS + c * 4] = rb[j];
+        for (int j = 0; j < 2; j++) {
+            int i = t + 128 * j, r = i >> 2, c = i & 3;
+            *(int4*)&as_[buf][r * MS2 + c * 4] = ra[j];
+            *(int4*)&bs_[buf][r * MS2 + c * 4] = rb[j];
         }
-        #pragma unroll
-        for (int j = 0; j < 2 && !FAST; j++) {
-            dw[buf][t + 128 * j] = sa[j];
-            dx[buf][t + 128 * j] = sb[j];
+        if (!FAST) {
+            dw[buf][t] = sa;
+            dx[buf][t] = sb;
         }
     };
     #pragma unroll
@@ -1407,7 +1570,7 @@ __device__ __forceinline__ void q8_mma_sum(const unsigned char* w, const signed 
         const int* A = as_[buf];
         const int* Bs = bs_[buf];
         #pragma unroll
-        for (int kk = 0; kk < KB; kk++) {
+        for (int kk = 0; kk < KB2; kk++) {
             // Fragments by ldmatrix: lanes 8m..8m+7 name the rows of 8 x 16-byte matrix m, and lane l
             // receives word l % 4 of row l / 4 of each, which is the fragment the scalar loads of
             // A[(rbase + g) * MS + kk * 8 + tq] and its neighbours gave. A's matrices: rows +0 / +8,
@@ -1416,7 +1579,7 @@ __device__ __forceinline__ void q8_mma_sum(const unsigned char* w, const signed 
             float xs[4][2];
             #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
-                const int* p = &A[(wm * 32 + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * MS + kk * 8 + (lane >> 4) * 4];
+                const int* p = &A[(wm * 32 + mi * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * MS2 + kk * 8 + (lane >> 4) * 4];
                 unsigned s = (unsigned)__cvta_generic_to_shared(p);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(af[mi][0]), "=r"(af[mi][1]), "=r"(af[mi][2]), "=r"(af[mi][3]) : "r"(s));
@@ -1424,7 +1587,7 @@ __device__ __forceinline__ void q8_mma_sum(const unsigned char* w, const signed 
             #pragma unroll
             for (int pr = 0; pr < 2; pr++) {
                 int m = lane >> 3;
-                const int* p = &Bs[(wn * 32 + (2 * pr + (m >> 1)) * 8 + (lane & 7)) * MS + kk * 8 + (m & 1) * 4];
+                const int* p = &Bs[(wn * 32 + (2 * pr + (m >> 1)) * 8 + (lane & 7)) * MS2 + kk * 8 + (m & 1) * 4];
                 unsigned s = (unsigned)__cvta_generic_to_shared(p);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(bf[2 * pr][0]), "=r"(bf[2 * pr][1]), "=r"(bf[2 * pr + 1][0]), "=r"(bf[2 * pr + 1][1]) : "r"(s));
@@ -1432,14 +1595,14 @@ __device__ __forceinline__ void q8_mma_sum(const unsigned char* w, const signed 
             #pragma unroll
             for (int ni = 0; ni < 4 && !FAST; ni++) {
                 int cb = wn * 32 + ni * 8;
-                xs[ni][0] = dx[buf][(cb + 2 * tq) * KB + kk];
-                xs[ni][1] = dx[buf][(cb + 2 * tq + 1) * KB + kk];
+                xs[ni][0] = dx[buf][(cb + 2 * tq) * KB2 + kk];
+                xs[ni][1] = dx[buf][(cb + 2 * tq + 1) * KB2 + kk];
             }
             #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
                 int rbase = wm * 32 + mi * 16;
                 int a0 = af[mi][0], a1 = af[mi][1], a2 = af[mi][2], a3 = af[mi][3];
-                float w0 = FAST ? 0.0f : dw[buf][(rbase + g) * KB + kk], w1 = FAST ? 0.0f : dw[buf][(rbase + g + 8) * KB + kk];
+                float w0 = FAST ? 0.0f : dw[buf][(rbase + g) * KB2 + kk], w1 = FAST ? 0.0f : dw[buf][(rbase + g + 8) * KB2 + kk];
                 #pragma unroll
                 for (int ni = 0; ni < 4; ni++) {
                     int bb0 = bf[ni][0], bb1 = bf[ni][1];
@@ -1541,6 +1704,46 @@ extern "C" __global__ void __launch_bounds__(128) q8_mma_gate_up(const unsigned 
                 int r = row0 + wm * 32 + mi * 16 + g + (k < 2 ? 0 : 8), c = b0 + wn * 32 + ni * 8 + 2 * tq + (k & 1);
                 float a = ag[mi][ni][k];
                 if (r < rows && c < B) y[(size_t)c * rows + r] = LX_DIV(a, 1.0f + LX_EXP(-a)) * au[mi][ni][k];
+            }
+        }
+    }
+}
+
+// q8_mma_gate_up rounded as quant_q8 rounds its y, in the epilogue: q and d are y's bytes and scales,
+// and y is never written. rows a multiple of 32, so a warp's 32 rows of one column are one block:
+// lane (g, tq) holds rows g, g + 8, g + 16 and g + 24 of it, and the lanes of one tq the rest.
+extern "C" __global__ void __launch_bounds__(128) q8_mma_gate_up_q8(const unsigned char* wg, const unsigned char* wu, signed char* q, float* d, int rows, const signed char* xq, const float* xd, int cols, int B) {
+    float ag[2][4][4], au[2][4][4];
+    int ci[2][4][4];
+    int row0 = blockIdx.y * 64, b0 = blockIdx.x * 64;
+    q8_mma_sum<false>(wg, xq, xd, rows, cols, B, row0, b0, ag, ci);
+    q8_mma_sum<false>(wu, xq, xd, rows, cols, B, row0, b0, au, ci);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int g = lane >> 2, tq = lane & 3;
+    int wm = warp >> 1, wn = warp & 1;
+    int rb = row0 + wm * 32, nb = rows / 32;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ni++) {
+        #pragma unroll
+        for (int p = 0; p < 2; p++) {
+            float v[4], a = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                // Row g + 8j: fragment mi = j / 2, its upper half (k 2, 3) for odd j; k's low bit the column.
+                int mi = j >> 1, k = (j & 1) * 2 + p;
+                float x = ag[mi][ni][k];
+                v[j] = LX_DIV(x, 1.0f + LX_EXP(-x)) * au[mi][ni][k];
+                a = fmaxf(a, fabsf(v[j]));
+            }
+            #pragma unroll
+            for (int o = 4; o < 32; o <<= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            int c = b0 + wn * 32 + ni * 8 + 2 * tq + p;
+            if (rb < rows && c < B) {
+                float s = a / 127.0f;
+                float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) q[(size_t)c * rows + rb + g + 8 * j] = (signed char)__float2int_rn(v[j] * inv);
+                if (g == 0) d[(size_t)c * nb + rb / 32] = s;
             }
         }
     }
@@ -1853,48 +2056,39 @@ __device__ __forceinline__ float f16f(unsigned short h) {
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
     return f;
 }
+// Blocks of (32, 32) threads, one a 32 dimensions of the cache (prep_columns): all 1024 load a tile
+// of 256 positions into shared memory as f32, then thread (x, 0) takes dimension x's in position
+// order, a full tile unrolled so its reads run ahead of the chain of steps.
+// PREP_WALK_FROM starts at position `from`, so a walk carried on from an earlier chunk takes the
+// same positions in the same order as one from position 0.
+#define PREP_WALK(cache, e, kvd, top, x, y, STEP) PREP_WALK_FROM(cache, e, kvd, 0, top, x, y, STEP)
+#define PREP_WALK_FROM(cache, e, kvd, from, top, x, y, STEP)                                      \
+    __shared__ float tile[256][33];                                                               \
+    for (int t0 = from; t0 < top; t0 += 256) {                                                    \
+        for (int r = y; r < 256; r += 32) {                                                       \
+            int t = t0 + r;                                                                       \
+            tile[r][x] = (t < top && e < kvd) ? f16f(cache[(size_t)t * kvd + e]) : 0.0f;           \
+        }                                                                                         \
+        __syncthreads();                                                                          \
+        if (y == 0) {                                                                             \
+            int n = min(256, top - t0);                                                           \
+            if (n == 256) {                                                                       \
+                _Pragma("unroll 64") for (int r = 0; r < 256; r++) STEP(tile[r][x]);               \
+            } else {                                                                              \
+                for (int r = 0; r < n; r++) STEP(tile[r][x]);                                     \
+            }                                                                                     \
+        }                                                                                         \
+        __syncthreads();                                                                          \
+    }
+
 // The centre: dimension e's mean over positions 0..top-1 of the f16 cache, summed in order.
 extern "C" __global__ void key_centre(const unsigned short* kc, float* centre, int top, int kvd) {
-    int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= kvd) return;
+    int x = threadIdx.x, y = threadIdx.y, e = blockIdx.x * 32 + x;
     float s = 0.0f;
-    for (int t = 0; t < top; t++) s = s + f16f(kc[(size_t)t * kvd + e]);
-    centre[e] = s / (float)max(top, 1);
-}
-
-// One warp rounds 128 values to i8 at amax / 127, ties to even (quant::round_row), less `centre`'s
-// 128 if given. Row i of x is x[i * 128 ..]; its bytes go to q[i * 128 ..] and its scale to d[i].
-__device__ __forceinline__ void round_head(const float (&v)[4], signed char* q, float* d, int lane) {
-    float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    float s = a / 127.0f;
-    float id = s > 0.0f ? 1.0f / s : 0.0f;
-    char4 b = make_char4((signed char)__float2int_rn(v[0] * id), (signed char)__float2int_rn(v[1] * id),
-                         (signed char)__float2int_rn(v[2] * id), (signed char)__float2int_rn(v[3] * id));
-    *(char4*)&q[4 * lane] = b;
-    if (lane == 0) *d = s;
-}
-
-// attn8::turn on one warp's head of 128, lane l holding dims 4l..4l+3: q4h::hadamard's butterflies in
-// its order (pairs 1 and 2 apart in the lane, 4 to 64 apart across lanes), each the lower index's
-// a + c and the upper's a - c, then times hs (1 / sqrt(128), from the host).
-__device__ __forceinline__ void turn_head(float (&v)[4], int lane, float hs) {
-    float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-    v[0] = a0 + a1; v[1] = a0 - a1; v[2] = a2 + a3; v[3] = a2 - a3;
-    a0 = v[0]; a1 = v[1]; a2 = v[2]; a3 = v[3];
-    v[0] = a0 + a2; v[1] = a1 + a3; v[2] = a0 - a2; v[3] = a1 - a3;
-    #pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        bool up = lane & o;
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            float p = __shfl_xor_sync(0xffffffffu, v[j], o);
-            v[j] = up ? p - v[j] : v[j] + p;
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < 4; j++) v[j] *= hs;
+#define CENTRE_STEP(v) s = s + (v)
+    PREP_WALK(kc, e, kvd, top, x, y, CENTRE_STEP)
+#undef CENTRE_STEP
+    if (y == 0 && e < kvd) centre[e] = s / (float)max(top, 1);
 }
 
 // Positions 0..top-1 of every KV head: block (t, kvh) of one warp. kq is laid out as the cache is
@@ -1957,13 +2151,41 @@ __device__ __forceinline__ float sm_exp(float d) {
 
 // Level 9 (W-L9a): the values as attn8::ValsQ8 rounds them, each (KV head, dimension) to i8 at its
 // amax over positions 0..top-1 / 127, ties to even. vals_scale makes the scales, one thread a
-// (KV head, dimension), the maximum taken in position order.
+// (KV head, dimension) as key_centre's walk, the maximum taken in position order.
 extern "C" __global__ void vals_scale(const unsigned short* vc, float* vs, int top, int kvd) {
-    int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (e >= kvd) return;
+    int x = threadIdx.x, y = threadIdx.y, e = blockIdx.x * 32 + x;
     float m = 0.0f;
-    for (int t = 0; t < top; t++) m = fmaxf(m, fabsf(f16f(vc[(size_t)t * kvd + e])));
-    vs[e] = m / 127.0f;
+#define AMAX_STEP(v) m = fmaxf(m, fabsf(v))
+    PREP_WALK(vc, e, kvd, top, x, y, AMAX_STEP)
+#undef AMAX_STEP
+    if (y == 0 && e < kvd) vs[e] = m / 127.0f;
+}
+
+// key_centre and vals_scale carried across a prompt's chunks: the sum (or the maximum) over positions
+// 0..from-1, left in sums (maxes) by the chunk before, is walked on over from..top-1 and left there
+// for the next. The adds are key_centre's, in its order, so the centre has the same bits; a maximum
+// has no order. from 0 starts afresh.
+extern "C" __global__ void key_centre_carry(const unsigned short* kc, float* centre, float* sums, int from, int top, int kvd) {
+    int x = threadIdx.x, y = threadIdx.y, e = blockIdx.x * 32 + x;
+    float s = (from > 0 && e < kvd) ? sums[e] : 0.0f;
+#define CENTRE_STEP(v) s = s + (v)
+    PREP_WALK_FROM(kc, e, kvd, from, top, x, y, CENTRE_STEP)
+#undef CENTRE_STEP
+    if (y == 0 && e < kvd) {
+        sums[e] = s;
+        centre[e] = s / (float)max(top, 1);
+    }
+}
+extern "C" __global__ void vals_scale_carry(const unsigned short* vc, float* vs, float* maxes, int from, int top, int kvd) {
+    int x = threadIdx.x, y = threadIdx.y, e = blockIdx.x * 32 + x;
+    float m = (from > 0 && e < kvd) ? maxes[e] : 0.0f;
+#define AMAX_STEP(v) m = fmaxf(m, fabsf(v))
+    PREP_WALK_FROM(vc, e, kvd, from, top, x, y, AMAX_STEP)
+#undef AMAX_STEP
+    if (y == 0 && e < kvd) {
+        maxes[e] = m;
+        vs[e] = m / 127.0f;
+    }
 }
 
 // Where position j (0..63) of a tile goes in a dimension's 64 bytes: the order in which a lane's u8 P
@@ -1980,9 +2202,19 @@ extern "C" __global__ void vals_q8(const unsigned short* vc, const float* vs, si
     float s = vs[kvh * 128 + d];
     float id = s > 0.0f ? 1.0f / s : 0.0f;
     signed char* out = vq + ((size_t)(tile * nkv + kvh) * 128 + d) * 64;
-    for (int j = 0; j < 64; j++) {
-        int t = tile * 64 + j;
-        out[pv_slot(j)] = t < top ? (signed char)__float2int_rn(__fmul_rn(f16f(vc[(size_t)t * kvd + kvh * 128 + d]), id)) : 0;
+    // Slot 4g + k holds position j of nt = 4(g / 8) + 2((g / 4) % 2) + k / 2, w = 2(g % 4) + k % 2
+    // (pv_slot's inverse), so each group of four slots is one 32-bit store.
+    #pragma unroll
+    for (int g = 0; g < 16; g++) {
+        unsigned word = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int nt = 4 * (g >> 3) + 2 * ((g >> 2) & 1) + (k >> 1), w = 2 * (g & 3) + (k & 1);
+            int t = tile * 64 + nt * 8 + w;
+            signed char b = t < top ? (signed char)__float2int_rn(__fmul_rn(f16f(vc[(size_t)t * kvd + kvh * 128 + d]), id)) : 0;
+            word |= (unsigned)(unsigned char)b << (8 * k);
+        }
+        *(unsigned*)&out[4 * g] = word;
     }
 }
 
@@ -1995,11 +2227,13 @@ __device__ __forceinline__ unsigned pv_pack(float w0, float w1, float w2, float 
     return pv_byte(w0, dt[0]) | (pv_byte(w1, dt[1]) << 8) | (pv_byte(w2, dt[8]) << 16) | (pv_byte(w3, dt[9]) << 24);
 }
 
-template <bool Q8, int IX, bool PV>
+// RQ: att is not written; aq and ad get the bytes and scales quant_q8 would make of it.
+template <bool Q8, int IX, bool PV, bool RQ = false>
 __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const signed char* qq, const float* qd, const unsigned short* kc,
                                               const signed char* kq, const float* ksc, const unsigned short* vc,
                                               const signed char* vq, const float* vsc,
-                                              int nh, int nkv, const int* posp, float scale, int B) {
+                                              int nh, int nkv, const int* posp, float scale, int B,
+                                              signed char* aq = nullptr, float* ad = nullptr) {
     __shared__ __align__(16) unsigned short Ks[64 * AM_P];
     __shared__ __align__(16) unsigned short Vs[64 * AM_P];
     signed char* K8 = (signed char*)Ks;
@@ -2206,6 +2440,45 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
             o[j][3] *= v.y;
         }
     }
+    if (RQ) {
+        // A row's block of 32 dimensions 32m.. is j = 4m..4m+3 of the four lanes sharing r (c = 0..3),
+        // two values each: its largest magnitude in two shuffles, then quant_q8's rounding.
+        size_t ra = ((size_t)(ga / G) * nh + kvh * G + ga % G) * hd, rb = ((size_t)(gb / G) * nh + kvh * G + gb % G) * hd;
+#pragma unroll
+        for (int m = 0; m < 4; m++) {
+            float va[8], vb[8], xa = 0.0f, xb = 0.0f;
+#pragma unroll
+            for (int jj = 0; jj < 4; jj++) {
+                int j = 4 * m + jj;
+                va[2 * jj] = o[j][0] / la;
+                va[2 * jj + 1] = o[j][1] / la;
+                vb[2 * jj] = o[j][2] / lb;
+                vb[2 * jj + 1] = o[j][3] / lb;
+                xa = fmaxf(xa, fmaxf(fabsf(va[2 * jj]), fabsf(va[2 * jj + 1])));
+                xb = fmaxf(xb, fmaxf(fabsf(vb[2 * jj]), fabsf(vb[2 * jj + 1])));
+            }
+#pragma unroll
+            for (int o2 = 1; o2 < 4; o2 <<= 1) {
+                xa = fmaxf(xa, __shfl_xor_sync(0xffffffffu, xa, o2));
+                xb = fmaxf(xb, __shfl_xor_sync(0xffffffffu, xb, o2));
+            }
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                if ((h ? gb : ga) >= ng) continue;
+                const float* v = h ? vb : va;
+                float s = (h ? xb : xa) / 127.0f;
+                float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                size_t base = h ? rb : ra;
+#pragma unroll
+                for (int jj = 0; jj < 4; jj++) {
+                    char2 b2 = make_char2((signed char)__float2int_rn(v[2 * jj] * inv), (signed char)__float2int_rn(v[2 * jj + 1] * inv));
+                    *(char2*)&aq[base + 8 * (4 * m + jj) + 2 * c] = b2;
+                }
+                if (c == 0) ad[(base >> 5) + m] = s;
+            }
+        }
+        return;
+    }
     if (ga < ng) {
         float* out = att + ((size_t)(ga / G) * nh + kvh * G + ga % G) * hd + 2 * c;
 #pragma unroll
@@ -2221,6 +2494,10 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
 extern "C" __global__ void __launch_bounds__(128) attn_mma_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                              int nh, int nkv, const int* posp, float scale, int B) {
     attn_mma_body<false, 0, false>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
+}
+extern "C" __global__ void __launch_bounds__(128) attn_mma_hq(signed char* aq, float* ad, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                              int nh, int nkv, const int* posp, float scale, int B) {
+    attn_mma_body<false, 0, false, true>(nullptr, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B, aq, ad);
 }
 
 // Level 3: queries_q8's and keys_q8's bytes and scales for the scores, the f16 cache's values.
@@ -2743,6 +3020,12 @@ struct DevLayer {
     ffn: DevFfn,
 }
 
+/// key_centre's and vals_scale's launch over a cache row of `kvd` halves: a block of (32, 32)
+/// threads a 32 of them (PREP_WALK).
+fn prep_columns(kvd: usize) -> LaunchConfig {
+    LaunchConfig { grid_dim: (kvd.div_ceil(32) as u32, 1, 1), block_dim: (32, 32, 1), shared_mem_bytes: 0 }
+}
+
 /// What `Gpu::prefill` reads a chunk from: each position's embedding, made by the caller, or each
 /// position's token, whose embedding the card gathers from a head that is the embedding.
 #[derive(Clone, Copy)]
@@ -2782,6 +3065,7 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         mma: km("q8_mma_gemm")?,
         mma3: km("q8_mma_gemm3")?,
         gate_up: km("q8_mma_gate_up")?,
+        gate_up_q8: km("q8_mma_gate_up_q8")?,
         fast: km("q8_fast_gemm")?,
         fast3: km("q8_fast_gemm3")?,
         fast_rows: km("q8_rows")?,
@@ -2790,6 +3074,7 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         fast_tokens: km("q8_tokens")?,
         fast_swiglu: km("swiglu_tokens")?,
         attn_mma: km("attn_mma_h")?,
+        attn_mma_q: km("attn_mma_hq")?,
         attn_q8: match (
             km("key_centre")?,
             km("keys_q8")?,
@@ -2802,6 +3087,10 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
             km("attn_mma_q8ps")?,
         ) {
             (Some(a), Some(b), Some(c), Some(d), Some(x), Some(vs), Some(vq), Some(p), Some(ps)) => Some([a, b, c, d, x, vs, vq, p, ps]),
+            _ => None,
+        },
+        prep_carry: match (km("key_centre_carry")?, km("vals_scale_carry")?) {
+            (Some(c), Some(v)) => Some([c, v]),
             _ => None,
         },
         f32_matvec: k("f32_matvec")?,
@@ -2820,6 +3109,7 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         attn_combine: k("attn_combine")?,
         swiglu: k("swiglu")?,
         add_rmsnorm_q8: k("add_rmsnorm_q8")?,
+        add_rmsnorm_q8w: k("add_rmsnorm_q8w")?,
         add_rmsnorm_tokens: k("add_rmsnorm_tokens")?,
         swiglu_q8: k("swiglu_q8")?,
         embed_q8: k("embed_q8")?,
@@ -2847,6 +3137,9 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         moe_down_routed_q4: k("moe_down_routed_q4")?,
         gather_rows: k("gather_rows")?,
         qk_rope_store_h: k("qk_rope_store_h")?,
+        qk_rope_store_w: k("qk_rope_store_w")?,
+        qk_rope_store_hw: k("qk_rope_store_hw")?,
+        qk_rope_store_hwq: k("qk_rope_store_hwq")?,
         attn_partial_h: k("attn_partial_h")?,
         attn_rows_h: k("attn_rows_h")?,
         attn_flash_h: k("attn_flash_h")?,
@@ -2867,6 +3160,8 @@ struct Kernels {
     mma3: Option<CudaFunction>,
     /// A feed-forward's gate and up with swiglu in the epilogue.
     gate_up: Option<CudaFunction>,
+    /// The same, rounding swiglu's output to int8 for down in the epilogue.
+    gate_up_q8: Option<CudaFunction>,
     /// The opt-in fast prompt's GEMMs, the rounding of its weight rows and tokens, and its swiglu that
     /// rounds each token as it goes.
     fast: Option<CudaFunction>,
@@ -2879,11 +3174,15 @@ struct Kernels {
     fast_swiglu: Option<CudaFunction>,
     /// A prompt's attention over an f16 cache on tensor cores, on a card with mma over f16.
     attn_mma: Option<CudaFunction>,
+    /// The same, writing its output rounded to int8 for o (quant_q8's bytes and scales) in its place.
+    attn_mma_q: Option<CudaFunction>,
     /// Warp level 3's: key_centre, keys_q8, queries_q8 and attn_mma_q8, on a card with mma over s8;
     /// then level 6's attn_mma_q8x, the same with the softmax's exponentials in integers; then level
     /// 9's vals_scale, vals_q8 and attn_mma_q8p, which sum the weights as u8 P x i8 V; then level
     /// 10's attn_mma_q8ps, level 9's with the exponentials first-order.
     attn_q8: Option<[CudaFunction; 9]>,
+    /// key_centre and vals_scale carried across a prompt's chunks: key_centre_carry, vals_scale_carry.
+    prep_carry: Option<[CudaFunction; 2]>,
     f32_matvec: CudaFunction,
     /// Level 8's decode: one token at a time over G23's rotated 4-bit rows.
     q4h_matvec: CudaFunction,
@@ -2902,6 +3201,8 @@ struct Kernels {
     swiglu: CudaFunction,
     /// add_rmsnorm and swiglu that also round their output to int8, for the int8 GEMM after them.
     add_rmsnorm_q8: CudaFunction,
+    /// add_rmsnorm_q8 for rows of at most 1024 values in 256 threads: the same bits.
+    add_rmsnorm_q8w: CudaFunction,
     add_rmsnorm_tokens: CudaFunction,
     swiglu_q8: CudaFunction,
     embed_q8: CudaFunction,
@@ -2922,6 +3223,11 @@ struct Kernels {
     gather_rows: CudaFunction,
     /// The cache kernels over an f16 cache, the default; those above read an f32 one (`--kv-f32`).
     qk_rope_store_h: CudaFunction,
+    /// qk_rope_store over a chunk with heads 128 wide, a warp a head: the same bits, f32 and f16 cache.
+    qk_rope_store_w: CudaFunction,
+    qk_rope_store_hw: CudaFunction,
+    /// qk_rope_store_hw that also rounds its query heads as queries_q8 does, for warp level 3's attention.
+    qk_rope_store_hwq: CudaFunction,
     attn_partial_h: CudaFunction,
     attn_rows_h: CudaFunction,
     attn_flash_h: CudaFunction,
@@ -3594,6 +3900,14 @@ struct State {
     kc: Vec<CudaSlice<u16>>,
     vc: Vec<CudaSlice<u16>>,
     kv16: bool,
+    /// Warp level 3's key centre and level 9's value scales carried from one chunk of a prompt to the
+    /// next (key_centre_carry, vals_scale_carry): each layer's running sums and maxima over positions
+    /// 0..carry_top, made on first use. carry_top is Some only while a prompt is open
+    /// (`prompt_open`) and its last chunk ended there; any other chunk walks from position 0.
+    carry_sums: Vec<CudaSlice<f32>>,
+    carry_maxes: Vec<CudaSlice<f32>>,
+    carry_top: Option<usize>,
+    carry_open: bool,
     /// The position being computed, for the kernels to read.
     pos: CudaSlice<i32>,
     /// The greedy next token, picked from the logits on the device, and the per-block bests it is
@@ -4478,6 +4792,10 @@ impl Gpu {
             kc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
             vc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
             kv16,
+            carry_sums: Vec::new(),
+            carry_maxes: Vec::new(),
+            carry_top: None,
+            carry_open: false,
             pos: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
             next: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc activations"))?,
             am_v: z(AM_BLOCKS as usize)?,
@@ -4600,8 +4918,10 @@ impl Gpu {
         if rotated || !self.rounds(rows as usize) || qx.q.len() < len || qx.d.len() < len / 32 {
             return self.add_rmsnorm_rows(x, h, w, n, rows).map(|_| false);
         }
-        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };
-        let mut l = self.stream.launch_builder(&self.f.add_rmsnorm_q8);
+        // Up to 1024 values a row, a quarter of the threads gives the same bits, and four rows share an SM.
+        let (f, threads) = if n <= 1024 { (&self.f.add_rmsnorm_q8w, 256) } else { (&self.f.add_rmsnorm_q8, 1024) };
+        let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(f);
         l.arg(x).arg(h).arg(w).arg(&n).arg(&self.cfg.eps).arg(&mut qx.q).arg(&mut qx.d);
         // SAFETY: x and h each hold rows*n floats, w n, n a multiple of 32; qx holds rows*n bytes and
         // rows*n/32 scales, checked above.
@@ -4666,6 +4986,38 @@ impl Gpu {
         // SAFETY: gate and up hold rows*cols/32 Q8_0 blocks each; qx b*cols int8 and b*cols/32 scales,
         // checked by q8_scratch; g b*rows floats, checked above.
         unsafe { l.launch(cfg) }.map_err(e("q8_mma_gate_up")).map(|_| true)
+    }
+
+    /// Whether `matmul_q` of m from GEMM_MIN columns takes the plain int8 GEMM, which reads x's bytes
+    /// and scales in qx and never x itself: so a kernel that wrote only those may hand them on.
+    fn reads_only_q8(&self, m: &DevMat) -> bool {
+        let mma = if m.q4 { self.f.q4.mma.is_some() } else { self.f.mma.is_some() };
+        mma && self.int8_prompt() && !m.f32 && m.fast.is_none() && m.q4h.is_none()
+    }
+
+    /// `gate_up_swiglu` with g rounded for down in the same launch: qg gets the bytes and scales
+    /// quant_q8 would make of g, and g itself is never written. Only where down then reads nothing
+    /// but qg — `matmul_q`'s plain int8 GEMM — so down follows with qg and `round` false. Whether it
+    /// ran: false writes nothing, for the launches it replaces.
+    #[allow(clippy::too_many_arguments)]
+    fn gate_up_rounded(&self, gate: &DevMat, up: &DevMat, down: &DevMat, x: &CudaSlice<f32>, b: usize, qx: &mut Q8x, qg: &mut Q8x, round: bool) -> Result<bool, String> {
+        let down_plain = self.reads_only_q8(down) && down.cols == gate.rows;
+        let (Some(k), true) = (&self.f.gate_up_q8, down_plain && gate.rows % 32 == 0 && self.rounds(b) && !gate.f32 && !up.f32 && gate.q4h.is_none() && up.q4h.is_none() && gate.rows == up.rows && gate.cols == up.cols) else {
+            return Ok(false);
+        };
+        let cols = gate.cols as usize;
+        self.q8_scratch(b, cols, qx)?;
+        self.q8_scratch(b, gate.rows as usize, qg)?;
+        if round {
+            self.round_q8(x, b, cols, qx)?;
+        }
+        let bi = b as i32;
+        let cfg = LaunchConfig { grid_dim: mma_grid((gate.rows as u32).div_ceil(64), b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let mut l = self.stream.launch_builder(k);
+        l.arg(&gate.w).arg(&up.w).arg(&mut qg.q).arg(&mut qg.d).arg(&gate.rows).arg(&qx.q).arg(&qx.d).arg(&gate.cols).arg(&bi);
+        // SAFETY: gate and up hold rows*cols/32 Q8_0 blocks each, rows a multiple of 32; qx b*cols
+        // int8 and b*cols/32 scales, and qg b*rows and b*rows/32, both checked by q8_scratch.
+        unsafe { l.launch(cfg) }.map_err(e("q8_mma_gate_up_q8")).map(|_| true)
     }
 
     /// `matmul` of an expert's matrix as a dense one multiplies: under warp, from GEMM_MIN columns on,
@@ -4992,6 +5344,14 @@ impl Gpu {
             tq: self.stream.alloc_zeros::<u8>(tq).map_err(e("alloc chunk"))?,
             t: z(tn)?,
         };
+        // swiglu's output rounded for down by gate_up_rounded, while qx still holds its input.
+        let gq = if self.f.gate_up_q8.is_some() && self.rounds(b) { n.q8.max(1) } else { 1 };
+        let mut qg = Q8x {
+            q: self.stream.alloc_zeros::<u8>(gq).map_err(e("alloc chunk"))?,
+            d: z((gq / 32).max(1))?,
+            tq: self.stream.alloc_zeros::<u8>(1).map_err(e("alloc chunk"))?,
+            t: z(1)?,
+        };
         let ne = self.experts;
         let (mut sc, mut moe, mut hg, mut ey) = (z(n.scores)?, z(n.moe)?, z(n.moe)?, z(n.moe)?);
         // Each row's chosen experts' outputs, one slot each, copied in as they are.
@@ -5044,7 +5404,21 @@ impl Gpu {
             }
             _ => None,
         };
-        let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, .. } = st;
+        // Inside an open prompt, the centre and value scales are carried on from the chunk before when
+        // this one starts where it ended, and walked from position 0 otherwise. Until this chunk ends,
+        // the carry stands for no positions.
+        let carry_f = match (q8, &f.prep_carry) {
+            (Some(_), Some(k)) if st.carry_open => Some(k),
+            _ => None,
+        };
+        let from = if carry_f.is_some() && st.carry_top == Some(pos0) { pos0 as i32 } else { 0 };
+        st.carry_top = None;
+        if carry_f.is_some() && st.carry_sums.len() != self.layers.len() {
+            let kvd = c.n_kv * c.head_dim;
+            st.carry_sums = (0..self.layers.len()).map(|_| z(kvd)).collect::<Result<_, _>>()?;
+            st.carry_maxes = (0..self.layers.len()).map(|_| z(kvd)).collect::<Result<_, _>>()?;
+        }
+        let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, carry_sums, carry_maxes, .. } = st;
         // The first layer that runs (G24: past a dropped first layer) norms the embeddings.
         let first = self.first_run().ok_or("GPU: no placed layer runs")?;
         self.rmsnorm_rows(&mut h, &x, &self.layers[first].attn_norm, d, rows)?;
@@ -5063,15 +5437,40 @@ impl Gpu {
         let mut live = b;
         // G24: the dropped layer is skipped, and each layer hands on to the next that runs.
         for (li, l) in self.layers.iter().enumerate().filter(|(li, _)| self.runs(*li)) {
+            // Whether qx holds the attention's output rounded, by attn_mma_hq, for o.
+            let mut att_rounded = false;
             self.matmul_group(&mut [(&l.q, &mut q), (&l.k, &mut k), (&l.v, &mut v)], &h, b, &mut qx, !rounded)?;
+            // Warp level 3 and up: the rope rounds every row's query heads for the int8 attention as it
+            // writes them (queries_q8's bytes), so no launch of its own reads them back.
+            let queries_rounded = hd == 128 && st.kv16 && flash && q8_room.is_some();
             {
-                let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
-                let mut l2 = self.stream.launch_builder(store_f);
+                // Heads 128 wide take a warp each, four to a block; any other width a block each.
+                let (f, cfg) = if hd == 128 {
+                    let warp_f = if queries_rounded {
+                        &self.f.qk_rope_store_hwq
+                    } else if st.kv16 {
+                        &self.f.qk_rope_store_hw
+                    } else {
+                        &self.f.qk_rope_store_w
+                    };
+                    (warp_f, LaunchConfig { grid_dim: (((nh + nkv) as u32).div_ceil(4), rows, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+                } else {
+                    (store_f, LaunchConfig { grid_dim: ((nh + nkv) as u32, rows, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 })
+                };
+                let mut l2 = self.stream.launch_builder(f);
                 l2.arg(&mut q).arg(&mut k).arg(&v).arg(&l.q_norm).arg(&l.k_norm).arg(&mut kc[li]).arg(&mut vc[li]);
                 l2.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
                 l2.arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
+                if hd == 128 {
+                    l2.arg(&nkv);
+                }
+                let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
+                if let (true, Some((_, _, _, qq, qd))) = (queries_rounded, q8_room.as_mut()) {
+                    l2.arg(&mut *qq).arg(&mut *qd).arg(&hs);
+                }
                 // SAFETY: q holds b*nh*hd floats, k and v b*kvd, each norm hd; the caches hold cap*kvd
-                // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement.
+                // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement; qq and qd, when
+                // passed, room for b*nh heads of 128.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
             }
             let trim = if li == last { tail } else { None };
@@ -5090,40 +5489,62 @@ impl Gpu {
                     let pv_f = if self.warp >= 10 { attn10_f } else { attn9_f };
                     let (top, kvd) = ((pos0 + b) as i32, (c.n_kv * c.head_dim) as i32);
                     let heads = (rows_q * c.n_head) as i32;
-                    let mut l2 = self.stream.launch_builder(centre_f);
-                    l2.arg(&kc[li]).arg(&mut *centre).arg(&top).arg(&kvd);
-                    // SAFETY: the cache holds positions 0..top of kvd halves each; centre kvd floats.
-                    unsafe { l2.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("key_centre"))?;
+                    if let Some([centre_carry, _]) = carry_f {
+                        let mut l2 = self.stream.launch_builder(centre_carry);
+                        l2.arg(&kc[li]).arg(&mut *centre).arg(&mut carry_sums[li]).arg(&from).arg(&top).arg(&kvd);
+                        // SAFETY: the cache holds positions 0..top of kvd halves each; centre and the
+                        // layer's sums kvd floats; from <= top.
+                        unsafe { l2.launch(prep_columns(kvd as usize)) }.map_err(e("key_centre_carry"))?;
+                    } else {
+                        let mut l2 = self.stream.launch_builder(centre_f);
+                        l2.arg(&kc[li]).arg(&mut *centre).arg(&top).arg(&kvd);
+                        // SAFETY: the cache holds positions 0..top of kvd halves each; centre kvd floats.
+                        unsafe { l2.launch(prep_columns(kvd as usize)) }.map_err(e("key_centre"))?;
+                    }
                     let mut l2 = self.stream.launch_builder(keys_f);
                     let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
                     l2.arg(&kc[li]).arg(&*centre).arg(&mut *kq).arg(&mut *ks).arg(&nkv).arg(&hs);
                     // SAFETY: one warp a (position, KV head) below top; kq holds top*kvd bytes, ks
                     // top*nkv floats; hd == 128 here.
                     unsafe { l2.launch(LaunchConfig { grid_dim: (top as u32, c.n_kv as u32, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("keys_q8"))?;
-                    let mut l2 = self.stream.launch_builder(queries_f);
-                    l2.arg(&qv).arg(&mut *qq).arg(&mut *qd).arg(&heads).arg(&hs);
-                    // SAFETY: qv holds rows_q*nh heads of 128 floats; qq and qd room for b*nh of them.
-                    unsafe { l2.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("queries_q8"))?;
+                    // The rounded queries attention reads: the rope's, every row's from row 0, where the
+                    // tail's start q0 / 128 heads on; or queries_q8's, of the rows attending only.
+                    let (qq_at, qd_at) = if queries_rounded { (q0, q0 / 128) } else { (0, 0) };
+                    if !queries_rounded {
+                        let mut l2 = self.stream.launch_builder(queries_f);
+                        l2.arg(&qv).arg(&mut *qq).arg(&mut *qd).arg(&heads).arg(&hs);
+                        // SAFETY: qv holds rows_q*nh heads of 128 floats; qq and qd room for b*nh of them.
+                        unsafe { l2.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("queries_q8"))?;
+                    }
+                    let (qq, qd) = (qq.slice(qq_at..), qd.slice(qd_at..));
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                     if let Some((vs, vq)) = pv_room.as_mut() {
                         // Level 9 (W-L9a): the values to i8 a (KV head, dimension), summed with u8 P.
-                        let mut l2 = self.stream.launch_builder(vscale_f);
-                        l2.arg(&vc[li]).arg(&mut *vs).arg(&top).arg(&kvd);
-                        // SAFETY: the cache holds positions 0..top of kvd halves each; vs kvd floats.
-                        unsafe { l2.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("vals_scale"))?;
+                        if let Some([_, vscale_carry]) = carry_f {
+                            let mut l2 = self.stream.launch_builder(vscale_carry);
+                            l2.arg(&vc[li]).arg(&mut *vs).arg(&mut carry_maxes[li]).arg(&from).arg(&top).arg(&kvd);
+                            // SAFETY: the cache holds positions 0..top of kvd halves each; vs and the
+                            // layer's maxima kvd floats; from <= top.
+                            unsafe { l2.launch(prep_columns(kvd as usize)) }.map_err(e("vals_scale_carry"))?;
+                        } else {
+                            let mut l2 = self.stream.launch_builder(vscale_f);
+                            l2.arg(&vc[li]).arg(&mut *vs).arg(&top).arg(&kvd);
+                            // SAFETY: the cache holds positions 0..top of kvd halves each; vs kvd floats.
+                            unsafe { l2.launch(prep_columns(kvd as usize)) }.map_err(e("vals_scale"))?;
+                        }
                         let mut l2 = self.stream.launch_builder(vbytes_f);
                         l2.arg(&vc[li]).arg(&*vs).arg(&mut *vq).arg(&top).arg(&nkv);
                         // SAFETY: one block of 128 a (tile, KV head) below top's tiles; vq holds
                         // tiles*64*kvd bytes; hd == 128 here.
                         unsafe { l2.launch(LaunchConfig { grid_dim: ((top as u32).div_ceil(64), c.n_kv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("vals_q8"))?;
                         let mut l2 = self.stream.launch_builder(pv_f);
-                        l2.arg(&mut att).arg(&*qq).arg(&*qd).arg(&*kq).arg(&*ks).arg(&*vq).arg(&*vs).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        l2.arg(&mut att).arg(&qq).arg(&qd).arg(&*kq).arg(&*ks).arg(&*vq).arg(&*vs).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
                         // SAFETY: as level 3's launch below, the values from the bytes and scales just
                         // made for every tile below top.
                         unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8p"))?;
                     } else {
                         let mut l2 = self.stream.launch_builder(attn_f);
-                        l2.arg(&mut att).arg(&*qq).arg(&*qd).arg(&*kq).arg(&*ks).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        l2.arg(&mut att).arg(&qq).arg(&qd).arg(&*kq).arg(&*ks).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
                         // SAFETY: as attn_mma_h's launch below, its scores from the bytes and scales just
                         // made for every position below top and every query head of qv.
                         unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8"))?;
@@ -5135,11 +5556,23 @@ impl Gpu {
                         _ => (flash_f, 256),
                     };
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
-                    let mut l2 = self.stream.launch_builder(kernel);
-                    l2.arg(&mut att).arg(&qv).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
-                    // SAFETY: every position of the chunk was stored above, and attends below its own; qv
-                    // holds rows_q*nh*hd floats from row b - rows_q, att b*nh*hd; hd == 128 here.
-                    unsafe { l2.launch(cfg) }.map_err(e("attn_flash"))?;
+                    // On the exact int8 path o reads only att's bytes, so the attention writes those
+                    // into qx (its q, k and v are done with it) and att is never written.
+                    let n_att = rows_q * c.n_head * c.head_dim;
+                    if let (Some(k), true) = (&f.attn_mma_q, tensor_attn && f.attn_mma.is_some() && self.rounds(rows_q) && self.reads_only_q8(&l.o) && qx.q.len() >= n_att && qx.d.len() >= n_att / 32) {
+                        let mut l2 = self.stream.launch_builder(k);
+                        l2.arg(&mut qx.q).arg(&mut qx.d).arg(&qv).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        // SAFETY: as attn_mma_h's launch below, with qx's rows_q*nh*hd bytes and
+                        // rows_q*nh*hd/32 scales, checked above, in att's place.
+                        unsafe { l2.launch(cfg) }.map_err(e("attn_mma_hq"))?;
+                        att_rounded = true;
+                    } else {
+                        let mut l2 = self.stream.launch_builder(kernel);
+                        l2.arg(&mut att).arg(&qv).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        // SAFETY: every position of the chunk was stored above, and attends below its own; qv
+                        // holds rows_q*nh*hd floats from row b - rows_q, att b*nh*hd; hd == 128 here.
+                        unsafe { l2.launch(cfg) }.map_err(e("attn_flash"))?;
+                    }
                 }
             }
             for s0 in (0..b).step_by(slice).filter(|_| !flash) {
@@ -5190,11 +5623,13 @@ impl Gpu {
                 live = t;
             }
             let lr = live as u32;
-            self.matmul(&l.o, &att, &mut h, live, &mut qx)?;
+            self.matmul_q(&l.o, &att, &mut h, live, &mut qx, !att_rounded)?;
             let normed = self.add_rmsnorm_rounding(&mut x, &mut h, &l.ffn_norm, d, lr, &mut qx, self.clip_at(li, 1))?;
             match &l.ffn {
                 DevFfn::Dense { gate, up, down } => {
-                    if self.gate_up_swiglu(gate, up, &h, &mut g, live, &mut qx, !normed)? {
+                    if self.gate_up_rounded(gate, up, down, &h, live, &mut qx, &mut qg, !normed)? {
+                        self.matmul_q(down, &g, &mut h, live, &mut qg, false)?;
+                    } else if self.gate_up_swiglu(gate, up, &h, &mut g, live, &mut qx, !normed)? {
                         self.matmul_q(down, &g, &mut h, live, &mut qx, true)?;
                     } else {
                         self.matmul_group(&mut [(gate, &mut g), (up, &mut u)], &h, live, &mut qx, !normed)?;
@@ -5547,7 +5982,31 @@ impl Gpu {
             self.stream.synchronize().map_err(e("sync"))?;
             out.push(t[0] as u32);
         }
+        // Every layer's carry now covers positions 0..pos0 + b, for the prompt's next chunk.
+        if carry_f.is_some() {
+            if let Some(s) = guard.as_mut() {
+                s.carry_top = Some(pos0 + b);
+            }
+        }
         Ok(out)
+    }
+
+    /// Opens a prompt read in chunks, in order, by `prefill` alone, so the warp levels' key centre and
+    /// value scales are carried from each chunk to the next rather than walked again from position 0.
+    /// `prompt_close` ends it; between the two nothing else may write the cache.
+    pub fn prompt_open(&self) {
+        if let Some(st) = self.state.lock().unwrap().as_mut() {
+            st.carry_open = true;
+            st.carry_top = None;
+        }
+    }
+
+    /// Ends what `prompt_open` began: every chunk after this walks from position 0.
+    pub fn prompt_close(&self) {
+        if let Some(st) = self.state.lock().unwrap().as_mut() {
+            st.carry_open = false;
+            st.carry_top = None;
+        }
     }
 
     /// `y = m · x` for `b` columns of x, row after row: `matvec`'s arithmetic per column for an F32
@@ -7535,6 +7994,60 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
     }
 
     #[test]
+    fn a_centre_and_value_scales_carried_across_chunks_are_the_bits_of_a_walk_from_position_0() {
+        use cudarc::driver::PushKernelArg;
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        // The 0.6B's 1024 dimensions over 1300 positions, read as three chunks ending off the walk's
+        // 256-position tiles. Keys carry a per-dimension offset, as real keys do.
+        let (kvd, ends) = (1024usize, [300usize, 812, 1300]);
+        let top = *ends.last().unwrap();
+        let mut seed = 0x0c4a_77ed_9e37_79b9u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let kh: Vec<u16> = (0..top * kvd).map(|i| half::f16::from_f32(((i % kvd * 37) % 11) as f32 - 5.0 + (rnd() % 2001) as f32 * 1e-3 - 1.0).to_bits()).collect();
+        let vh: Vec<u16> = (0..top * kvd).map(|_| half::f16::from_f32((rnd() % 4001) as f32 * 1e-3 - 2.0).to_bits()).collect();
+        let stream = ctx.new_stream().unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let f = |name: &str| m.load_function(name).unwrap();
+        let (kc, vc) = (stream.clone_htod(&kh).unwrap(), stream.clone_htod(&vh).unwrap());
+        let (whole_c, whole_v, carry_c, carry_v) = (f("key_centre"), f("vals_scale"), f("key_centre_carry"), f("vals_scale_carry"));
+        let (mut sums, mut maxes) = (stream.alloc_zeros::<f32>(kvd).unwrap(), stream.alloc_zeros::<f32>(kvd).unwrap());
+        let kvdi = kvd as i32;
+        let mut from = 0i32;
+        for end in ends {
+            let endi = end as i32;
+            let out = |func: &cudarc::driver::CudaFunction, cache: &cudarc::driver::CudaSlice<u16>, carry: Option<&mut cudarc::driver::CudaSlice<f32>>| {
+                let mut o = stream.alloc_zeros::<f32>(kvd).unwrap();
+                let mut l = stream.launch_builder(func);
+                l.arg(cache).arg(&mut o);
+                if let Some(c) = carry {
+                    l.arg(c).arg(&from);
+                }
+                l.arg(&endi).arg(&kvdi);
+                // SAFETY: the cache holds top*kvd halves and end <= top; o and the carry kvd floats.
+                unsafe { l.launch(super::prep_columns(kvd)) }.unwrap();
+                stream.clone_dtoh(&o).unwrap().iter().map(|x| x.to_bits()).collect::<Vec<u32>>()
+            };
+            let (want_c, want_v) = (out(&whole_c, &kc, None), out(&whole_v, &vc, None));
+            let (got_c, got_v) = (out(&carry_c, &kc, Some(&mut sums)), out(&carry_v, &vc, Some(&mut maxes)));
+            let bad = got_c.iter().zip(&want_c).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "positions {from}..{end}: centre {bad:?} carried differs from key_centre's walk from 0");
+            let bad = got_v.iter().zip(&want_v).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "positions {from}..{end}: value scale {bad:?} carried differs from vals_scale's walk from 0");
+            from = endi;
+        }
+    }
+
+    #[test]
     fn level_threes_card_scores_are_the_cpus_and_its_attention_weighs_by_them() {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         let _card = super::card_shared();
@@ -7573,7 +8086,7 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         let mut l = stream.launch_builder(&kc_f);
         l.arg(&kc).arg(&mut centre).arg(&topi).arg(&kvdi);
         // SAFETY: kc holds top*kvd halves; centre kvd floats.
-        unsafe { l.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        unsafe { l.launch(super::prep_columns(kvd)) }.unwrap();
         let mut l = stream.launch_builder(&keys_f);
         let hs = 1.0f32 / (crate::q4h::HAD as f32).sqrt();
         l.arg(&kc).arg(&centre).arg(&mut kq).arg(&mut ks).arg(&nkvi).arg(&hs);
@@ -7692,7 +8205,7 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         let mut l = stream.launch_builder(&vs_f);
         l.arg(&vc).arg(&mut vs).arg(&topi).arg(&kvdi);
         // SAFETY: vc holds top*kvd halves; vs kvd floats.
-        unsafe { l.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        unsafe { l.launch(super::prep_columns(kvd)) }.unwrap();
         let mut l = stream.launch_builder(&vq_f);
         l.arg(&vc).arg(&vs).arg(&mut vq).arg(&topi).arg(&nkvi);
         // SAFETY: vc holds top*kvd halves, vq tiles*nkv*128*64 bytes; one block of 128 a (tile, kvh).
@@ -7880,6 +8393,7 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         let mma = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
         let f = |m: &std::sync::Arc<cudarc::driver::CudaModule>, name: &str| m.load_function(name).unwrap();
         let (quant, mma3, swiglu_q, gate_up) = (f(&mma, "quant_q8"), f(&mma, "q8_mma_gemm3"), f(&base, "swiglu_q8"), f(&mma, "q8_mma_gate_up"));
+        let gate_up_q8 = f(&mma, "q8_mma_gate_up_q8");
         let q8 = |x: &cudarc::driver::CudaSlice<f32>, n: usize| {
             let (mut q, mut d) = (stream.alloc_zeros::<u8>(n).unwrap(), stream.alloc_zeros::<f32>(n / 32).unwrap());
             let nb = (n / 32) as i32;
@@ -7935,11 +8449,206 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
             assert!(bad.is_none(), "{rows} rows: byte {bad:?} of the fused swiglu differs from swiglu_q8's");
             let bad = got_d.iter().zip(&want_d).position(|(a, b)| a.to_bits() != b.to_bits());
             assert!(bad.is_none(), "{rows} rows: scale {bad:?} of the fused swiglu differs from swiglu_q8's");
+            // Rounded in the epilogue: one launch writes the bytes and scales themselves.
+            let (mut fq, mut fd) = (stream.alloc_zeros::<u8>(b * rows).unwrap(), stream.alloc_zeros::<f32>(b * rows / 32).unwrap());
+            let mut l = stream.launch_builder(&gate_up_q8);
+            l.arg(&wg).arg(&wu).arg(&mut fq).arg(&mut fd).arg(&ri).arg(&xq).arg(&xd).arg(&ci).arg(&bi);
+            // SAFETY: wg and wu hold rows*cols/32 Q8_0 blocks; fq b*rows bytes and fd b*rows/32 floats;
+            // xq, xd as above.
+            unsafe { l.launch(LaunchConfig { grid_dim: super::mma_grid(tiles, b), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let (got_q, got_d) = (stream.clone_dtoh(&fq).unwrap(), stream.clone_dtoh(&fd).unwrap());
+            let bad = got_q.iter().zip(&want_q).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "{rows} rows: byte {bad:?} rounded in the epilogue differs from swiglu_q8's");
+            let bad = got_d.iter().zip(&want_d).position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(bad.is_none(), "{rows} rows: scale {bad:?} rounded in the epilogue differs from swiglu_q8's");
         }
     }
 
     /// Attention in f64 of `b` rows at positions `p0..` over an f16 cache: row r's head h attends
     /// positions 0..=p0 + r of KV head h / (nh / nkv).
+    #[test]
+    fn a_quarter_block_adds_norms_and_rounds_to_the_bytes_of_a_whole_one() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let mut seed = 0x7f4a_7c15_9e37_79b9u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 40001) as f32 / 10000.0 - 2.0
+        };
+        let stream = ctx.new_stream().unwrap();
+        let base = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let (whole, quarter) = (base.load_function("add_rmsnorm_q8").unwrap(), base.load_function("add_rmsnorm_q8w").unwrap());
+        // The 0.6B's 1024 wide, a ragged 96 and 992 (a last quarter only partly full), over 70 rows.
+        for n in [1024usize, 96, 992] {
+            let b = 70usize;
+            let x: Vec<f32> = (0..b * n).map(|_| rnd()).collect();
+            let h: Vec<f32> = (0..b * n).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..n).map(|_| rnd()).collect();
+            let (h, w) = (stream.clone_htod(&h).unwrap(), stream.clone_htod(&w).unwrap());
+            let (ni, eps) = (n as i32, 1e-6f32);
+            let run = |f: &cudarc::driver::CudaFunction, threads: u32| {
+                let mut xd = stream.clone_htod(&x).unwrap();
+                let (mut q, mut d) = (stream.alloc_zeros::<u8>(b * n).unwrap(), stream.alloc_zeros::<f32>(b * n / 32).unwrap());
+                let mut l = stream.launch_builder(f);
+                l.arg(&mut xd).arg(&h).arg(&w).arg(&ni).arg(&eps).arg(&mut q).arg(&mut d);
+                // SAFETY: x and h hold b*n floats, w n, n a multiple of 32 and at most 1024; q b*n
+                // bytes and d b*n/32 floats.
+                unsafe { l.launch(LaunchConfig { grid_dim: (b as u32, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                (bits(stream.clone_dtoh(&xd).unwrap()), stream.clone_dtoh(&q).unwrap(), bits(stream.clone_dtoh(&d).unwrap()))
+            };
+            let (want, got) = (run(&whole, 1024), run(&quarter, 256));
+            let bad = got.0.iter().zip(&want.0).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "n {n}: the sum x + h at {bad:?} differs from add_rmsnorm_q8's");
+            let bad = got.1.iter().zip(&want.1).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "n {n}: byte {bad:?} differs from add_rmsnorm_q8's");
+            let bad = got.2.iter().zip(&want.2).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "n {n}: scale {bad:?} differs from add_rmsnorm_q8's");
+        }
+    }
+
+    #[test]
+    fn a_warp_a_head_norms_rotates_and_stores_the_bytes_of_a_block_a_head() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 40001) as f32 / 10000.0 - 2.0
+        };
+        let stream = ctx.new_stream().unwrap();
+        let base = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        // The 0.6B's heads (16 query, 8 KV, 128 wide), 70 rows from position 37.
+        let (nh, nkv, hd, b, pos0) = (16usize, 8usize, 128usize, 70usize, 37usize);
+        let kvd = nkv * hd;
+        let q: Vec<f32> = (0..b * nh * hd).map(|_| rnd()).collect();
+        let k: Vec<f32> = (0..b * kvd).map(|_| rnd()).collect();
+        let v: Vec<f32> = (0..b * kvd).map(|_| rnd()).collect();
+        let qw: Vec<f32> = (0..hd).map(|_| rnd()).collect();
+        let kw: Vec<f32> = (0..hd).map(|_| rnd()).collect();
+        let (qw, kw, v) = (stream.clone_htod(&qw).unwrap(), stream.clone_htod(&kw).unwrap(), stream.clone_htod(&v).unwrap());
+        let posp = stream.clone_htod(&[pos0 as i32]).unwrap();
+        let (nhi, hdi, nkvi) = (nh as i32, hd as i32, nkv as i32);
+        let (theta, eps) = (1_000_000.0f32, 1e-6f32);
+        for (name, warp_name, elem) in [("qk_rope_store_h", "qk_rope_store_hw", 2usize), ("qk_rope_store", "qk_rope_store_w", 4)] {
+            for yarn in [(0.0f32, 0.0f32, 0.0f32, 0.0f32), (0.25, 4.0, 40.0, 1.1)] {
+                let run = |warp: bool| {
+                    let (mut qd, mut kd) = (stream.clone_htod(&q).unwrap(), stream.clone_htod(&k).unwrap());
+                    let cache = (pos0 + b) * kvd * elem;
+                    let (mut kc, mut vc) = (stream.alloc_zeros::<u8>(cache).unwrap(), stream.alloc_zeros::<u8>(cache).unwrap());
+                    let f = base.load_function(if warp { warp_name } else { name }).unwrap();
+                    let mut l = stream.launch_builder(&f);
+                    l.arg(&mut qd).arg(&mut kd).arg(&v).arg(&qw).arg(&kw).arg(&mut kc).arg(&mut vc);
+                    l.arg(&nhi).arg(&hdi).arg(&posp).arg(&theta).arg(&eps).arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
+                    let cfg = if warp {
+                        l.arg(&nkvi);
+                        LaunchConfig { grid_dim: (((nh + nkv) as u32).div_ceil(4), b as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }
+                    } else {
+                        LaunchConfig { grid_dim: ((nh + nkv) as u32, b as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 }
+                    };
+                    // SAFETY: q holds b*nh*hd floats, k and v b*kvd, each norm hd; the caches
+                    // (pos0 + b)*kvd values of elem bytes.
+                    unsafe { l.launch(cfg) }.unwrap();
+                    let bits = |x: &cudarc::driver::CudaSlice<f32>| stream.clone_dtoh(x).unwrap().iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                    (bits(&qd), bits(&kd), stream.clone_dtoh(&kc).unwrap(), stream.clone_dtoh(&vc).unwrap())
+                };
+                let (want, got) = (run(false), run(true));
+                for (what, a, b) in [("q", &got.0, &want.0), ("k", &got.1, &want.1)] {
+                    let bad = a.iter().zip(b).position(|(x, y)| x != y);
+                    assert!(bad.is_none(), "{warp_name} yarn {yarn:?}: {what} value {bad:?} differs from {name}'s");
+                }
+                for (what, a, b) in [("the key cache", &got.2, &want.2), ("the value cache", &got.3, &want.3)] {
+                    let bad = a.iter().zip(b).position(|(x, y)| x != y);
+                    assert!(bad.is_none(), "{warp_name} yarn {yarn:?}: byte {bad:?} of {what} differs from {name}'s");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rope_that_rounds_its_query_heads_writes_the_bytes_of_rope_then_queries_q8() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        let mut seed = 0x5eed_0f_a11_c0ffeeu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 40001) as f32 / 10000.0 - 2.0
+        };
+        let stream = ctx.new_stream().unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let mma = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        // The 0.6B's heads (16 query, 8 KV, 128 wide), 70 rows from position 37, under both
+        // compiles: strict's, and warp's with the card's intrinsics.
+        let (nh, nkv, hd, b, pos0) = (16usize, 8usize, 128usize, 70usize, 37usize);
+        let kvd = nkv * hd;
+        let q: Vec<f32> = (0..b * nh * hd).map(|_| rnd()).collect();
+        let k: Vec<f32> = (0..b * kvd).map(|_| rnd()).collect();
+        let v: Vec<f32> = (0..b * kvd).map(|_| rnd()).collect();
+        let qw: Vec<f32> = (0..hd).map(|_| rnd()).collect();
+        let kw: Vec<f32> = (0..hd).map(|_| rnd()).collect();
+        let (qw, kw, v) = (stream.clone_htod(&qw).unwrap(), stream.clone_htod(&kw).unwrap(), stream.clone_htod(&v).unwrap());
+        let posp = stream.clone_htod(&[pos0 as i32]).unwrap();
+        let (nhi, hdi, nkvi, heads) = (nh as i32, hd as i32, nkv as i32, (b * nh) as i32);
+        let (theta, eps, hs) = (1_000_000.0f32, 1e-6f32, 1.0f32 / (crate::q4h::HAD as f32).sqrt());
+        let yarn = (0.25f32, 4.0f32, 40.0f32, 1.1f32);
+        for fast in [false, true] {
+            let src = if fast { format!("{}{}", super::FAST_MATH, super::KERNELS) } else { super::KERNELS.to_string() };
+            let base = ctx.load_module(cudarc::nvrtc::compile_ptx(src).unwrap()).unwrap();
+            let run = |fused: bool| {
+                let (mut qg, mut kg) = (stream.clone_htod(&q).unwrap(), stream.clone_htod(&k).unwrap());
+                let cache = (pos0 + b) * kvd;
+                let (mut kc, mut vc) = (stream.alloc_zeros::<u16>(cache).unwrap(), stream.alloc_zeros::<u16>(cache).unwrap());
+                let (mut qq, mut qd) = (stream.alloc_zeros::<i8>(b * nh * hd).unwrap(), stream.alloc_zeros::<f32>(b * nh).unwrap());
+                let f = base.load_function(if fused { "qk_rope_store_hwq" } else { "qk_rope_store_hw" }).unwrap();
+                let mut l = stream.launch_builder(&f);
+                l.arg(&mut qg).arg(&mut kg).arg(&v).arg(&qw).arg(&kw).arg(&mut kc).arg(&mut vc);
+                l.arg(&nhi).arg(&hdi).arg(&posp).arg(&theta).arg(&eps).arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3).arg(&nkvi);
+                if fused {
+                    l.arg(&mut qq).arg(&mut qd).arg(&hs);
+                }
+                let cfg = LaunchConfig { grid_dim: (((nh + nkv) as u32).div_ceil(4), b as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                // SAFETY: q holds b*nh*hd floats, k and v b*kvd, each norm hd; the caches
+                // (pos0 + b)*kvd halves; qq b*nh*hd bytes and qd b*nh floats.
+                unsafe { l.launch(cfg) }.unwrap();
+                if !fused {
+                    let qf = mma.load_function("queries_q8").unwrap();
+                    let mut l = stream.launch_builder(&qf);
+                    l.arg(&qg).arg(&mut qq).arg(&mut qd).arg(&heads).arg(&hs);
+                    // SAFETY: qg holds b*nh heads of 128 floats; qq and qd room for them.
+                    unsafe { l.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                }
+                let bits = |x: &cudarc::driver::CudaSlice<f32>| stream.clone_dtoh(x).unwrap().iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
+                let as_u8 = |x: Vec<i8>| x.into_iter().map(|c| c as u8).collect::<Vec<u8>>();
+                let words = |x: Vec<u16>| x.into_iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+                (
+                    [bits(&qg), bits(&kg), bits(&qd)],
+                    [words(stream.clone_dtoh(&kc).unwrap()), words(stream.clone_dtoh(&vc).unwrap()), as_u8(stream.clone_dtoh(&qq).unwrap())],
+                )
+            };
+            let (want, got) = (run(false), run(true));
+            for (what, a, b) in [("q", 0), ("k", 1), ("the query scales", 2)].map(|(w, i)| (w, &got.0[i], &want.0[i])) {
+                let bad = a.iter().zip(b).position(|(x, y)| x != y);
+                assert!(bad.is_none(), "fast {fast}: {what} value {bad:?} differs from rope then queries_q8");
+            }
+            for (what, a, b) in [("the key cache", 0), ("the value cache", 1), ("the int8 queries", 2)].map(|(w, i)| (w, &got.1[i], &want.1[i])) {
+                let bad = a.iter().zip(b).position(|(x, y)| x != y);
+                assert!(bad.is_none(), "fast {fast}: byte {bad:?} of {what} differs from rope then queries_q8");
+            }
+        }
+    }
+
     fn attention_reference(q: &[f32], kc: &[half::f16], vc: &[half::f16], nh: usize, nkv: usize, p0: usize, b: usize, scale: f32) -> Vec<f32> {
         let (hd, g) = (128, nh / nkv);
         let kvd = nkv * hd;
@@ -7974,6 +8683,7 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
         let module = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
         let attn = module.load_function("attn_mma_h").unwrap();
+        let (attn_q, quant) = (module.load_function("attn_mma_hq").unwrap(), module.load_function("quant_q8").unwrap());
         // A chunk of 300 rows after 37 cached positions, over the 0.6B's heads (600 query vectors a KV
         // head) and the 30B's (32 on 4: 2,400): the last block of 64 is ragged in both.
         for (nh, nkv) in [(16usize, 8usize), (32, 4)] {
@@ -8007,6 +8717,25 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
             // Q and the probabilities rounded to f16 move an output by a few parts in 10 000 of the
             // values it averages, which lie in [-1, 1]: 2.0e-4 at most on a 3060, so 4e-4.
             assert!(worst <= 4e-4, "{nh} heads on {nkv}: att[{at}] = {} on the card, {} exactly: {worst:e} apart", got[at], want[at]);
+            // Rounded in the epilogue: the bytes and scales quant_q8 makes of att, with att unwritten.
+            let n = b * nh * hd;
+            let (mut wq, mut wd) = (stream.alloc_zeros::<u8>(n).unwrap(), stream.alloc_zeros::<f32>(n / 32).unwrap());
+            let nb = (n / 32) as i32;
+            let mut l = stream.launch_builder(&quant);
+            l.arg(&att).arg(&mut wq).arg(&mut wd).arg(&nb);
+            // SAFETY: att holds n floats, n a multiple of 32; wq n bytes; wd n/32 floats.
+            unsafe { l.launch(LaunchConfig { grid_dim: ((nb as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            let (mut gq, mut gd) = (stream.alloc_zeros::<u8>(n).unwrap(), stream.alloc_zeros::<f32>(n / 32).unwrap());
+            let mut l = stream.launch_builder(&attn_q);
+            l.arg(&mut gq).arg(&mut gd).arg(&qs).arg(&kd).arg(&vd).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
+            // SAFETY: as above, with gq n bytes and gd n/32 floats in att's place.
+            unsafe { l.launch(cfg) }.unwrap();
+            let (want_q, got_q) = (stream.clone_dtoh(&wq).unwrap(), stream.clone_dtoh(&gq).unwrap());
+            let (want_d, got_d) = (stream.clone_dtoh(&wd).unwrap(), stream.clone_dtoh(&gd).unwrap());
+            let bad = got_q.iter().zip(&want_q).position(|(a, b)| a != b);
+            assert!(bad.is_none(), "{nh} heads on {nkv}: byte {bad:?} rounded in the epilogue differs from quant_q8's");
+            let bad = got_d.iter().zip(&want_d).position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(bad.is_none(), "{nh} heads on {nkv}: scale {bad:?} rounded in the epilogue differs from quant_q8's");
         }
     }
 
@@ -9020,5 +9749,80 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         for (k, (w, want)) in sent.iter().enumerate() {
             assert!(stream.clone_dtoh(w).unwrap() == *want, "copy {k} reached the card changed");
         }
+    }
+
+    /// Main's strict q8_mma_gemm against a variant source ($MMA_VARIANT), bit for bit and timed, at
+    /// the 0.6B's prompt matrices.  MMA_VARIANT=f.cu cargo test -p lemur --lib strict_mma_variant_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn strict_mma_variant_bench() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_alone();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if let Ok(path) = std::env::var("MMA_DUMP") {
+            std::fs::write(path, super::KERNELS_MMA).unwrap();
+        }
+        let env = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (tr, tc, th, b) = (env("MMA_TR", 64), env("MMA_TC", 64), env("MMA_THREADS", 128), env("MMA_B", 527) as usize);
+        let opts = || cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let main_m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts()).unwrap()).unwrap();
+        let var_src = std::env::var("MMA_VARIANT").ok().map(|p| std::fs::read_to_string(p).unwrap());
+        let var_m = var_src.map(|s| ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(s, opts()).unwrap()).unwrap());
+        let stream = ctx.new_stream().unwrap();
+        let mut seed = 0x51c7_0a1b_2c3d_4e5fu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut t_main, mut t_var) = (0.0f64, 0.0f64);
+        for (rows, cols, times) in [(3072usize, 1024usize, 2usize), (1024, 3072, 1), (2048, 1024, 1), (1024, 1024, 2), (1024, 2048, 1)] {
+            let nblk = cols / 32;
+            let mut w: Vec<u8> = (0..rows * cols).map(|_| (rnd() % 255) as u8).collect();
+            for _ in 0..rows * nblk {
+                w.extend(half::f16::from_f32(((rnd() % 1000) as f32 + 1.0) * 1e-5).to_bits().to_le_bytes());
+            }
+            let xq: Vec<i8> = (0..b * cols).map(|_| (rnd() % 255) as i8).collect();
+            let xd: Vec<f32> = (0..b * nblk).map(|_| ((rnd() % 1000) as f32 + 1.0) * 1e-4).collect();
+            let (wd, xqd, xdd) = (stream.clone_htod(&w).unwrap(), stream.clone_htod(&xq).unwrap(), stream.clone_htod(&xd).unwrap());
+            let (ri, ci, bi) = (rows as i32, cols as i32, b as i32);
+            let run = |m: &std::sync::Arc<cudarc::driver::CudaModule>, cfg: LaunchConfig, y: &mut cudarc::driver::CudaSlice<f32>, reps: usize| -> f64 {
+                let f = m.load_function("q8_mma_gemm").unwrap();
+                let go = |y: &mut cudarc::driver::CudaSlice<f32>| {
+                    let mut l = stream.launch_builder(&f);
+                    l.arg(&wd).arg(&xqd).arg(&xdd).arg(y).arg(&ri).arg(&ci).arg(&bi);
+                    // SAFETY: w holds rows*cols bytes and rows*nblk scales, xq b*cols, xd b*nblk, y b*rows.
+                    unsafe { l.launch(cfg) }.unwrap();
+                };
+                go(y);
+                stream.synchronize().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    go(y);
+                }
+                stream.synchronize().unwrap();
+                t.elapsed().as_secs_f64() / reps as f64
+            };
+            let main_cfg = LaunchConfig { grid_dim: (b.div_ceil(64) as u32, rows.div_ceil(64) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut ym = stream.alloc_zeros::<f32>(b * rows).unwrap();
+            let tm = run(&main_m, main_cfg, &mut ym, 50);
+            t_main += tm * times as f64;
+            let line = format!("{rows}x{cols} b {b}: main {:.1} us", tm * 1e6);
+            match &var_m {
+                Some(vm) => {
+                    let cfg = LaunchConfig { grid_dim: (b.div_ceil(tc as usize) as u32, rows.div_ceil(tr as usize) as u32, 1), block_dim: (th, 1, 1), shared_mem_bytes: 0 };
+                    let mut yv = stream.alloc_zeros::<f32>(b * rows).unwrap();
+                    let tv = run(vm, cfg, &mut yv, 50);
+                    t_var += tv * times as f64;
+                    let (a, c) = (stream.clone_dtoh(&ym).unwrap(), stream.clone_dtoh(&yv).unwrap());
+                    let diff = a.iter().zip(&c).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    println!("{line}, variant {:.1} us ({:.3}x), {diff} of {} outputs differ", tv * 1e6, tm / tv, a.len());
+                    assert_eq!(diff, 0, "the variant's bits differ from main's");
+                }
+                None => println!("{line}"),
+            }
+        }
+        println!("a layer's strict matmuls (gate, up, down, q, k, v, o): main {:.1} us, variant {:.1} us", t_main * 1e6, t_var * 1e6);
     }
 }

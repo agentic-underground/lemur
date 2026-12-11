@@ -618,7 +618,7 @@ Level 10 at `f62fa45` above ran with its rotated 4-bit experts on. At `faffa39` 
 **With its 4-bit experts held, level 10 times the same as level 9 on the 30B, within 10% at every length: from ready 1.66 / 1.81 / 2.76 s against level 9's 1.61 / 1.91 / 2.85 s, decode 152.0 / 132.4 / 124.2 tok/s against 153.2 / 132.7 / 123.3, at 240, 1008, 3840 tokens. On the 30B, level 10 adds no speed over level 9 yet.**
 
 Peak VRAM is the most memory lemur's processes held, sampled through the warm-up and the timed runs. **From ready here is lemur's own clock**: its timing line, from READY to the first token. It is not the clock of the lemur rows in *The first token, from launch and from ready*, so do not compare lemur's from-ready across the two tables; and llama.cpp's figure is that table's harness clock, so the from-ready ratio compares two instruments.
-## WARP_SPEED on Qwen3-0.6B, beta — one RTX 3090 (24 GB), lemur at `3cfb256`, 2026-12-11
+## WARP_SPEED on Qwen3-0.6B, beta — one RTX 3090 (24 GB), lemur at `6eaf6ea`, 2026-12-11
 
 The warp ladder timed on the small model. Qwen3-0.6B Q8_0 in a container on one RTX 3090 (24 GB) of
 the server, with the model's `.warp` and placement files beside it. The prompt is the RULER
@@ -634,24 +634,27 @@ own timing line, to the microsecond, and the prompt rate is the prompt's tokens 
 
 | prompt tokens | lemur | decode tok/s | runs | × llama.cpp | × vLLM | prompt tok/s | × llama.cpp | × vLLM | from launch | runs | from ready | text |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 264 | STRICT | 626.9 | 627.1 · 626.9 · 626.5 | 1.42× | 1.60× | 33,799 | 1.67× | 1.03× | 5.59 s | 5.67 · 5.54 · 5.59 | 7.811 ms | same text every run; repeats after the answer ends† |
-| 264 | level 1 | 636.5 | 636.8 · 636.5 · 635.7 | 1.44× | 1.63× | 48,026 | 2.37× | 1.46× | 5.58 s | 5.52 · 5.58 · 5.60 | 5.497 ms | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
-| 264 | level 6 | 636.0 | 636.9 · 635.6 · 636.0 | 1.44× | 1.62× | 44,125 | 2.18× | 1.34× | 5.59 s | 5.54 · 5.59 · 5.59 | 5.983 ms | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
-| 264 | level 9 | 636.3 | 636.5 · 635.8 · 636.3 | 1.44× | 1.63× | 39,421 | 1.95× | 1.20× | 5.58 s | 5.61 · 5.58 · 5.56 | 6.697 ms | differs from STRICT from byte 130 |
-| 264 | level 10 | 636.0 | 636.0 · 636.0 · 635.1 | 1.44× | 1.62× | 40,177 | 1.98× | 1.22× | 5.47 s | 5.52 · 5.47 · 5.44 | 6.571 ms | differs from STRICT from byte 130 |
-| 528 | STRICT | 593.5 | 596.5 · 592.0 · 593.5 | 1.39× | 1.54× | 44,026 | 1.84× | 0.86× | 5.58 s | 5.49 · 5.58 · 5.58 | 11.993 ms | same text every run; repeats after the answer ends† |
-| 528 | level 1 | 604.8 | 604.1 · 604.8 · 604.9 | 1.42× | 1.56× | 58,035 | 2.43× | 1.13× | 5.63 s | 5.44 · 5.63 · 5.63 | 9.098 ms | differs from STRICT from byte 287; after the answer ends, a span repeats 6 or more times back to back† |
-| 528 | level 6 | 605.4 | 604.5 · 605.4 · 605.4 | 1.42× | 1.57× | 52,943 | 2.21× | 1.03× | 5.59 s | 5.57 · 5.59 · 5.66 | 9.973 ms | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
-| 528 | level 9 | 605.3 | 605.1 · 605.8 · 605.3 | 1.42× | 1.57× | 47,623 | 1.99× | 0.93× | 5.53 s | 5.53 · 5.55 · 5.53 | 11.087 ms | differs from STRICT from byte 130 |
-| 528 | level 10 | 605.4 | 605.1 · 605.4 · 605.5 | 1.42× | 1.57× | 48,893 | 2.04× | 0.95× | 5.56 s | 5.43 · 5.62 · 5.56 | 10.799 ms | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
+| 264 | STRICT | 624.1 | 625.1 · 624.1 · 623.7 | 1.41× | 1.59× | 40,659 | 2.01× | 1.24× | 5.91 s | 5.91 · 6.02 · 5.85 | 6.493 ms | same text every run; repeats after the answer ends† |
+| 264 | level 1 | 634.0 | 633.1 · 634.2 · 634.0 | 1.43× | 1.62× | 47,009 | 2.32× | 1.43× | 5.83 s | 5.70 · 5.86 · 5.83 | 5.616 ms | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
+| 264 | level 6 (interim) | 633.6 | 633.6 · 634.1 · 633.4 | 1.43× | 1.62× | 43,564 | 2.15× | 1.33× | 5.84 s | 5.84 · 5.75 · 5.91 | 6.060 ms | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
+| 264 | level 9 (interim) | 633.9 | 635.5 · 633.3 · 633.9 | 1.43× | 1.62× | 40,804 | 2.01× | 1.24× | 5.87 s | 5.87 · 5.76 · 5.88 | 6.470 ms | differs from STRICT from byte 130 |
+| 264 | level 10 (interim) | 634.5 | 635.8 · 634.4 · 634.5 | 1.43× | 1.62× | 41,998 | 2.07× | 1.28× | 5.80 s | 5.91 · 5.80 · 5.77 | 6.286 ms | differs from STRICT from byte 130 |
+| 528 | STRICT | 591.4 | 591.4 · 593.2 · 591.0 | 1.38× | 1.53× | 48,503 | 2.03× | 0.95× | 5.86 s | 5.86 · 5.78 · 5.97 | 10.886 ms | same text every run; repeats after the answer ends† |
+| 528 | level 1 | 603.8 | 603.8 · 603.9 · 603.8 | 1.41× | 1.56× | 60,998 | 2.55× | 1.19× | 5.78 s | 5.78 · 5.88 · 5.76 | 8.656 ms | differs from STRICT from byte 287; after the answer ends, a span repeats 6 or more times back to back† |
+| 528 | level 6 (interim) | 604.2 | 606.3 · 602.8 · 604.2 | 1.41× | 1.56× | 56,817 | 2.37× | 1.11× | 5.78 s | 5.84 · 5.78 · 5.72 | 9.293 ms | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
+| 528 | level 9 (interim) | 603.5 | 606.4 · 603.0 · 603.5 | 1.41× | 1.56× | 54,054 | 2.26× | 1.06× | 5.80 s | 5.80 · 5.75 · 5.81 | 9.768 ms | differs from STRICT from byte 130 |
+| 528 | level 10 (interim) | 603.1 | 604.8 · 603.1 · 603.0 | 1.41× | 1.56× | 55,879 | 2.34× | 1.09× | 5.90 s | 5.90 · 6.06 · 5.88 | 9.449 ms | differs from STRICT from byte 130; after the answer ends, a span repeats 6 or more times back to back† |
+
+Levels 6, 9 and 10 are interim rows: their prompt attention is changing again, so their prompt
+figures will be timed again once it lands. STRICT and level 1 are final for this build.
 
 The rivals: 264 tokens, decode llama.cpp 442.9 and vLLM 391.4 tok/s, prompt llama.cpp 20,264 and vLLM 32,825 tok/s; 528 tokens, decode llama.cpp 427.4 and vLLM 386.6 tok/s, prompt llama.cpp 23,925 and vLLM 51,231 tok/s.
 
-**On the 0.6B, lemur's decode leads at STRICT: 626.9 tok/s after 264 tokens, 1.42× llama.cpp and 1.60× vLLM; 593.5 tok/s after 528 tokens, 1.39× llama.cpp and 1.54× vLLM. The warp levels add at most 2.0% to that on this model.**
+**On the 0.6B, lemur's decode leads at STRICT: 624.1 tok/s after 264 tokens, 1.41× llama.cpp and 1.59× vLLM; 591.4 tok/s after 528 tokens, 1.38× llama.cpp and 1.53× vLLM. The warp levels add at most 2.2% to that on this model.**
 
-**From launch, every warp level now reaches its first token as soon as STRICT does: 5.47 to 5.63 s at the warp levels and 5.58 to 5.59 s at STRICT.** At `f62fa45`, where warp compiled its kernels a second time, the warp levels took 10.37 to 10.51 s and STRICT 5.55 to 5.58 s, on the same machine and prompts.
+**From launch, every warp level now reaches its first token as soon as STRICT does: 5.78 to 5.90 s at the warp levels and 5.86 to 5.91 s at STRICT.** At `f62fa45`, where warp compiled its kernels a second time, the warp levels took 10.37 to 10.51 s and STRICT 5.55 to 5.58 s, on the same machine and prompts.
 
-**Reading the prompt, lemur leads llama.cpp at every level and length. After 264 tokens it also leads vLLM at every level: 33,799 tok/s at STRICT, 1.03× vLLM's 32,825. After 528 tokens vLLM W8A8 reads faster than lemur at STRICT, level 9 and level 10: vLLM reads 51,231 tok/s, and lemur 44,026 at STRICT (0.86× its pace), 47,623 at level 9 (0.93× its pace) and 48,893 at level 10 (0.95× its pace). That is a loss, not noise.** Level 1 (1.13×) and level 6 (1.03×) read it faster than vLLM.
+**Reading the prompt, lemur leads llama.cpp at every level and length. After 264 tokens it also leads vLLM at every level: 40,659 tok/s at STRICT, 1.24× vLLM's 32,825. After 528 tokens lemur is behind vLLM W8A8 at STRICT, by 5%: 48,503 tok/s against vLLM's 51,231 (0.95× its pace).** Level 1 (1.19×) reads it faster than vLLM, and so, in the interim rows, do levels 6 (1.11×), 9 (1.06×) and 10 (1.09×).
 
 † Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
 

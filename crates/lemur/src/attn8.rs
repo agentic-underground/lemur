@@ -33,11 +33,29 @@ pub fn turn(head: &mut [f32]) {
     }
 }
 
+/// A pointer tasks write through, each to its own part.
+struct Out<T>(*mut T);
+// SAFETY: every task that holds one writes only its own part of the buffer, which outlives the dispatch.
+unsafe impl<T> Sync for Out<T> {}
+
+/// Heads a task turns: enough that a task is worth dispatching.
+const TURN_HEADS: usize = 16;
+
 /// A chunk's query heads of `hd` for level 3's scores: each turned (`turn`), then rounded to one
-/// scale a head (`TokQ8`), its heads shared out over `team` (the rayon pool without one).
+/// scale a head (`TokQ8`), all shared out over `team` (the rayon pool without one): the prompt's own
+/// team, whose workers spin between its regions, so work handed to the rayon pool instead fought them
+/// for the cores. Each head turns alone, so the bytes are the same however the heads are shared out.
 pub fn queries(q: &[f32], hd: usize, team: Option<&crate::threads::Team>) -> TokQ8 {
     let mut t = q.to_vec();
-    t.chunks_exact_mut(hd).for_each(turn);
+    let heads = t.len() / hd;
+    let out = Out(t.as_mut_ptr());
+    crate::qwen3::run_on(team, heads.div_ceil(TURN_HEADS), &|g| {
+        let out = &out;
+        let (h0, h1) = (g * TURN_HEADS, ((g + 1) * TURN_HEADS).min(heads));
+        // SAFETY: heads h0..h1 are this task's alone, inside `t`.
+        let part = unsafe { std::slice::from_raw_parts_mut(out.0.add(h0 * hd), (h1 - h0) * hd) };
+        part.chunks_exact_mut(hd).for_each(turn);
+    });
     TokQ8::of_on(&t, hd, team)
 }
 
@@ -58,24 +76,53 @@ impl KeysQ8 {
     /// `p / LANES * kvd * LANES + e * LANES + p % LANES`), its first `total` positions. `hd` a
     /// multiple of 4. Positions past `total` in the last block are zero, at scale 0.
     pub fn of(kf: &[f32], total: usize, hd: usize, nkv: usize) -> KeysQ8 {
-        use rayon::prelude::*;
+        KeysQ8::of_on(kf, total, hd, nkv, None)
+    }
+
+    /// `of`, shared out over `team` (the rayon pool without one), as `queries` is and for its reason.
+    /// Each dimension's centre is its own sum in order and each position rounds alone, so the bytes
+    /// are the same however the work is shared out.
+    pub fn of_on(kf: &[f32], total: usize, hd: usize, nkv: usize, team: Option<&crate::threads::Team>) -> KeysQ8 {
         let kvd = hd * nkv;
         let blocks = total.div_ceil(LANES);
         assert!(hd % 4 == 0 && kf.len() >= blocks * kvd * LANES);
         let at = |p: usize, e: usize| kf[p / LANES * kvd * LANES + e * LANES + p % LANES];
         // Each head's centre: the mean over the positions of each dimension, summed in order.
-        let centre: Vec<f32> = (0..kvd).map(|e| (0..total).fold(0f32, |s, p| s + at(p, e)) / total.max(1) as f32).collect();
+        const DIMS: usize = 32;
+        let mut centre = vec![0f32; kvd];
+        let cout = Out(centre.as_mut_ptr());
+        crate::qwen3::run_on(team, kvd.div_ceil(DIMS), &|g| {
+            let cout = &cout;
+            for e in g * DIMS..((g + 1) * DIMS).min(kvd) {
+                // SAFETY: dimension e is this task's alone, inside `centre`.
+                unsafe { *cout.0.add(e) = (0..total).fold(0f32, |s, p| s + at(p, e)) / total.max(1) as f32 };
+            }
+        });
         let mut data = vec![0i8; blocks * kvd * LANES];
         let mut scale = vec![0f32; blocks * nkv * LANES];
         let mut neg_sums = vec![0i32; blocks * nkv * LANES];
-        data.par_chunks_mut(hd * LANES).zip(scale.par_chunks_mut(LANES)).zip(neg_sums.par_chunks_mut(LANES)).enumerate().for_each(|(bh, ((out, sc), ns))| {
+        let (dout, sout, nout) = (Out(data.as_mut_ptr()), Out(scale.as_mut_ptr()), Out(neg_sums.as_mut_ptr()));
+        crate::qwen3::run_on(team, blocks * nkv, &|bh| {
+            let (dout, sout, nout) = (&dout, &sout, &nout);
+            // SAFETY: block-head bh's bytes, scales and sums are this task's alone, inside the three.
+            let (out, sc, ns) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(dout.0.add(bh * hd * LANES), hd * LANES),
+                    std::slice::from_raw_parts_mut(sout.0.add(bh * LANES), LANES),
+                    std::slice::from_raw_parts_mut(nout.0.add(bh * LANES), LANES),
+                )
+            };
             let (blk, kvh) = (bh / nkv, bh % nkv);
+            // One position's centred head, kept from position to position.
+            let mut v = vec![0f32; hd];
             for lane in 0..LANES {
                 let p = blk * LANES + lane;
                 if p >= total {
                     continue;
                 }
-                let mut v: Vec<f32> = (0..hd).map(|d| at(p, kvh * hd + d) - centre[kvh * hd + d]).collect();
+                for (d, x) in v.iter_mut().enumerate() {
+                    *x = at(p, kvh * hd + d) - centre[kvh * hd + d];
+                }
                 turn(&mut v);
                 let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
                 let s = amax / 127.0;
@@ -419,6 +466,24 @@ mod tests {
         }
         let q = (0..rows * hd).map(|_| (rnd() % 2001) as f32 * 1e-3 - 1.0).collect();
         (kf, q)
+    }
+
+    /// The prompt shares the keys and queries out over its team: the same bytes and scales as the
+    /// rayon pool's, a part-filled last block and a part-filled last task of heads included.
+    #[test]
+    fn a_team_rounds_the_same_keys_and_queries_as_the_pool() {
+        let mut rnd = xorshift(0x0015_7ea3_0000_5eed);
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        // A part-filled last block, and heads not a whole number of turning tasks.
+        let (total, hd, nkv, rows) = (37usize, 128usize, 2usize, 19usize);
+        let (kf, q) = case(&mut rnd, total, hd, nkv, rows);
+        let (a, b) = (KeysQ8::of(&kf, total, hd, nkv), KeysQ8::of_on(&kf, total, hd, nkv, Some(&team)));
+        assert_eq!(a.data, b.data);
+        assert_eq!(a.scale.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.scale.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.neg_sums, b.neg_sums);
+        let (qa, qb) = (queries(&q, hd, None), queries(&q, hd, Some(&team)));
+        assert_eq!(qa.u, qb.u);
+        assert_eq!(qa.d.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), qb.d.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
     }
 
     /// Each score is the exact integer dot of the query's bytes with the centred key's, scaled once:

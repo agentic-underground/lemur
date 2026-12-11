@@ -21,8 +21,8 @@ CPU = "Core i9-13900F, CPU only"
 # One row: (title, lemur commit line, higher_is_better, [(runtime, value, label)]).
 # runtime is lemur, warp, llama, vllm or ov. label is drawn after the number; "" for none.
 DECODE = [
-    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur 3cfb256", True,
-     [("lemur", 593.5, "STRICT (default)"), ("warp", 605.3, "WARP L9 (beta, opt-in)"),
+    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur 6eaf6ea", True,
+     [("lemur", 591.4, "STRICT (default)"), ("warp", 603.8, "WARP L1 (beta, opt-in)"),
       ("llama", 427.4, ""), ("vllm", 386.6, "")]),
     (f"Qwen3-0.6B · {CPU} · after 264 tokens", "lemur f62fa45", True,
      [("lemur", 71.2, "STRICT (default)"), ("warp", 67.6, "WARP L1 (beta, opt-in)"),
@@ -39,11 +39,11 @@ DECODE = [
      [("lemur", 50.9, "STRICT (default)"), ("llama", 26.7, "")]),
 ]
 PROMPT = [
-    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 3cfb256", True,
-     [("lemur", 33799, "STRICT (default)"), ("warp", 48026, "WARP L1 (beta, opt-in)"), ("llama", 20264, ""),
+    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 6eaf6ea", True,
+     [("lemur", 40659, "STRICT (default)"), ("warp", 47009, "WARP L1 (beta, opt-in)"), ("llama", 20264, ""),
       ("vllm", 32825, "")]),
-    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 3cfb256", True,
-     [("lemur", 44026, "STRICT (default)"), ("warp", 58035, "WARP L1 (beta, opt-in)"), ("llama", 23925, ""),
+    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 6eaf6ea", True,
+     [("lemur", 48503, "STRICT (default)"), ("warp", 60998, "WARP L1 (beta, opt-in)"), ("llama", 23925, ""),
       ("vllm", 51231, "")]),
     (f"Qwen3-0.6B · {CPU} · 264 tokens", "lemur 2dde7b5", True,
      [("lemur", 1811, ""), ("llama", 851, ""), ("ov", 1517, "")]),
@@ -99,6 +99,10 @@ def verdict(bars, higher):
     best = max(rivals) if higher else min(rivals)
     ahead = lemur > best[0] if higher else lemur < best[0]
     r = ratio(lemur, best[0])
+    if not ahead and float(r) < 1.10:
+        # A near-tie reads as the share lemur is short by, not as a multiple.
+        short = 1 - (lemur / best[0] if higher else best[0] / lemur)
+        return f"lemur behind by {round(short * 100)}%", ahead, best
     return (f"lemur {r}× ahead" if ahead else f"lemur behind by {r}×"), ahead, best
 
 

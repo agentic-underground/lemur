@@ -795,22 +795,29 @@ impl Qwen3 {
         self.pack_for_cpu_at_warp(file, teal, cpu_warp_level(), packed)
     }
 
-    /// `pack_for_cpu_releasing` at --warp level `warp` rather than the process's.
+    /// `pack_for_cpu_releasing` at --warp level `warp` rather than the process's. G18's head sketch
+    /// is held (`warp_g18`): made only where LEMUR_WARP_G18=1 asks for it.
     pub fn pack_for_cpu_at_warp(&self, file: &[u8], teal: Option<crate::teal::Teal>, warp: u8, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
-        // The 25% thresholds from level 7, the 40% from level 9 (`Teal::index_for`).
-        let teal = teal.and_then(|t| t.index_for(warp).map(|i| (t, i)));
-        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), warp >= 2, teal, packed)
+        self.pack_for_cpu_at_warp_g18(file, teal, warp, warp_g18(|k| std::env::var(k).ok()), packed)
     }
 
-    /// `pack_for_cpu_within` with --warp level 2's rows (G10) as well, whatever the process's level.
+    /// `pack_for_cpu_at_warp`, with G18's head sketch beside G10's rows where `g18`.
+    pub fn pack_for_cpu_at_warp_g18(&self, file: &[u8], teal: Option<crate::teal::Teal>, warp: u8, g18: bool, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+        // The 25% thresholds from level 7, the 40% from level 9 (`Teal::index_for`).
+        let teal = teal.and_then(|t| t.index_for(warp).map(|i| (t, i)));
+        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), warp >= 2, g18, teal, packed)
+    }
+
+    /// `pack_for_cpu_within` with --warp level 2's rows (G10) and G18's head sketch as well, whatever
+    /// the process's level.
     pub fn pack_for_cpu_with_rows(&self, file: &[u8], limit: usize) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, limit, quant::Packed8::available(), true, None, &mut |_, _| {})
+        self.pack_where_releasing(file, limit, quant::Packed8::available(), true, true, None, &mut |_, _| {})
     }
 
     /// `pack_for_cpu_within` with TEAL (G24) at `teal`'s level `level` (0: 25%), whatever the
     /// process's level, and without G10's rows.
     pub fn pack_for_cpu_with_teal(&self, file: &[u8], limit: usize, teal: crate::teal::Teal, level: usize) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, limit, quant::Packed8::available(), false, Some((teal, level)), &mut |_, _| {})
+        self.pack_where_releasing(file, limit, quant::Packed8::available(), false, false, Some((teal, level)), &mut |_, _| {})
     }
 
     /// `pack_for_cpu`, packing nothing where the packing would hold more than `limit` bytes.
@@ -820,7 +827,7 @@ impl Qwen3 {
 
     /// `pack_for_cpu_within` on a CPU with AVX-VNNI or without it, as `vnni` says.
     fn pack_where(&self, file: &[u8], limit: usize, vnni: bool) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, limit, vnni, false, None, &mut |_, _| {})
+        self.pack_where_releasing(file, limit, vnni, false, false, None, &mut |_, _| {})
     }
 
     /// What `pack_where_releasing` would make within `limit`, decided without making it: the
@@ -858,8 +865,10 @@ impl Qwen3 {
     /// `packed` lets its pages go; none where every matrix's rows do not come in eights, or where
     /// the packing and the rows together would pass `limit` (the prompt then takes the packing).
     /// With `teal` (G24, --warp level 7), each matrix a column at a time as well, for decode's
-    /// sparsified inputs; none where that would take the packing past `limit`.
-    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, rows: bool, teal: Option<(crate::teal::Teal, usize)>, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+    /// sparsified inputs; none where that would take the packing past `limit`. With `g18` as well as
+    /// the rows, the head's 4-bit sketch (G18).
+    #[allow(clippy::too_many_arguments)]
+    fn pack_where_releasing(&self, file: &[u8], limit: usize, vnni: bool, rows: bool, g18: bool, teal: Option<(crate::teal::Teal, usize)>, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
         let (mats, packs, rows_fit) = self.packing_plan(limit, vnni);
         if !packs {
             return None;
@@ -881,9 +890,9 @@ impl Qwen3 {
             packed(m.offset, m.bytes());
         }
         let ranges = mats.iter().map(|m| (m.offset, m.bytes())).collect();
-        // G18 rides with G10's rows: level 2, and the head is never among the packed matrices, so
+        // G18 rides with G10's rows when asked for: the head is never among the packed matrices, so
         // its rows stay in the file for the exact rescoring.
-        let sketch = if rows { crate::head_sketch::HeadSketch::of(file, self.lm_head) } else { None };
+        let sketch = if rows && g18 { crate::head_sketch::HeadSketch::of(file, self.lm_head) } else { None };
         let teal = teal.map(|(teal, level)| TealPacks { teal, level, cols, zeroed: 0.into(), seen: 0.into() });
         Some(CpuPacks { by_offset, rows: by_rows, sketch, teal, ranges })
     }
@@ -919,20 +928,26 @@ impl Qwen3 {
         // Equal chunks of at most `chunk`: 535 tokens read as 268 + 267, not 512 and a 23-token tail
         // below GEMM_MIN that runs decode's per-row sums.
         let parts = tokens.len().div_ceil(chunk.max(1));
-        for part in tokens.chunks(tokens.len().div_ceil(parts)) {
-            // A tied head on the card holds the embeddings: send the ids, not the rows.
-            next = if self.head_is_q8_embed() {
-                gpu.prefill(crate::gpu::PromptRows::Tokens(part), s.pos, part.len(), self, file)?
-            } else {
-                let mut xs = vec![0.0f32; part.len() * d];
-                for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
-                    quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
-                }
-                gpu.prefill(crate::gpu::PromptRows::Embeds(&xs), s.pos, part.len(), self, file)?
-            };
-            s.pos += part.len();
-        }
-        Ok(next)
+        // The chunks are one prompt, read in order: the card carries what each leaves for the next.
+        gpu.prompt_open();
+        let read = (|| -> Result<(), String> {
+            for part in tokens.chunks(tokens.len().div_ceil(parts)) {
+                // A tied head on the card holds the embeddings: send the ids, not the rows.
+                next = if self.head_is_q8_embed() {
+                    gpu.prefill(crate::gpu::PromptRows::Tokens(part), s.pos, part.len(), self, file)?
+                } else {
+                    let mut xs = vec![0.0f32; part.len() * d];
+                    for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
+                        quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
+                    }
+                    gpu.prefill(crate::gpu::PromptRows::Embeds(&xs), s.pos, part.len(), self, file)?
+                };
+                s.pos += part.len();
+            }
+            Ok(())
+        })();
+        gpu.prompt_close();
+        read.map(|_| next)
     }
 
     /// Greedy tokens after `history`, starting with `next`, handed to `take` one at a time until it
@@ -1892,7 +1907,7 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     let scs = Shared(sc.as_mut_ptr());
     let k = ScoreArgs { kf, kvd, hd, grp, scale };
     // Level 3: the chunk's keys and queries rounded once, for every score task.
-    let int8 = int8.then(|| (crate::attn8::KeysQ8::of(kf, total, hd, nkv), crate::attn8::queries(&q[..b * qd], hd, team)));
+    let int8 = int8.then(|| (crate::attn8::KeysQ8::of_on(kf, total, hd, nkv, team), crate::attn8::queries(&q[..b * qd], hd, team)));
     // Level 9: the chunk's values rounded once, for every sum task.
     let vals = pv8.then(|| crate::attn8::ValsQ8::of(&vf, total, hd));
     // Queries qa..qb's scores for key/value head kvh's heads at span `span`, into their rows.
@@ -2578,7 +2593,7 @@ fn prep_and_put_chunk<E: KvElem>(q: &mut [f32], k: &mut [f32], v: &[f32], qn: &[
 }
 
 /// Tasks `0..tasks` on the team, or on the pool when there is none.
-fn run_on(team: Option<&Team>, tasks: usize, f: &(dyn Fn(usize) + Sync)) {
+pub(crate) fn run_on(team: Option<&Team>, tasks: usize, f: &(dyn Fn(usize) + Sync)) {
     match team {
         Some(team) => team.run(tasks, f),
         None => (0..tasks).into_par_iter().for_each(f),
@@ -2616,6 +2631,13 @@ pub(crate) fn set_cpu_warp(level: u8) {
 /// --warp's CPU side, the level `set_cpu_warp` gave it (see `CPU_WARP`).
 pub(crate) fn cpu_warp_level() -> u8 {
     CPU_WARP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether CPU decode at --warp level 2 or more picks its tokens through G18's head sketch: held,
+/// so only where `env` gives LEMUR_WARP_G18=1. On the server CPU the sketch's sweep over every head
+/// row cost the 0.6B's decode 45.5 tok/s against 63.1 without it, the same tokens either way.
+pub(crate) fn warp_g18(env: impl Fn(&str) -> Option<String>) -> bool {
+    env("LEMUR_WARP_G18").is_some_and(|v| v == "1")
 }
 
 /// Softmax for --warp level 6 (G15 W-L6a): the row maximum taken on the f32 scores (level 3's carry
@@ -3332,6 +3354,23 @@ pub(crate) mod tests {
         let mut logits = Vec::new();
         net.next_token_logits(&file, None, &mut b, tb, Some(&packs), Some(&mut logits)).unwrap();
         assert_eq!((logits.len(), sk.stats().0), (net.cfg.vocab, 24), "logits asked for: the whole head, not the sketch");
+    }
+
+    /// G18 is held on the CPU: a level-2 run's packing holds G10's rows but no head sketch, so decode
+    /// reads the full head (the sketch's scalar sweep cost the 0.6B 28% of its CPU decode); asked for
+    /// (LEMUR_WARP_G18=1), the packing holds it again.
+    #[test]
+    fn a_warp_two_run_holds_the_head_sketch_unless_asked_for() {
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the packing");
+        }
+        let mut rnd = xorshift(0x9e18_0002_401d_0ff0);
+        let (net, file) = tiny_qwen3(&mut rnd, &[false, false]);
+        let held = net.pack_for_cpu_at_warp_g18(&file, None, 2, false, &mut |_, _| {}).expect("a dense model packs");
+        assert!(held.has_rows() && held.sketch().is_none(), "level 2 keeps G10's rows and holds G18");
+        let asked = net.pack_for_cpu_at_warp_g18(&file, None, 2, true, &mut |_, _| {}).expect("a dense model packs");
+        assert!(asked.has_rows() && asked.sketch().is_some(), "asked for, G18 is back");
+        assert!(!warp_g18(|_| None) && warp_g18(|k| (k == "LEMUR_WARP_G18").then(|| "1".into())) && !warp_g18(|_| Some("0".into())));
     }
 
     /// --warp level 2 (G10): with rows in the packing, a prompt chunk's every packed matrix is G10's
