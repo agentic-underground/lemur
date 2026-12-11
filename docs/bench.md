@@ -591,7 +591,7 @@ from launch and from ready*. A ratio above 1 means lemur is ahead.
 | 1008 | level 9 | 132.7 | 133.2 · 132.7 · 132.6 | 4.48× | 1.91 s | 1.88 · 1.93 · 1.91 | 1.55× | 11,660 MiB | differs from STRICT from the first byte |
 | 1008 | level 10, 4-bit experts on (see below) | 69.6 | 69.5 · 69.6 · 69.7 | 2.35× | 11.52 s | 11.51 · 11.52 · 11.55 | 0.26× | 11,788 MiB | differs from STRICT from the first byte |
 | 3840 | STRICT | 31.9 | 31.9 · 31.9 · 31.7 | 1.09× | 5.62 s | 5.62 · 5.71 · 5.54 | 1.42× | 10,436 MiB | same text every run |
-| 3840 | level 1 | 56.8† | 57.0 · 56.8 · 55.5 | not comparable† | 4.54 s | 4.54 · 4.70 · 4.46 | 1.76× | 11,300 MiB | differs from STRICT from byte 45; a span repeats 6 or more times back to back |
+| 3840 | level 1 | 56.8† | 57.0 · 56.8 · 55.5 | not comparable† | 4.54 s | 4.54 · 4.70 · 4.46 | 1.76× | 11,300 MiB | differs from STRICT from byte 45; after the answer ends, a span repeats 6 or more times back to back† |
 | 3840 | level 6 | 95.2 | 95.3 · 95.2 · 94.8 | 3.24× | 2.79 s | 2.78 · 2.81 · 2.79 | 2.88× | 13,836 MiB | differs from STRICT from the first byte |
 | 3840 | level 9 | 123.3 | 123.3 · 123.5 · 123.3 | 4.19× | 2.85 s | 2.85 · 2.85 · 2.88 | 2.81× | 11,596 MiB | differs from STRICT from the first byte |
 | 3840 | level 10, 4-bit experts on (see below) | 66.9 | 67.0 · 66.9 · 66.7 | 2.28× | 12.65 s | 12.70 · 12.64 · 12.65 | 0.63× | 12,204 MiB | differs from STRICT from byte 153 |
@@ -600,7 +600,7 @@ llama.cpp's figures: 240 tokens, decode 29.8 tok/s and from ready 1.55 s; 1008 t
 
 **After a 240-token prompt, lemur decodes 1.46× llama.cpp at STRICT, 4.06× at level 6 and 5.14× at level 9; after 1008 tokens, 1.16×, 3.44× and 4.48×; after 3840, 1.09×, 3.24× and 4.19×. From ready, lemur is behind at 240 tokens at every level, from 0.66× at STRICT to 0.96× at level 9, and ahead at 1008 and 3840 at STRICT and levels 1, 6 and 9, 1.01× to 2.88×. Level 10 with its 4-bit experts on is behind at every length.**
 
-† Level 1 at 3840 tokens: every run answers and ends its turn; generation is forced on past the end of text, and the model then copies the prompt's filler. Decode over those copied tokens ran faster than STRICT's, so this row's decode is not comparable to STRICT's or llama.cpp's. Its time from ready is unaffected.
+† Level 1 at 3840 tokens: every run answers the question and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), and from there the model copies the prompt's filler. The repeated span is in that copied tail, not in the answer. Decode over those copied tokens ran faster than STRICT's, so this row's decode is not comparable to STRICT's or llama.cpp's. Its time from ready is unaffected.
 
 Level 10 at this commit ran with its 4-bit experts on, and its time from ready is 10.55 s at 240, 11.52 s at 1008, 12.65 s at 3840 tokens. A fix that holds the 4-bit experts off unless asked is landing; this table shows level 10 re-timed once it is in.
 
