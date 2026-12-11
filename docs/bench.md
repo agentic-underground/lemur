@@ -1066,6 +1066,31 @@ let's try to figure out what". **No other build was run at this length**, so the
 time and no reference text to compare it with. The run shows that the fact was found, not that the
 text matches an earlier build's. The bit test above does not reach this length.
 
+## A 65k document at WARP level 1, beta, against llama.cpp — Qwen3-30B-A3B on one RTX 3090 (24 GB), 2026-12-12
+
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, lemur at `a9fb321`, a branch build
+whose every change is on main. The document is the one above, 65,486 tokens with the fact in its
+first sentence, read with YaRN (factor 4 over 32,768) by both runtimes; each writes 16 tokens.
+llama.cpp is its server at build `aa16847`, with the same YaRN settings and its own placement,
+which keeps some expert tensors on the CPU. lemur asked for 21 GiB of experts on the card: 15,845
+MiB of them fitted beside the 65k cache at STRICT and 14,974 MiB at level 1, and the rest ran on
+the CPU. **One run each, and the placements differ.** lemur's clock runs from the model being
+ready to the first token; llama.cpp's is its server's time for the whole 16-token answer.
+
+| runtime | first token | 16 tokens done | decode tok/s | text |
+|---|---|---|---|---|
+| lemur STRICT (default) | 167.3 s | about 168.2 s | 17.8 | " 48213.", then "Okay, let's see. The user provided" |
+| lemur WARP level 1 (beta, opt-in) | **52.8 s** | **about 53.6 s** | 17.8 | the same, byte for byte |
+| llama.cpp server | — | 130.8 s | — | " 48213.", then "Okay, let's try to figure out what" |
+
+"16 tokens done" for lemur is its first token plus 15 tokens at its decode rate. **Level 1
+finished its 16 tokens about 2.4× sooner than llama.cpp's server; STRICT is still behind it here,
+about 1.29× later.** Level 1's prompt attention runs on the card's tensor cores, and that is where
+the time goes: its first token comes 3.2× sooner than STRICT's. On this document level 1's text is
+byte-identical to STRICT's; that is not guaranteed in general, since level 1 is a lossy level. Both
+runtimes find the fact; where their texts part, at the 12th token, the two choices are a near-tie
+in llama.cpp's own scores (see [status](status.md)). Level 1 is `--warp-speed=1`.
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at
