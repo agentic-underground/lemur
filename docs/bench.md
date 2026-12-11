@@ -1149,8 +1149,26 @@ arithmetic on the 65,486-token document above gives exactly 65,486.
 **Both found the fact and wrote the same text, byte for byte:** " 48213", then "Okay, let's try to
 figure out what". Level 1 reaches the first token 3.7× sooner. Decode is slow at this length because
 the attention cache takes most of the card: only about 10 GiB of the 21 GiB of experts asked for
-fitted beside it, so more than half of decode's expert choices ran on the CPU. No other runtime was
-run at this length yet.
+fitted beside it, so more than half of decode's expert choices ran on the CPU.
+
+**llama.cpp on the same document.** llama.cpp at build `aa16847`, offline, with `-ngl 999
+--n-cpu-moe 34`, YaRN factor 4 over 32,768 and `-c 122880`, on the same card; one run. It counted
+the prompt at 121,700 tokens, which confirms lemur's derived count. It found the fact, and its 16
+tokens equal lemur's at STRICT and at level 1. It read the prompt in 270.5 s (449.9 tok/s) and
+decoded at 19.5 tok/s, 271.2 s for the whole answer by its own timing. On the same basis lemur's 16
+tokens took about 137.1 s at level 1 (the first token plus 15 at 10.2 tok/s) and about 504.1 s at
+STRICT.
+
+| runtime | 16 tokens done | against llama.cpp | decode tok/s |
+|---|---|---|---|
+| lemur WARP level 1 (beta, opt-in) | **about 137.1 s** | 2.0× sooner | 10.2 |
+| llama.cpp | 271.2 s | — | **19.5** |
+| lemur STRICT (default) | about 504.1 s | 1.9× later | 10.3 |
+
+**Level 1 finishes about 2.0× sooner than llama.cpp; STRICT is still behind it, and llama.cpp
+decodes 1.9× faster at this length.** The placements differ: lemur asked for 21 GiB of experts and
+fitted about 10 GiB beside its attention cache, while llama.cpp kept the experts of 34 layers on the
+CPU. One run each; level 1 is in beta, and its text is not guaranteed to equal STRICT's in general.
 
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
