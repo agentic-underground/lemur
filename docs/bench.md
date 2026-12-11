@@ -624,7 +624,7 @@ The warp ladder timed on the small model. Qwen3-0.6B Q8_0 in a container on one 
 the server, with the model's `.warp` and placement files beside it. The prompt is the RULER
 needle-in-a-haystack document; each run generates 256 tokens with the end of text ignored, and the
 needle was found in every run. Medians of 3, one process per run, a warm-up run excluded, all runs
-listed. **The warp rows are beta**, and each warp level's text differs from STRICT's, as the text
+listed. **The warp rows are beta; the sense rail passes level 6 at `f62fa45` (agreement 99.09%, perplexity +1.29%, exact 40/40, needles 10/10, 0 of 65 answers looping) and level 9 at `99b0737` (agreement 99.03%, perplexity +0.41% ± 0.24%, exact 40/40, needles 10/10, 0 of 65 answers looping, with 4 forks excused where STRICT loops on the same branch)**, and each warp level's text differs from STRICT's, as the text
 column says.
 
 lemur was timed alone. The llama.cpp `aa16847` and vLLM 0.25.1 (W8A8) figures are the ones already on
@@ -655,7 +655,7 @@ Decode of the rivals: 264 tokens, llama.cpp 442.9 tok/s and vLLM 391.4 tok/s; 52
 The same model and prompt as the card section above, in a container on the server's CPU only, with
 the model's `.warp` and placement files beside it. Each run generates 256 tokens with the end of
 text ignored, and the needle was found in every run. Medians of 3, one process per run, a warm-up
-run excluded, all runs listed. **The warp rows are beta.**
+run excluded, all runs listed. **The warp rows are beta; the sense rail passes level 3 on the CPU at `99b0737` (perplexity +0.21%, 0 of 65 answers looping).**
 
 lemur was timed alone. The llama.cpp `aa16847` and OpenVINO 2026.5 (INT8) figures are the ones already
 on this board, not re-run. A ratio above 1 means lemur is faster.
