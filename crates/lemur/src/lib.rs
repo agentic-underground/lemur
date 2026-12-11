@@ -532,10 +532,26 @@ impl Model {
         self.experts_q4h_on = on;
     }
 
-    /// Whether every prompt on the card attends in int8 at warp level 3 and up, not only where int8
-    /// was measured to beat f16 (`gpu::int8_prompt_attn`): for timing the two. True when a card took it.
+    /// Whether every prompt attends in int8 at warp level 3 and up: on the card, not only where int8
+    /// was measured to beat f16 (`gpu::int8_prompt_attn`); on the CPU at all, where its int8 scores
+    /// are otherwise held (`qwen3::cpu_int8_attn`). For timing the two. True when a card took it, or
+    /// where the CPU reads the whole prompt at level 3.
     pub fn set_warp_int8_attn(&mut self, on: bool) -> bool {
-        self.gpu.as_mut().map(|g| g.set_int8_prompt_attn(on)).is_some()
+        qwen3::set_cpu_int8_attn(on);
+        let card = self.gpu.as_mut().map(|g| g.set_int8_prompt_attn(on)).is_some();
+        card || self.cpu_prompt_at_three()
+    }
+
+    /// Whether the CPU prompt's int8 attention scores are held at the level in force: what the run
+    /// names beside the level, which stays the one asked for (`warp_level`).
+    pub fn warp_cpu_int8_held(&self) -> bool {
+        self.cpu_prompt_at_three() && !qwen3::cpu_int8_attn()
+    }
+
+    /// Whether the CPU reads the whole prompt at warp level 3 or more with AVX-VNNI for int8 scores:
+    /// `warp_level`'s CPU side at 3.
+    fn cpu_prompt_at_three(&self) -> bool {
+        self.gpu.is_none() && self.ssd_ranges.is_empty() && qwen3::cpu_warp_level() >= 3 && quant::Packed8::available()
     }
 
     /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
@@ -763,7 +779,8 @@ impl Model {
 
     /// The warp level in force, on the card and on the experts the CPU runs alike: 0 for the exact
     /// default, and when `warp` did not take here. The card's level, or where the CPU reads the
-    /// whole prompt: 3 where it has AVX-VNNI for int8 attention scores (G15, the CPU at level 3), 2
+    /// whole prompt: 3 where it has AVX-VNNI for int8 attention scores (G15, the CPU at level 3; the
+    /// level asked for even while the CPU prompt holds those scores, `qwen3::cpu_int8_attn`), 2
     /// where `pack_for_cpu` will make G10's rows (a dense model the CPU packs, the CPU at level 2),
     /// 1 for the warp softmax; whichever is higher.
     pub fn warp_level(&self) -> u8 {

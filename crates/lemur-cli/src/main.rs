@@ -1080,6 +1080,9 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         if warp_int8_attn(a, |k| std::env::var(k).ok()) && model.set_warp_int8_attn(true) {
             eprintln!("lemur: --warp-speed={level}: every prompt attends in int8 (--warp-int8-attn)");
         }
+        if model.warp_cpu_int8_held() {
+            eprintln!("lemur: --warp-speed={level}: the CPU prompt's int8 attention scores are held, as they are slower there than f32 (--warp-int8-attn turns them on)");
+        }
         match model.warp_rotated_experts(level) {
             Ok(None) => {}
             Ok(Some(ExpertsQ4h::Held)) => eprintln!("lemur: --warp-speed={level}: the experts stay as level 9's: their rotated 4-bit rows (expert.q4h), not yet checked for looping answers, are off unless --warp-q4h-experts"),

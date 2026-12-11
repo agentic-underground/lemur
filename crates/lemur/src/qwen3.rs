@@ -1832,7 +1832,15 @@ pub(crate) fn attention<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos: usize, s:
 /// At --warp's CPU level (`cpu_warp_level`), as `attention_chunk_at`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
-    attention_chunk_at(cpu_warp_level(), q, kc, vc, pos0, b, s, att, team)
+    attention_chunk_gear(cpu_warp_level(), cpu_int8_attn(), q, kc, vc, pos0, b, s, att, team)
+}
+
+/// `attention_chunk_gear` with level 3's int8 scores in use: the gear as built, whatever the CPU
+/// holds, as the tests take each level.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+    attention_chunk_gear(level, true, q, kc, vc, pos0, b, s, att, team)
 }
 
 /// `attention_chunk` at --warp's CPU level `level`: from 1 the warp softmax, and, where the CPU has
@@ -1843,9 +1851,10 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
 /// AVX-VNNI and the head is a multiple of 8 wide, u8 P x i8 V weighted sums (`attn8::ValsQ8`, G15
 /// W-L9a): each softmax row rounded to u8 with a dither by position, the values to i8 at one scale a
 /// dimension; at 10 the softmax `softmax_s`, the first-order exponential (`attn8::exp_s`, §3 [A]).
-/// Level 0 is the default's bits.
+/// Level 0 is the default's bits. The int8 scores only where `int8` is true too: the CPU holds them
+/// (`warp_int8_attn`), so its prompt at level 3 is level 1's bits unless they are asked for.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
+pub(crate) fn attention_chunk_gear<E: KvElem>(level: u8, int8: bool, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
     let Heads { hd, nh, nkv } = s;
     let (grp, kvd, qd) = (nh / nkv, nkv * hd, nh * hd);
     let scale = 1.0 / (hd as f32).sqrt();
@@ -1880,7 +1889,7 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     // Level 3's int8 keys are made from the widened keys, so it never reads the cache in place.
     // The queries round a head at a time (`TokQ8`), which takes 32 at once: another head size keeps
     // level 1's f32 scores rather than stopping.
-    let int8 = level >= 3 && hd % 32 == 0 && quant::Packed8::available();
+    let int8 = int8 && level >= 3 && hd % 32 == 0 && quant::Packed8::available();
     // Level 9's i8 values are made from the widened values, so it never reads the cache in place either.
     let pv8 = level >= 9 && hd % 8 == 0 && quant::Packed8::available();
     let fma = fma_on(level);
@@ -2617,7 +2626,8 @@ pub fn softmax(x: &mut [f32]) {
 /// from level 2 a dense model's packing also
 /// holds each matrix rounded to one scale a row, which the prompt multiplies by (`CpuPacks`, G10),
 /// and those experts take the same rows, rounded as they stream past (`quant::matmul_expert`, G04);
-/// from level 3, where the CPU has AVX-VNNI, the prompt's attention scores are int8 (`attn8`, G15). So
+/// from level 3, where the CPU has AVX-VNNI and --warp-int8-attn asks for them (held otherwise:
+/// `CPU_INT8_ATTN`), the prompt's attention scores are int8 (`attn8`, G15). So
 /// THE TEXT CAN DIFFER from the default's. `lemur::Model::warp` sets it (`lemur::cpu_side`): with a
 /// card, to its level only when the card took warp; with none, from level 1, where the CPU alone has
 /// a gear. It is never on while `warp_level` reads 0.
@@ -2626,6 +2636,23 @@ static CPU_WARP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(
 /// Set --warp's CPU side to `level` for this process, 0 for off (see `CPU_WARP`).
 pub(crate) fn set_cpu_warp(level: u8) {
     CPU_WARP.store(level, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the CPU prompt at --warp level 3 or more takes int8 attention scores (G15): held, so only
+/// where `lemur::Model::set_warp_int8_attn` turns them on (--warp-int8-attn, or LEMUR_WARP_INT8_ATTN=1,
+/// the card's switch). On the server CPU they cost the 0.6B's first token 0.353 s against level 1's
+/// 0.306 s and STRICT's 0.321 s (5 rounds, b751ce0); the CPU's decode never takes them, so held,
+/// level 3's attention is level 1's.
+static CPU_INT8_ATTN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn the CPU prompt's int8 scores on or off for this process (see `CPU_INT8_ATTN`).
+pub(crate) fn set_cpu_int8_attn(on: bool) {
+    CPU_INT8_ATTN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the CPU prompt's attention takes level 3's int8 scores (see `CPU_INT8_ATTN`).
+pub(crate) fn cpu_int8_attn() -> bool {
+    CPU_INT8_ATTN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// --warp's CPU side, the level `set_cpu_warp` gave it (see `CPU_WARP`).
@@ -5019,6 +5046,51 @@ pub(crate) mod tests {
         }
         check::<f32>(&q, &kf, &vf, pos0, b, s, &team);
         let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+        check::<f16>(&q, &kh, &vh, pos0, b, s, &team);
+    }
+
+    /// --warp level 3's int8 scores are held on the CPU prompt: unless --warp-int8-attn asks for them
+    /// (the process starts held), a level-3 chunk is level 1's bits, as is level 6's but for its own
+    /// softmax; asked for, it is the int8 chunk `attention_chunk_at` gives. Either cache, on the pool
+    /// and on a team.
+    #[test]
+    fn warp_three_holds_its_int8_scores_on_the_cpu_prompt_unless_asked_for() {
+        assert!(!CPU_INT8_ATTN.load(std::sync::atomic::Ordering::Relaxed), "the CPU prompt starts with its int8 scores on");
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the int8 scores");
+        }
+        let mut rnd = xorshift(0x0015_401d_0003_c9a0);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        let s = Heads { hd: 128, nh: 16, nkv: 8 };
+        let (kvd, qd, cap, pos0, b) = (s.nkv * s.hd, s.nh * s.hd, 300, 71, 64);
+        let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f() + 2.0).collect();
+        let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+        let q: Vec<f32> = (0..b * qd).map(|_| 6.0 * f()).collect();
+        let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+        fn check<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, team: &crate::threads::Team) {
+            let qd = s.nh * s.hd;
+            let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let name = std::any::type_name::<E>();
+            for t in [None, Some(team)] {
+                let at = |level: u8| {
+                    let mut att = vec![f32::NAN; b * qd];
+                    attention_chunk_at(level, q, kc, vc, pos0, b, s, &mut att, t);
+                    bits(&att)
+                };
+                let gear = |level: u8, int8: bool| {
+                    let mut att = vec![f32::NAN; b * qd];
+                    attention_chunk_gear(level, int8, q, kc, vc, pos0, b, s, &mut att, t);
+                    bits(&att)
+                };
+                let team = t.is_some();
+                assert!(gear(3, false) == at(1), "{name}, team {team}: level 3 held is not level 1's bits");
+                assert!(gear(3, true) == at(3), "{name}, team {team}: level 3 asked for is not the int8 chunk");
+                assert!(gear(3, true) != gear(3, false), "{name}, team {team}: asking for int8 scores changed nothing");
+                assert!(gear(6, false) != gear(6, true), "{name}, team {team}: level 6 held still takes int8 scores");
+            }
+        }
+        check::<f32>(&q, &kf, &vf, pos0, b, s, &team);
         check::<f16>(&q, &kh, &vh, pos0, b, s, &team);
     }
 

@@ -682,7 +682,7 @@ Peak VRAM was not sampled: lemur ran in a container.
 The same model and prompt as the card section above, in a container on the server's CPU only, with
 the model's `.warp` and placement files beside it. Each run generates 256 tokens with the end of
 text ignored, and the needle was found in every run. Medians of 3, one process per run, a warm-up
-run excluded, all runs listed. **The warp rows are beta; the sense rail passes level 3 on the CPU at `99b0737` (perplexity +0.21%, 0 of 65 answers looping).** **Level 2 passes it on the CPU (Core i9-13900F) at `21c09b8`: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.**
+run excluded, all runs listed. **The warp rows are beta.** **On the CPU, level 3 now holds its int8 attention scores in the prompt, so it runs level 2's arithmetic, and the sense rail passes it on a Core i9-13900F at `b407a98` with no loop excused: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.** Over 15 rounds on that machine its first token came in 0.285 s, against 0.336 s with the int8 scores on (paired, 0.830 of the time) and level 2's 0.284 s, and it decoded 65.7 tok/s against 64.6 and level 2's 65.1: on the CPU, level 3 runs at level 2's speed. The level 3 rows below were timed before the hold, with the int8 scores on; `--warp-int8-attn` still turns them on. **Level 2 passes it on the CPU (Core i9-13900F) at `21c09b8`: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.**
 
 lemur was timed alone. The llama.cpp `aa16847` and OpenVINO 2026.5 (INT8) figures are the ones already
 on this board, not re-run. A ratio above 1 means lemur is faster.
