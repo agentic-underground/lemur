@@ -602,7 +602,20 @@ llama.cpp's figures: 240 tokens, decode 29.8 tok/s and from ready 1.55 s; 1008 t
 
 † Level 1 at 3840 tokens: every run answers the question and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), and from there the model copies the prompt's filler. The repeated span is in that copied tail, not in the answer. Decode over those copied tokens ran faster than STRICT's, so this row's decode is not comparable to STRICT's or llama.cpp's. Its time from ready is unaffected.
 
-Level 10 at this commit ran with its 4-bit experts on, and its time from ready is 10.55 s at 240, 11.52 s at 1008, 12.65 s at 3840 tokens. A fix that holds the 4-bit experts off unless asked is landing; this table shows level 10 re-timed once it is in.
+### Level 10 re-timed at `faffa39`, its 4-bit experts held
+
+Level 10 at `f62fa45` above ran with its rotated 4-bit experts on. At `faffa39` they are held, off unless `--warp-q4h-experts` asks for them, and level 10 keeps level 9's experts. Timed the same way, beside level 9 at `f62fa45`:
+
+| prompt tokens | lemur | decode tok/s | runs | × llama.cpp | from ready | runs | × llama.cpp | peak VRAM | text |
+|---|---|---|---|---|---|---|---|---|---|
+| 240 | level 9 | 153.2 | 154.1 · 153.2 · 152.8 | 5.14× | 1.61 s | 1.61 · 1.70 · 1.60 | 0.96× | 11,308 MiB | differs from STRICT from the first byte |
+| 240 | level 10, 4-bit experts held, at `faffa39` | 152.0 | 152.0 · 150.7 · 152.3 | 5.10× | 1.66 s | 1.66 · 1.68 · 1.66 | 0.93× | 11,340 MiB | differs from STRICT from the first byte |
+| 1008 | level 9 | 132.7 | 133.2 · 132.7 · 132.6 | 4.48× | 1.91 s | 1.88 · 1.93 · 1.91 | 1.55× | 11,660 MiB | differs from STRICT from the first byte |
+| 1008 | level 10, 4-bit experts held, at `faffa39` | 132.4 | 132.7 · 132.1 · 132.4 | 4.47× | 1.81 s | 1.83 · 1.81 · 1.80 | 1.63× | 11,724 MiB | differs from STRICT from the first byte |
+| 3840 | level 9 | 123.3 | 123.3 · 123.5 · 123.3 | 4.19× | 2.85 s | 2.85 · 2.85 · 2.88 | 2.81× | 11,596 MiB | differs from STRICT from the first byte |
+| 3840 | level 10, 4-bit experts held, at `faffa39` | 124.2 | 124.4 · 123.9 · 124.2 | 4.22× | 2.76 s | 2.75 · 2.77 · 2.76 | 2.90× | 11,660 MiB | differs from STRICT from byte 44 |
+
+**With its 4-bit experts held, level 10 times the same as level 9 on the 30B, within 10% at every length: from ready 1.66 / 1.81 / 2.76 s against level 9's 1.61 / 1.91 / 2.85 s, decode 152.0 / 132.4 / 124.2 tok/s against 153.2 / 132.7 / 123.3, at 240, 1008, 3840 tokens. On the 30B, level 10 adds no speed over level 9 yet.**
 
 Peak VRAM is the most memory lemur's processes held, sampled through the warm-up and the timed runs. **From ready here is lemur's own clock**: its timing line, from READY to the first token. It is not the clock of the lemur rows in *The first token, from launch and from ready*, so do not compare lemur's from-ready across the two tables; and llama.cpp's figure is that table's harness clock, so the from-ready ratio compares two instruments.
 ## Reading the prompt, and decode after it — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `ffd9621`, 2026-12-09
