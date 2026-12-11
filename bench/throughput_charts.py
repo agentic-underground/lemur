@@ -15,9 +15,13 @@ GPU_3060 = "RTX 3060 (12 GB) · Core i5-12600K · 64 GB RAM"
 CPU_SERVER = "CPU only · Core i9-13900F (32 threads) · 128 GB RAM"
 CPU_DESKTOP = "CPU only · Core i5-12600K (16 threads) · 64 GB RAM"
 
-RUNTIMES = ["lemur", "llama.cpp", "Ollama", "vLLM", "OpenVINO GenAI"]
+WARP9 = "lemur WARP L9 (beta, opt-in)"
+WARP1 = "lemur WARP L1 (beta, opt-in)"
+RUNTIMES = ["lemur", WARP9, WARP1, "llama.cpp", "Ollama", "vLLM", "OpenVINO GenAI"]
 COLOUR = {
     "lemur": "#4c9bf0",
+    WARP9: "#a58cf0",
+    WARP1: "#7fa8e8",
     "llama.cpp": "#e8803f",
     "Ollama": "#2bb59a",
     "vLLM": "#d9a520",
@@ -26,14 +30,15 @@ COLOUR = {
 
 # (model, workload, hardware, {runtime: tok/s})
 DECODE = [
+    # lemur f62fa45, the WARP_SPEED beta rows; rivals as already on the board.
     ("Qwen3-0.6B", "256 tokens after a 264-token prompt", GPU_3090,
-     {"lemur": 625.4, "llama.cpp": 447.4, "vLLM": 391.4}),
+     {"lemur": 624.6, WARP9: 636.4, "llama.cpp": 442.9, "vLLM": 391.4}),
     ("Qwen3-0.6B", "256 tokens after a 528-token prompt", GPU_3090,
-     {"lemur": 584.8, "llama.cpp": 427.1, "vLLM": 386.6}),
+     {"lemur": 593.1, WARP9: 605.9, "llama.cpp": 427.4, "vLLM": 386.6}),
     ("Qwen3-0.6B", "256 tokens after a 264-token prompt", CPU_SERVER,
-     {"lemur": 66.6, "llama.cpp": 63.0, "OpenVINO GenAI": 70.1}),
+     {"lemur": 71.2, WARP1: 67.6, "llama.cpp": 63.0, "OpenVINO GenAI": 70.1}),
     ("Qwen3-0.6B", "256 tokens after a 528-token prompt", CPU_SERVER,
-     {"lemur": 60.6, "llama.cpp": 56.4, "OpenVINO GenAI": 66.4}),
+     {"lemur": 64.7, WARP1: 66.0, "llama.cpp": 56.4, "OpenVINO GenAI": 66.4}),
     ("Qwen3-0.6B", "256 tokens generated", CPU_DESKTOP,
      {"lemur": 82.2, "llama.cpp": 65.4, "Ollama": 77.6}),
     ("Qwen3-0.6B", "2048 tokens generated", CPU_DESKTOP,
@@ -44,12 +49,13 @@ DECODE = [
      {"lemur": 50.9, "llama.cpp": 26.7}),
     ("Qwen3-30B-A3B", "after a short prompt", GPU_3090,
      {"lemur": 67.2, "llama.cpp": 55.4}),
-    ("Qwen3-30B-A3B", "after a 240-token prompt", GPU_3090,
-     {"lemur": 39.1, "llama.cpp": 29.8}),
-    ("Qwen3-30B-A3B", "after a 1008-token prompt", GPU_3090,
-     {"lemur": 33.6, "llama.cpp": 29.6}),
-    ("Qwen3-30B-A3B", "after a 3840-token prompt", GPU_3090,
-     {"lemur": 29.4, "llama.cpp": 29.4}),
+    # lemur f62fa45 at the board placement (--vram-experts 8 --experts-file none), the WARP_SPEED beta rows.
+    ("Qwen3-30B-A3B", "after a 240-token prompt · board placement", GPU_3090,
+     {"lemur": 43.4, WARP9: 153.2, "llama.cpp": 29.8}),
+    ("Qwen3-30B-A3B", "after a 1008-token prompt · board placement", GPU_3090,
+     {"lemur": 34.2, WARP9: 132.7, "llama.cpp": 29.6}),
+    ("Qwen3-30B-A3B", "after a 3840-token prompt · board placement", GPU_3090,
+     {"lemur": 31.9, WARP9: 123.3, "llama.cpp": 29.4}),
     ("Qwen3-30B-A3B", "after a 16128-token prompt", GPU_3090,
      {"lemur": 21.1, "llama.cpp": 27.8}),
 ]
@@ -79,7 +85,8 @@ SECTIONS = [
 TITLE = "Inference throughput: lemur compared with llama.cpp, vLLM, Ollama and OpenVINO GenAI"
 SUBTITLE = "Tokens per second, median of repeated runs; higher is better."
 NOTE = ("Every number is a median from docs/bench.md, which lists each run, version and flag. "
-        "vLLM ran a W8A8 INT8 checkpoint and OpenVINO GenAI an INT8 IR.")
+        "vLLM ran a W8A8 INT8 checkpoint and OpenVINO GenAI an INT8 IR. "
+        "lemur is STRICT, its default, unless named WARP: an opt-in level in beta.")
 
 BG = "#0d1530"
 PANEL = "#131d3d"
@@ -95,9 +102,9 @@ def fmt(v):
 
 
 def verdict(values):
-    """lemur against the fastest other runtime: (text, lemur_won)."""
+    """lemur STRICT against the fastest rival, never against its own WARP bars: (text, lemur_won)."""
     lemur = values["lemur"]
-    best = max((r for r in values if r != "lemur"), key=lambda r: values[r])
+    best = max((r for r in values if not r.startswith("lemur")), key=lambda r: values[r])
     other = values[best]
     if round(max(lemur, other) / min(lemur, other), 2) == 1.0:
         return f"Parity with {best}", False
@@ -135,7 +142,7 @@ def svg(width, height, body):
 
 
 def bars():
-    W, L, BX, BW, RX = 1200, 32, 430, 380, 1168
+    W, L, BX, BW, RX = 1200, 32, 430, 330, 1168
     body = [text(L, 46, TITLE, 20, TEXT, 700), text(L, 70, SUBTITLE + " Bars are scaled within each benchmark.", 13, MUTED)]
     body += legend(L + 4, 100)
     y = 130
@@ -158,8 +165,9 @@ def bars():
                 w = BW * vals[r] / top
                 body.append(f'<rect x="{BX}" y="{by}" width="{w:.1f}" height="13" rx="2" fill="{COLOUR[r]}">'
                             f'<title>{escape(r)} {fmt(vals[r])}</title></rect>')
-                body.append(text(f"{BX + w + 6:.1f}", by + 11, f"{r} {fmt(vals[r])}", 11, TEXT if r == "lemur" else MUTED,
-                                 600 if r == "lemur" else 400))
+                name = "lemur STRICT" if r == "lemur" and any(k.startswith("lemur WARP") for k in vals) else r
+                body.append(text(f"{BX + w + 6:.1f}", by + 11, f"{name} {fmt(vals[r])}", 11,
+                                 TEXT if r.startswith("lemur") else MUTED, 600 if r.startswith("lemur") else 400))
                 by += 18
             v, won = verdict(vals)
             body.append(text(RX, y + 20, v, 13, WIN if won else TEXT, 700 if won else 500, "end"))
