@@ -57,8 +57,9 @@ pub struct Model {
     packs: std::sync::OnceLock<Option<qwen3::CpuPacks>>,
     /// Greedy generation drafts by prompt lookup and verifies on the card (`set_speculate`); off.
     speculate: bool,
-    /// The experts a token runs in each MoE layer under warp (`warp_route`), where fewer than its own.
-    routed: Option<usize>,
+    /// The level the experts a token runs under warp report (`warp_route`, `routing_level`), where
+    /// fewer than a layer's own.
+    routed: Option<u8>,
     /// How level 8 and up take the sidecar's rotated 4-bit projections (`set_warp_proj`).
     proj: WarpProj,
     /// Whether level 7 and up take the sidecar's TEAL thresholds (`set_warp_teal`): off.
@@ -201,6 +202,17 @@ pub fn warp_is_built(level: u8) -> bool {
 }
 
 /// The error for a level that is not built.
+/// The level G09's fewer experts a token report, where a MoE layer trained with `own` runs `k`:
+/// level 8's k (the 30B's 4 of 8) where it is fewer than level 4's, else level 4's gear, else none.
+fn routing_level(k: usize, own: usize) -> u8 {
+    let eight = qwen3::Qwen3::warp_k(8, own);
+    match k {
+        k if k >= own => 0,
+        k if k <= eight && eight < qwen3::Qwen3::warp_k(4, own) => 8,
+        _ => 4,
+    }
+}
+
 fn not_built(level: u8) -> String {
     format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}")
 }
@@ -677,7 +689,7 @@ impl Model {
             return Ok(None);
         }
         self.net.route_k(k)?;
-        self.routed = Some(k);
+        self.routed = Some(routing_level(k, own));
         let lda = match self.warp_sidecar()? {
             Some(side) => lda::Lda::read(&side)?,
             None => None,
@@ -799,8 +811,9 @@ impl Model {
             l if cpu_only && l >= 1 => 1,
             _ => 0,
         };
-        // Fewer experts a token (`warp_route`) is level 4 wherever the experts run.
-        let routed = if self.routed.is_some() { 4 } else { 0 };
+        // Fewer experts a token (`warp_route`) is level 4, and level 8's fewer still is 8, wherever the
+        // experts run.
+        let routed = self.routed.unwrap_or(0);
         // The card's experts in 4 bits from the sidecar (`warp_experts`) is level 5.
         let q4 = if self.q4 { 5 } else { 0 };
         // A MoE model pruned by its keep-lists (`warp_prune`) is level 7 wherever the experts run.
@@ -1073,6 +1086,24 @@ mod tests {
 
     /// A near-tie reads as the gap between the top two log probabilities, wherever they sit and
     /// whatever the rest are; a tie is 0. The rail's near-tie excuse reads it at 0.5 nats.
+    /// Each level's top-k names itself: a MoE layer of the 30B's 8 runs 6 from level 4, reported as
+    /// 4, and 4 from level 8, reported as 8, so a level-8 run is judged as level 8; below level 4 it
+    /// runs its own and reports nothing. Two experts run one from level 4 on, level 4's gear.
+    #[test]
+    fn the_experts_a_token_runs_report_the_level_whose_gear_they_are() {
+        use super::{qwen3::Qwen3, routing_level};
+        let want = |level: u8| match level {
+            0..=3 => 0,
+            4..=7 => 4,
+            _ => 8,
+        };
+        for level in 0..=10 {
+            assert_eq!(routing_level(Qwen3::warp_k(level, 8), 8), want(level), "the 30B's 8 at level {level}");
+        }
+        assert_eq!(routing_level(Qwen3::warp_k(10, 2), 2), 4, "two experts run one: level 4's gear, at level 10 too");
+        assert_eq!(routing_level(Qwen3::warp_k(10, 1), 1), 0, "one expert runs its own");
+    }
+
     #[test]
     fn the_margin_is_the_top_log_probability_less_the_second() {
         use super::{log_softmax_at, top_margin};

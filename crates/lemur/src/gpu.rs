@@ -5142,8 +5142,14 @@ impl Gpu {
     fn add_rmsnorm_rounding(&self, x: &mut CudaSlice<f32>, h: &mut CudaSlice<f32>, w: &CudaSlice<f32>, n: i32, rows: u32, qx: &mut Q8x, clip: Option<f32>) -> Result<bool, String> {
         let len = rows as usize * n as usize;
         // G23's rotated rows turn h before rounding it, so they read the f32 norm, which both rounding
-        // paths below leave unwritten.
-        let rotated = self.layers.first().is_some_and(|l| l.q.q4h.is_some());
+        // paths below leave unwritten: any of a norm's matrices (q, k, v, gate, up) in any layer.
+        let rotated = self.layers.iter().any(|l| {
+            let dense = match &l.ffn {
+                DevFfn::Dense { gate, up, .. } => gate.q4h.is_some() || up.q4h.is_some(),
+                _ => false,
+            };
+            dense || [&l.q, &l.k, &l.v].iter().any(|m| m.q4h.is_some())
+        });
         // G19: the fast prompt's tokens at the static scale, in this pass; h is left unwritten.
         if let (Some(s), false, true) = (clip, rotated, rows as usize >= GEMM_MIN && self.fast() && qx.tq.len() >= len && qx.t.len() >= rows as usize) {
             let cfg = LaunchConfig { grid_dim: (rows, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 0 };

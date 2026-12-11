@@ -4601,6 +4601,55 @@ pub(crate) mod tests {
         assert!(cos > 0.99, "the static clips' logits point away from the per-token scales': cosine {cos}");
     }
 
+    /// Level 4's static clips beside rotated 4-bit rows on k alone: the rotated rows turn the f32
+    /// norm, so the norm before Q/K/V must still write it. The logits move from the clips' without the
+    /// rows (k reads them) and keep their direction.
+    #[test]
+    fn at_warp_four_static_clips_leave_the_norm_a_rotated_k_reads() {
+        use crate::q4h::{rotate_and_round, RotatedQ4, MATRICES};
+        let _card = crate::gpu::card_alone();
+        let mut rnd = xorshift(0x0019_c11b_0004_0e0c);
+        let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 256, 384, 128);
+        let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut amax: std::collections::BTreeMap<(usize, Site), f32> = Default::default();
+        net.calibrate(&file, &tokens, 64, &mut |li: usize, seen: Seen<'_>| {
+            if let Seen::Act(site, rows) = seen {
+                let m = amax.entry((li, site)).or_insert(0.0);
+                *m = rows.iter().fold(*m, |a, x| a.max(x.abs()));
+            }
+        })
+        .unwrap();
+        let k_rows: Vec<Vec<u8>> = net.layers.iter().map(|l| rotate_and_round(&l.k, &file)).collect();
+        let run = |four_k: bool| -> Option<Vec<f32>> {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(4).unwrap() {
+                return None;
+            }
+            if four_k {
+                let took = gpu
+                    .rotated(|li, name| {
+                        (name == "k" && MATRICES.contains(&name)).then(|| RotatedQ4 { bytes: &k_rows[li], rows: net.layers[li].k.rows, cols: net.layers[li].k.cols })
+                    })
+                    .unwrap();
+                assert_eq!(took, net.cfg.n_layer, "every layer's k takes its rotated rows");
+            }
+            assert!(gpu.static_scales(|li, site| amax.get(&(li, site)).map(|a| a / 127.0)) > 0, "the clips are in use");
+            gpu.begin(256).unwrap();
+            let mut s = net.session(256, KvType::F32);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            Some(gpu.on_card(tokens.len()).unwrap().0)
+        };
+        let Some(plain) = run(false) else {
+            return println!("SKIPPED — no GPU with mma over s8");
+        };
+        let four = run(true).expect("the same card");
+        assert!(plain != four, "the prompt reads to the clips' logits without the rows, so k's int4 GEMM is not in use");
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let cos = dot(&plain, &four) / (dot(&plain, &plain) * dot(&four, &four)).sqrt();
+        println!("static clips with a rotated k: cosine {cos:.4} with the clips' logits without it");
+        assert!(cos > 0.9, "a rotated k beside the static clips points away from the clips alone: cosine {cos}");
+    }
+
     /// Level 8's decode: with rotated 4-bit rows on the card, one token at a time multiplies q, k, v,
     /// o, gate and up as those rows, and so does a chunk below GEMM_MIN (a speculation's verify): each
     /// one's logits are not its own without the rows, and point the same way.
