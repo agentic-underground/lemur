@@ -122,6 +122,7 @@ pub struct Inputs<'a> {
 /// applies), `fill` writes it and returns its `meta`. A gear that reads the sidecar adds its entry
 /// to [`PRODUCERS`]. A section fitted to the calibration text also has a `collect`: then
 /// [`pack_with`] reads the text once for every such section, not once each.
+#[derive(Clone, Copy)]
 pub struct Producer {
     pub name: &'static str,
     pub skip: fn(&crate::Model, &Inputs) -> Option<String>,
@@ -294,6 +295,16 @@ pub fn pack_with(model: &crate::Model, out: &Path, producers: &[Producer], input
     }
     report.written = Some(w.finish()?);
     Ok(report)
+}
+
+/// `producers` without those named in `leave_out` (`warp-pack --leave-out`), in their order: for a
+/// diagnosis that needs a sidecar lacking one section. A name no producer makes is refused.
+pub fn leaving_out(producers: &[Producer], leave_out: &[String]) -> Result<Vec<Producer>, String> {
+    if let Some(n) = leave_out.iter().find(|n| !producers.iter().any(|p| p.name == n.as_str())) {
+        let known: Vec<&str> = producers.iter().map(|p| p.name).collect();
+        return Err(format!("warp-pack: --leave-out {n}: no such section (the sections: {})", known.join(", ")));
+    }
+    Ok(producers.iter().filter(|p| !leave_out.iter().any(|n| n == p.name)).copied().collect())
 }
 
 /// [`pack_with`] every entry of [`PRODUCERS`].
@@ -524,6 +535,22 @@ mod tests {
         })
         .unwrap();
         w.finish().unwrap();
+    }
+
+    #[test]
+    fn leave_out_drops_exactly_the_named_sections_and_refuses_an_unknown_name() {
+        let names = |ps: &[Producer]| ps.iter().map(|p| p.name).collect::<Vec<_>>();
+        let all = names(PRODUCERS);
+        for gone in [crate::q4h::SECTION, crate::clip::SECTION] {
+            let kept = names(&leaving_out(PRODUCERS, &[gone.to_string()]).unwrap());
+            let want: Vec<&str> = all.iter().copied().filter(|n| *n != gone).collect();
+            assert_eq!(kept, want, "leaving out {gone}");
+        }
+        let both = names(&leaving_out(PRODUCERS, &[crate::q4h::SECTION.to_string(), crate::clip::SECTION.to_string()]).unwrap());
+        assert_eq!(both.len(), all.len() - 2);
+        assert_eq!(names(&leaving_out(PRODUCERS, &[]).unwrap()), all, "nothing named, nothing left out");
+        let err = leaving_out(PRODUCERS, &["proj.q4".to_string()]).err().expect("an unknown section is refused");
+        assert!(err.contains("proj.q4") && err.contains(crate::q4h::SECTION), "{err}");
     }
 
     #[test]

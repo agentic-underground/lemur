@@ -15,9 +15,6 @@ pub const SECTION: &str = "act.teal";
 /// The sparsity levels fitted: the share of a site's entries each threshold zeroes.
 pub const LEVELS: [f64; 2] = [0.25, 0.40];
 
-/// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = crate::warp_pack::CALIB_CHUNK;
-
 /// The magnitudes a histogram covers, as powers of two, and its bins per octave: a quantile is read
 /// to within one bin, under 1.1% of its value. Smaller magnitudes count below the range, larger ones
 /// in its last bin.
@@ -153,6 +150,23 @@ impl Teal {
         Ok(Some(Teal { levels, tokens: meta.get("tokens").and_then(num).unwrap_or(0), thresholds }))
     }
 
+    /// The set (an index into `levels`) --warp level `warp` takes: the 40% from level 9, the 25% from
+    /// level 7, none below. None too where the sidecar lacks that set: no other stands in for it.
+    pub fn index_for(&self, warp: u8) -> Option<usize> {
+        let share = match warp {
+            9.. => 0.40,
+            7.. => 0.25,
+            _ => return None,
+        };
+        self.levels.iter().position(|&l| (l - share).abs() < 1e-9)
+    }
+
+    /// The share, in percent, of each input the set `index_for(warp)` zeroes: what a run at that
+    /// level says it takes. None where `index_for` gives no set.
+    pub fn percent_for(&self, warp: u8) -> Option<u8> {
+        self.index_for(warp).map(|i| (self.levels[i] * 100.0).round() as u8)
+    }
+
     /// Layer `layer`'s threshold at `site` for level `level` (an index into `levels`).
     pub fn threshold(&self, layer: usize, site: Site, level: usize) -> Option<f32> {
         self.thresholds.get(&(layer, site)).and_then(|t| t.get(level)).copied()
@@ -266,6 +280,56 @@ mod tests {
         assert!(plain.teal_stats().is_none(), "no TEAL below level 7");
     }
 
+    /// --warp level 9 (G24, TEAL 40%) in CPU decode: from level 9 the packing takes the sidecar's 40%
+    /// thresholds, and below it, from level 7, the 25%. Packed at warp 9, decode zeroes about 40% of its
+    /// inputs, clearly more than at warp 7; below 7 there is no TEAL. A set the sidecar lacks is not
+    /// stood in for by another.
+    #[test]
+    fn from_warp_level_9_decode_takes_the_40_percent_thresholds() {
+        if !crate::quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the packing");
+        }
+        let mut rnd = xorshift(0x0024_7ea1_ca1b_0009);
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 64, 96);
+        let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let dir = std::env::temp_dir().join(format!("lemur-teal-l9-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.warp");
+        let fp = crate::warp_pack::Fingerprint { bytes: file.len() as u64, hash: 29 };
+        let mut w = crate::warp_pack::Writer::create(&path, fp).unwrap();
+        w.section(SECTION, |s| fill(&net, &file, &tokens, s)).unwrap();
+        w.finish().unwrap();
+        let teal = Teal::read(&Sidecar::open(&path, fp).unwrap()).unwrap().expect("the section is there");
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = |l: f64| teal.levels.iter().position(|&x| (x - l).abs() < 1e-9);
+        for (warp, want) in [(6, None), (7, at(0.25)), (8, at(0.25)), (9, at(0.40)), (10, at(0.40))] {
+            assert_eq!(teal.index_for(warp), want, "warp level {warp}");
+        }
+        assert!(at(0.40).is_some() && at(0.25).is_some(), "warp-pack writes both sets");
+        let only25 = Teal { levels: vec![0.25], tokens: 0, thresholds: teal.thresholds.iter().map(|(k, v)| (*k, vec![v[0]])).collect() };
+        assert_eq!(only25.index_for(9), None, "no 40% set: level 9 does not take the 25%");
+        assert_eq!(only25.index_for(7), Some(0));
+        // What a run says it takes is the set it takes.
+        for (warp, want) in [(6, None), (7, Some(25)), (8, Some(25)), (9, Some(40)), (10, Some(40))] {
+            assert_eq!(teal.percent_for(warp), want, "warp level {warp}");
+        }
+        assert_eq!(only25.percent_for(9), None, "no 40% set: level 9 names none");
+        let share = |warp: u8| {
+            let p = net.pack_for_cpu_at_warp(&file, Some(teal.clone()), warp, &mut |_, _| {}).expect("a dense model packs");
+            let mut s = net.session(64, crate::qwen3::KvType::F32);
+            let mut t = 3u32;
+            for _ in 0..16 {
+                t = net.next_token_logits(&file, None, &mut s, t, Some(&p), None).unwrap();
+            }
+            p.teal_stats().map(|(z, n)| z as f64 / n as f64)
+        };
+        assert_eq!(share(6), None, "no TEAL below level 7");
+        let (s7, s9) = (share(7).expect("TEAL at 7"), share(9).expect("TEAL at 9"));
+        assert!((0.15..0.40).contains(&s7), "warp 7 zeroed {s7:.3}; want about a quarter");
+        assert!((0.30..0.55).contains(&s9), "warp 9 zeroed {s9:.3}; want about 40%");
+        assert!(s9 > s7 + 0.05, "warp 9 zeroed {s9:.3}, not clearly more than warp 7's {s7:.3}");
+    }
+
     /// A tiny dense model: `warp-pack` writes thresholds for all four sites of every layer, they read
     /// back, and on the calibration rows each zeroes its level's share of its site's entries, or more
     /// only where the excess is entries already under 2^-32 (the tiny model's SiLU of large negative
@@ -300,7 +364,7 @@ mod tests {
                 }
             }
         };
-        net.calibrate(&file, &tokens, CHUNK, &mut tap).unwrap();
+        net.calibrate(&file, &tokens, crate::warp_pack::CALIB_CHUNK, &mut tap).unwrap();
         assert_eq!(zeroed.len(), 2 * Site::ALL.len() * LEVELS.len(), "every layer, site and level: {:?}", zeroed.keys());
         for ((li, site, level), (n, of, tiny)) in zeroed {
             let (share, want) = (n as f64 / of as f64, LEVELS[level].max(tiny as f64 / of as f64));

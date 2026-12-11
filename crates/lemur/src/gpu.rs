@@ -1955,14 +1955,59 @@ __device__ __forceinline__ float sm_exp(float d) {
     return LX_EXP(d);
 }
 
-template <bool Q8, int IX>
+// Level 9 (W-L9a): the values as attn8::ValsQ8 rounds them, each (KV head, dimension) to i8 at its
+// amax over positions 0..top-1 / 127, ties to even. vals_scale makes the scales, one thread a
+// (KV head, dimension), the maximum taken in position order.
+extern "C" __global__ void vals_scale(const unsigned short* vc, float* vs, int top, int kvd) {
+    int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= kvd) return;
+    float m = 0.0f;
+    for (int t = 0; t < top; t++) m = fmaxf(m, fabsf(f16f(vc[(size_t)t * kvd + e])));
+    vs[e] = m / 127.0f;
+}
+
+// Where position j (0..63) of a tile goes in a dimension's 64 bytes: the order in which a lane's u8 P
+// fragments of attn_mma_body hold their positions, so a lane's four positions are four adjacent bytes.
+__device__ __forceinline__ int pv_slot(int j) {
+    int nt = j >> 3, w = j & 7;
+    return (nt >> 2) * 32 + ((nt & 3) >> 1) * 16 + (w >> 1) * 4 + (nt & 1) * 2 + (w & 1);
+}
+
+// The bytes, block (tile, kvh) of 128 threads, one a dimension: vq[((tile * nkv + kvh) * 128 + d) * 64
+// + pv_slot(t % 64)] for position t of the tile, 0 past top.
+extern "C" __global__ void vals_q8(const unsigned short* vc, const float* vs, signed char* vq, int top, int nkv) {
+    int tile = blockIdx.x, kvh = blockIdx.y, d = threadIdx.x, kvd = nkv * 128;
+    float s = vs[kvh * 128 + d];
+    float id = s > 0.0f ? 1.0f / s : 0.0f;
+    signed char* out = vq + ((size_t)(tile * nkv + kvh) * 128 + d) * 64;
+    for (int j = 0; j < 64; j++) {
+        int t = tile * 64 + j;
+        out[pv_slot(j)] = t < top ? (signed char)__float2int_rn(__fmul_rn(f16f(vc[(size_t)t * kvd + kvh * 128 + d]), id)) : 0;
+    }
+}
+
+// A weight against the running maximum (at most 1) to u8 in steps of 1/255, down after the dither, as
+// attn8::p_bytes rounds each weight (no contraction: the multiply and the add each round).
+__device__ __forceinline__ unsigned pv_byte(float w, float dt) {
+    return (unsigned)min(max((int)floorf(__fadd_rn(__fmul_rn(w, 255.0f), dt)), 0), 255);
+}
+__device__ __forceinline__ unsigned pv_pack(float w0, float w1, float w2, float w3, const float* dt) {
+    return pv_byte(w0, dt[0]) | (pv_byte(w1, dt[1]) << 8) | (pv_byte(w2, dt[8]) << 16) | (pv_byte(w3, dt[9]) << 24);
+}
+
+template <bool Q8, int IX, bool PV>
 __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const signed char* qq, const float* qd, const unsigned short* kc,
                                               const signed char* kq, const float* ksc, const unsigned short* vc,
+                                              const signed char* vq, const float* vsc,
                                               int nh, int nkv, const int* posp, float scale, int B) {
     __shared__ __align__(16) unsigned short Ks[64 * AM_P];
     __shared__ __align__(16) unsigned short Vs[64 * AM_P];
     signed char* K8 = (signed char*)Ks;
     float* kss = (float*)(K8 + 64 * 144);
+    // PV: the tile's value bytes, 128 dimensions of 80 (64 and a pad, so a warp's loads take every bank
+    // once), then the tile's 64 dithers.
+    signed char* V8 = (signed char*)Vs;
+    float* dth = (float*)(V8 + 128 * 80);
     const int hd = 128;
     int kvh = blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp, ng = B * G;
     // The last query vectors see the most positions, so their blocks start first.
@@ -2014,7 +2059,21 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
             uint4 z = make_uint4(0u, 0u, 0u, 0u);
             size_t at = (size_t)t * kvd + kvh * hd + col;
             if (!Q8) *(uint4*)&Ks[row * AM_P + col] = t < top ? *(const uint4*)&kc[at] : z;
-            *(uint4*)&Vs[row * AM_P + col] = t < top ? *(const uint4*)&vc[at] : z;
+            if (!PV) *(uint4*)&Vs[row * AM_P + col] = t < top ? *(const uint4*)&vc[at] : z;
+        }
+        if (PV) {
+            // vals_q8 wrote the tile 0 past the chunk's last position; this block reads to its own top.
+            const signed char* src = vq + (size_t)((t0 >> 6) * nkv + kvh) * 128 * 64;
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                int i = threadIdx.x + 128 * u, row = i >> 2, col = (i & 3) * 16;
+                *(uint4*)&V8[row * 80 + col] = *(const uint4*)&src[row * 64 + col];
+            }
+            // attn8::dither, in double as it is there.
+            if (threadIdx.x < 64) {
+                double x = (double)(t0 + threadIdx.x) * 0.6180339887498949;
+                dth[threadIdx.x] = (float)(x - trunc(x));
+            }
         }
         if (Q8) {
 #pragma unroll
@@ -2087,6 +2146,34 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
             o[j][2] *= ab;
             o[j][3] *= ab;
         }
+        if (PV) {
+            // Each tile's u8 P x i8 V summed exactly in i32 on m16n8k32 (u8.s8), then into the f32 sums
+            // in steps of 1/255. A lane's A bytes for k-step kk: row r's positions 2c, 2c+1 of n-tiles
+            // 4kk and 4kk+1 (a0) and of 4kk+2 and 4kk+3 (a2), row r+8's the same (a1, a3), in the
+            // order vals_q8 laid each dimension's bytes (pv_slot).
+            unsigned pa[2][4];
+#pragma unroll
+            for (int kk = 0; kk < 2; kk++) {
+                const float* dt = dth + 32 * kk + 2 * c;
+                pa[kk][0] = pv_pack(s[4 * kk][0], s[4 * kk][1], s[4 * kk + 1][0], s[4 * kk + 1][1], dt);
+                pa[kk][1] = pv_pack(s[4 * kk][2], s[4 * kk][3], s[4 * kk + 1][2], s[4 * kk + 1][3], dt);
+                pa[kk][2] = pv_pack(s[4 * kk + 2][0], s[4 * kk + 2][1], s[4 * kk + 3][0], s[4 * kk + 3][1], dt + 16);
+                pa[kk][3] = pv_pack(s[4 * kk + 2][2], s[4 * kk + 2][3], s[4 * kk + 3][2], s[4 * kk + 3][3], dt + 16);
+            }
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                const signed char* vr = &V8[(8 * j + r) * 80 + 4 * c];
+                int ci[4] = {0, 0, 0, 0};
+#pragma unroll
+                for (int kk = 0; kk < 2; kk++)
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(ci[0]), "+r"(ci[1]), "+r"(ci[2]), "+r"(ci[3])
+                        : "r"(pa[kk][0]), "r"(pa[kk][1]), "r"(pa[kk][2]), "r"(pa[kk][3]), "r"(*(const int*)&vr[32 * kk]), "r"(*(const int*)&vr[32 * kk + 16]));
+#pragma unroll
+                for (int e = 0; e < 4; e++) o[j][e] += (float)ci[e] * (1.0f / 255.0f);
+            }
+            continue;
+        }
         // The scores' accumulator layout over two n-tiles is the A fragment of one k-step of 16 positions.
 #pragma unroll
         for (int kk = 0; kk < 4; kk++) {
@@ -2108,6 +2195,17 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
     la += __shfl_xor_sync(0xffffffffu, la, 2);
     lb += __shfl_xor_sync(0xffffffffu, lb, 1);
     lb += __shfl_xor_sync(0xffffffffu, lb, 2);
+    // PV: each dimension's value scale, which the integer sums left out.
+    if (PV) {
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            float2 v = *(const float2*)&vsc[kvh * hd + 8 * j + 2 * c];
+            o[j][0] *= v.x;
+            o[j][1] *= v.y;
+            o[j][2] *= v.x;
+            o[j][3] *= v.y;
+        }
+    }
     if (ga < ng) {
         float* out = att + ((size_t)(ga / G) * nh + kvh * G + ga % G) * hd + 2 * c;
 #pragma unroll
@@ -2122,25 +2220,31 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
 
 extern "C" __global__ void __launch_bounds__(128) attn_mma_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                              int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<false, 0>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nh, nkv, posp, scale, B);
+    attn_mma_body<false, 0, false>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
 }
 
 // Level 3: queries_q8's and keys_q8's bytes and scales for the scores, the f16 cache's values.
 extern "C" __global__ void __launch_bounds__(128) attn_mma_q8(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
                                                               const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<true, 0>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
+    attn_mma_body<true, 0, false>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
 }
 
 // Level 6: level 3's, with the softmax's exponentials in integers (exp_q).
 extern "C" __global__ void __launch_bounds__(128) attn_mma_q8x(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
                                                                const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<true, 1>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
+    attn_mma_body<true, 1, false>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
 }
 
-// Level 10: level 3's, with the softmax's exponentials first-order (exp_s).
-extern "C" __global__ void __launch_bounds__(128) attn_mma_q8s(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
-                                                               const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<true, 2>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
+// Level 9: level 6's, with the weighted sums u8 P x i8 V (vals_scale's and vals_q8's).
+extern "C" __global__ void __launch_bounds__(128) attn_mma_q8p(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
+                                                               const signed char* vq, const float* vs, int nh, int nkv, const int* posp, float scale, int B) {
+    attn_mma_body<true, 1, true>(att, nullptr, qq, qd, nullptr, kq, ks, nullptr, vq, vs, nh, nkv, posp, scale, B);
+}
+
+// Level 10: every gear, so level 9's u8 P x i8 V with the softmax's exponentials first-order (exp_s).
+extern "C" __global__ void __launch_bounds__(128) attn_mma_q8ps(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
+                                                                const signed char* vq, const float* vs, int nh, int nkv, const int* posp, float scale, int B) {
+    attn_mma_body<true, 2, true>(att, nullptr, qq, qd, nullptr, kq, ks, nullptr, vq, vs, nh, nkv, posp, scale, B);
 }
 "#);
 
@@ -2686,8 +2790,18 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         fast_tokens: km("q8_tokens")?,
         fast_swiglu: km("swiglu_tokens")?,
         attn_mma: km("attn_mma_h")?,
-        attn_q8: match (km("key_centre")?, km("keys_q8")?, km("queries_q8")?, km("attn_mma_q8")?, km("attn_mma_q8x")?, km("attn_mma_q8s")?) {
-            (Some(a), Some(b), Some(c), Some(d), Some(x), Some(s)) => Some([a, b, c, d, x, s]),
+        attn_q8: match (
+            km("key_centre")?,
+            km("keys_q8")?,
+            km("queries_q8")?,
+            km("attn_mma_q8")?,
+            km("attn_mma_q8x")?,
+            km("vals_scale")?,
+            km("vals_q8")?,
+            km("attn_mma_q8p")?,
+            km("attn_mma_q8ps")?,
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(x), Some(vs), Some(vq), Some(p), Some(ps)) => Some([a, b, c, d, x, vs, vq, p, ps]),
             _ => None,
         },
         f32_matvec: k("f32_matvec")?,
@@ -2766,9 +2880,10 @@ struct Kernels {
     /// A prompt's attention over an f16 cache on tensor cores, on a card with mma over f16.
     attn_mma: Option<CudaFunction>,
     /// Warp level 3's: key_centre, keys_q8, queries_q8 and attn_mma_q8, on a card with mma over s8;
-    /// then level 6's attn_mma_q8x, the same with the softmax's exponentials in integers, and level
-    /// 10's attn_mma_q8s, with them first-order.
-    attn_q8: Option<[CudaFunction; 6]>,
+    /// then level 6's attn_mma_q8x, the same with the softmax's exponentials in integers; then level
+    /// 9's vals_scale, vals_q8 and attn_mma_q8p, which sum the weights as u8 P x i8 V; then level
+    /// 10's attn_mma_q8ps, level 9's with the exponentials first-order.
+    attn_q8: Option<[CudaFunction; 9]>,
     f32_matvec: CudaFunction,
     /// Level 8's decode: one token at a time over G23's rotated 4-bit rows.
     q4h_matvec: CudaFunction,
@@ -2928,13 +3043,14 @@ const CPU_EXPERT_SHARE: usize = 32;
 const REROUTE_KEEP_GATE: f32 = 0.2;
 
 /// The share of a prompt chunk's gate mass warp level `level` lets tail-expert rerouting drop
-/// (`reroute_tail`): 1% at levels 4 and 5, 3% at 6, 6% from 7. None below 4: every choice stands.
+/// (`reroute_tail`): 1% at levels 4 and 5, 3% at 6, 6% at 7 and 8, 10% from 9. None below 4: every choice stands.
 fn reroute_budget(level: u8) -> Option<f32> {
     match level {
         0..=3 => None,
         4 | 5 => Some(0.01),
         6 => Some(0.03),
-        _ => Some(0.06),
+        7 | 8 => Some(0.06),
+        _ => Some(0.10),
     }
 }
 
@@ -3891,6 +4007,9 @@ impl Gpu {
     /// and says 6, and so does level 8 without its rows. The level said is the highest whose gear runs.
     /// Level 8's rows are any projection's: a sidecar may keep some at int8 (`warp-pack --int8`), q
     /// among them, and the rest still run in 4 bits.
+    /// Level 9 and up say their own level with or without those rows: level 9's own gear, the int8
+    /// attention's u8 P x i8 V sums (W-L9a), runs either way, and the run's lines say whether the
+    /// projections stay int8.
     pub fn warp_level(&self) -> u8 {
         let masked = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Moe { drop: Some(_), .. }));
         let seven = if masked { 7 } else { 6 };
@@ -3902,7 +4021,7 @@ impl Gpu {
             ffn || [&l.q, &l.k, &l.v, &l.o].iter().any(|m| m.q4h.is_some())
         });
         match self.warp {
-            8.. if !rotated => seven,
+            8 if !rotated => seven,
             7 => seven,
             w => w,
         }
@@ -4877,6 +4996,17 @@ impl Gpu {
             }
             None => None,
         };
+        // Level 9 (W-L9a): room for the values' scales and bytes, a whole number of 64-position tiles.
+        let mut pv_room = match q8 {
+            Some(_) if self.warp >= 9 => {
+                let (tiles, kvd) = ((pos0 + b).div_ceil(64), c.n_kv * c.head_dim);
+                Some((
+                    self.stream.alloc_zeros::<f32>(kvd).map_err(e("alloc value scales"))?,
+                    self.stream.alloc_zeros::<i8>(tiles * 64 * kvd).map_err(e("alloc int8 values"))?,
+                ))
+            }
+            _ => None,
+        };
         let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, .. } = st;
         // The first layer that runs (G24: past a dropped first layer) norms the embeddings.
         let first = self.first_run().ok_or("GPU: no placed layer runs")?;
@@ -4916,13 +5046,11 @@ impl Gpu {
                 };
                 let qv = q.slice(q0..b * c.n_head * c.head_dim);
                 let bi = rows_q as i32;
-                if let (Some([centre_f, keys_f, queries_f, attn3_f, attn6_f, attn10_f]), Some((centre, kq, ks, qq, qd))) = (q8, q8_room.as_mut()) {
-                    // Level 6 (W-L6a) takes the softmax's exponentials in integers; level 10 first-order.
-                    let attn_f = match self.warp {
-                        10.. => attn10_f,
-                        6..=9 => attn6_f,
-                        _ => attn3_f,
-                    };
+                if let (Some([centre_f, keys_f, queries_f, attn3_f, attn6_f, vscale_f, vbytes_f, attn9_f, attn10_f]), Some((centre, kq, ks, qq, qd))) = (q8, q8_room.as_mut()) {
+                    // Level 6 (W-L6a) takes the softmax's exponentials in integers; level 9 and up
+                    // sum u8 P x i8 V below, level 10 with the exponentials first-order.
+                    let attn_f = if self.warp >= 6 { attn6_f } else { attn3_f };
+                    let pv_f = if self.warp >= 10 { attn10_f } else { attn9_f };
                     let (top, kvd) = ((pos0 + b) as i32, (c.n_kv * c.head_dim) as i32);
                     let heads = (rows_q * c.n_head) as i32;
                     let mut l2 = self.stream.launch_builder(centre_f);
@@ -4940,11 +5068,29 @@ impl Gpu {
                     // SAFETY: qv holds rows_q*nh heads of 128 floats; qq and qd room for b*nh of them.
                     unsafe { l2.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("queries_q8"))?;
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                    let mut l2 = self.stream.launch_builder(attn_f);
-                    l2.arg(&mut att).arg(&*qq).arg(&*qd).arg(&*kq).arg(&*ks).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
-                    // SAFETY: as attn_mma_h's launch below, its scores from the bytes and scales just
-                    // made for every position below top and every query head of qv.
-                    unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8"))?;
+                    if let Some((vs, vq)) = pv_room.as_mut() {
+                        // Level 9 (W-L9a): the values to i8 a (KV head, dimension), summed with u8 P.
+                        let mut l2 = self.stream.launch_builder(vscale_f);
+                        l2.arg(&vc[li]).arg(&mut *vs).arg(&top).arg(&kvd);
+                        // SAFETY: the cache holds positions 0..top of kvd halves each; vs kvd floats.
+                        unsafe { l2.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("vals_scale"))?;
+                        let mut l2 = self.stream.launch_builder(vbytes_f);
+                        l2.arg(&vc[li]).arg(&*vs).arg(&mut *vq).arg(&top).arg(&nkv);
+                        // SAFETY: one block of 128 a (tile, KV head) below top's tiles; vq holds
+                        // tiles*64*kvd bytes; hd == 128 here.
+                        unsafe { l2.launch(LaunchConfig { grid_dim: ((top as u32).div_ceil(64), c.n_kv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("vals_q8"))?;
+                        let mut l2 = self.stream.launch_builder(pv_f);
+                        l2.arg(&mut att).arg(&*qq).arg(&*qd).arg(&*kq).arg(&*ks).arg(&*vq).arg(&*vs).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        // SAFETY: as level 3's launch below, the values from the bytes and scales just
+                        // made for every tile below top.
+                        unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8p"))?;
+                    } else {
+                        let mut l2 = self.stream.launch_builder(attn_f);
+                        l2.arg(&mut att).arg(&*qq).arg(&*qd).arg(&*kq).arg(&*ks).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        // SAFETY: as attn_mma_h's launch below, its scores from the bytes and scales just
+                        // made for every position below top and every query head of qv.
+                        unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8"))?;
+                    }
                 } else {
                     // Over an f16 cache, the prompt attends on the tensor cores.
                     let (kernel, threads) = match (&f.attn_mma, tensor_attn) {
@@ -6080,7 +6226,16 @@ pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cpu_runs, cpu_us, cpu_warp_us, decode_part_floats, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+    use super::{cpu_runs, cpu_us, cpu_warp_us, decode_part_floats, reroute_budget, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+
+    /// WARP_GEARBOX's rerouting arms: none to level 3, 1% at 4 and 5, 3% at 6, 6% at 7 and 8, and
+    /// 10% from level 9, which level 10 stacks.
+    #[test]
+    fn each_warp_level_reroutes_the_share_of_its_gearbox_row() {
+        let want = [None, None, None, None, Some(0.01), Some(0.01), Some(0.03), Some(0.06), Some(0.06), Some(0.10), Some(0.10)];
+        let got: Vec<Option<f32>> = (0..=10u8).map(reroute_budget).collect();
+        assert_eq!(got, want, "rerouting budget by warp level 0..=10");
+    }
 
     /// Everything on the card shares device 0's one primary context, and the tests run in parallel:
     /// a card opened while another thread captures a decode graph opens its streams without touching
@@ -6753,6 +6908,31 @@ mod tests {
                 assert!(err <= 2e-6 * mag, "{rows} x {cols}, row {r}: the card gives {}, the host {want} (sum of |terms| {mag})", got[r]);
             }
         }
+    }
+
+    /// Level 10 with the 4-bit projections off (the default: proj.q4h is a held gear) still runs its
+    /// own softmax on the card, so the card says 10; level 8 without its rows says the level below.
+    #[test]
+    fn level_10_without_the_4_bit_projections_says_10_and_level_8_without_them_says_the_level_below() {
+        let _card = super::card_alone();
+        let mut seed = 0x0023_4ada_1010_0001u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false], 1, 256, 384);
+        let said = |level: u8| -> Option<u8> {
+            let mut gpu = super::Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            if !gpu.has_int8_mma() || !gpu.warp(level).unwrap() {
+                return None;
+            }
+            Some(gpu.warp_level())
+        };
+        let Some(eight) = said(8) else { return println!("SKIPPED — no GPU with int8 tensor cores") };
+        assert_eq!(eight, 6, "the dense model's level 8 without its rows runs level 6's gears");
+        assert_eq!(said(10), Some(10), "level 10's softmax runs without the rows");
     }
 
     /// `q4h_a16` (`--warp-a16`): a prompt chunk of 48 columns multiplies each rotated projection as
@@ -7437,48 +7617,118 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         assert!(by_q < 0.25 * by_e, "level 6 is no nearer exp_q's weights ({by_q:e}) than the exact softmax's ({by_e:e})");
         assert!(got6.iter().zip(&got).any(|(a, b)| a.to_bits() != b.to_bits()), "level 6 attends as level 3 does");
 
-        // Level 10 (§3 [A]): the same walk weighed by attn8::exp_s. Nearer that than level 6's
-        // exp_q walk, by far.
-        let mut a10 = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
-        let s_f = f("attn_mma_q8s");
-        let mut l = stream.launch_builder(&s_f);
-        l.arg(&mut a10).arg(&qq).arg(&qd).arg(&kq).arg(&ks).arg(&vc).arg(&nhi).arg(&nkvi).arg(&posp).arg(&scale).arg(&bi);
-        // SAFETY: as attn_mma_q8's launch above.
+        // Level 9 (W-L9a): the values to i8 at one scale a (KV head, dimension), byte for byte the
+        // CPU's attn8::ValsQ8; then level 6's walk with each tile's weights rounded to u8 against the
+        // running maximum (steps of 1/255, down after attn8::dither of the position) and summed with
+        // those bytes in i32. Within f32's summing of that walk, and far nearer it than level 6.
+        let tiles = top.div_ceil(64);
+        let (mut vs, mut vq) = (stream.alloc_zeros::<f32>(kvd).unwrap(), stream.alloc_zeros::<i8>(tiles * nkv * hd * 64).unwrap());
+        let (vs_f, vq_f) = (f("vals_scale"), f("vals_q8"));
+        let mut l = stream.launch_builder(&vs_f);
+        l.arg(&vc).arg(&mut vs).arg(&topi).arg(&kvdi);
+        // SAFETY: vc holds top*kvd halves; vs kvd floats.
+        unsafe { l.launch(LaunchConfig { grid_dim: ((kvd as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let mut l = stream.launch_builder(&vq_f);
+        l.arg(&vc).arg(&vs).arg(&mut vq).arg(&topi).arg(&nkvi);
+        // SAFETY: vc holds top*kvd halves, vq tiles*nkv*128*64 bytes; one block of 128 a (tile, kvh).
+        unsafe { l.launch(LaunchConfig { grid_dim: (tiles as u32, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let (vs_h, vq_h) = (stream.clone_dtoh(&vs).unwrap(), stream.clone_dtoh(&vq).unwrap());
+        let vf: Vec<Vec<f32>> = (0..nkv).map(|kvh| (0..top * hd).map(|i| vh[i / hd * kvd + kvh * hd + i % hd].to_f32()).collect()).collect();
+        let parts: Vec<&[f32]> = vf.iter().map(|v| v.as_slice()).collect();
+        let vals = crate::attn8::ValsQ8::of(&parts, top, hd);
+        // A tile's 64 positions in the order the kernel's u8 P fragments take them.
+        let perm = |j: usize| {
+            let (nt, w) = (j / 8, j % 8);
+            nt / 4 * 32 + nt % 4 / 2 * 16 + w / 2 * 4 + nt % 2 * 2 + w % 2
+        };
+        let card_v = |kvh: usize, t: usize, d: usize| vq_h[((t / 64 * nkv + kvh) * hd + d) * 64 + perm(t % 64)];
+        for kvh in 0..nkv {
+            for d in 0..hd {
+                assert_eq!(vs_h[kvh * hd + d].to_bits(), vals.scale_of(kvh, d).to_bits(), "KV head {kvh}, dimension {d}: the value scale");
+                for t in 0..tiles * 64 {
+                    let want = if t < top { vals.byte(kvh, t, d) } else { 0 };
+                    assert_eq!(card_v(kvh, t, d), want, "KV head {kvh}, position {t}, dimension {d}: the value byte");
+                }
+            }
+        }
+        let mut a9 = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+        let p_f = f("attn_mma_q8p");
+        let mut l = stream.launch_builder(&p_f);
+        l.arg(&mut a9).arg(&qq).arg(&qd).arg(&kq).arg(&ks).arg(&vq).arg(&vs).arg(&nhi).arg(&nkvi).arg(&posp).arg(&scale).arg(&bi);
+        // SAFETY: as attn_mma_q8x's launch, the values from the bytes and scales just made.
         unsafe { l.launch(cfg) }.unwrap();
-        let got10 = stream.clone_dtoh(&a10).unwrap();
-        let walk = |e: &dyn Fn(f32) -> f64, i: usize| -> Vec<f64> {
+        let got9 = stream.clone_dtoh(&a9).unwrap();
+        let (mut by_9, mut by_6, mut worst9) = (0f64, 0f64, 0f64);
+        for i in 0..b * nh {
             let (kvh, pos) = ((i % nh) / g, p0 + i / nh);
             let s: Vec<f32> = (0..=pos).map(|t| card_score(i, t)).collect();
             let (mut m, mut sum, mut acc) = (-3.0e38f32, 0f64, vec![0f64; hd]);
             for t0 in (0..=pos).step_by(64) {
                 let t1 = (t0 + 64).min(pos + 1);
                 let x = s[t0..t1].iter().fold(m, |a, &b| a.max(b));
-                let a = e(m - x);
+                let a = ex(m - x);
                 sum *= a;
                 acc.iter_mut().for_each(|o| *o *= a);
                 for (t, &st) in (t0..t1).zip(&s[t0..t1]) {
-                    let w = e(st - x);
-                    sum += w;
-                    acc.iter_mut().enumerate().for_each(|(d, o)| *o += w * vh[t * kvd + kvh * hd + d].to_f32() as f64);
+                    let w = crate::attn8::exp_q(crate::attn8::exp_q_in(st - x));
+                    sum += w as f64;
+                    let u = ((w * 255.0 + crate::attn8::dither(t)).floor() as i32).clamp(0, 255) as f64;
+                    acc.iter_mut().enumerate().for_each(|(d, o)| *o += u * card_v(kvh, t, d) as f64 / 255.0);
                 }
                 m = x;
             }
-            acc.iter().map(|o| o / sum).collect()
-        };
-        let es = |x: f32| crate::attn8::exp_s(crate::attn8::exp_q_in(x)) as f64;
-        let (mut by_s, mut by_q6, mut worst10) = (0f64, 0f64, 0f64);
-        for i in 0..b * nh {
-            let (ws, wq) = (walk(&es, i), walk(&ex, i));
             for d in 0..hd {
-                let g10 = got10[i * hd + d] as f64;
-                by_s += (g10 - ws[d]).powi(2);
-                by_q6 += (g10 - wq[d]).powi(2);
-                worst10 = worst10.max((g10 - ws[d]).abs());
+                let want = acc[d] * vs_h[kvh * hd + d] as f64 / sum;
+                let g9 = got9[i * hd + d] as f64;
+                by_9 += (g9 - want).powi(2);
+                by_6 += (g9 - got6[i * hd + d] as f64).powi(2);
+                worst9 = worst9.max((g9 - want).abs());
             }
         }
-        println!("level 10: worst {worst10:e} from exp_s's weights; squared distance {by_s:e} to them, {by_q6:e} to exp_q's");
-        assert!(worst10 < 2e-3, "level 10's attention is {worst10} from the one exp_s's weights give");
-        assert!(by_s < 0.25 * by_q6, "level 10 is no nearer exp_s's weights ({by_s:e}) than exp_q's ({by_q6:e})");
+        println!("level 9: worst {worst9:e} from its u8 walk; squared distance {by_9:e} to it, {by_6:e} to level 6's attention");
+        assert!(worst9 < 1e-4, "level 9's attention is {worst9} from the one its u8 weights and i8 values give");
+        assert!(by_9 < 0.01 * by_6, "level 9 is no nearer its u8 walk ({by_9:e}) than level 6's attention ({by_6:e})");
+
+        // Level 10 (every gear): q8ps, the same u8 walk weighed by attn8::exp_s. Within f32's summing
+        // of that walk, and nearer it than level 9's exp_q walk.
+        let mut a10 = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+        let ps_f = f("attn_mma_q8ps");
+        let mut l = stream.launch_builder(&ps_f);
+        l.arg(&mut a10).arg(&qq).arg(&qd).arg(&kq).arg(&ks).arg(&vq).arg(&vs).arg(&nhi).arg(&nkvi).arg(&posp).arg(&scale).arg(&bi);
+        // SAFETY: as attn_mma_q8p's launch above, on the same bytes and scales.
+        unsafe { l.launch(cfg) }.unwrap();
+        let got10 = stream.clone_dtoh(&a10).unwrap();
+        let (mut by_10, mut by_9q, mut worst10) = (0f64, 0f64, 0f64);
+        for i in 0..b * nh {
+            let (kvh, pos) = ((i % nh) / g, p0 + i / nh);
+            let s: Vec<f32> = (0..=pos).map(|t| card_score(i, t)).collect();
+            let (mut m, mut sum, mut acc) = (-3.0e38f32, 0f64, vec![0f64; hd]);
+            let es = |x: f32| crate::attn8::exp_s(crate::attn8::exp_q_in(x));
+            for t0 in (0..=pos).step_by(64) {
+                let t1 = (t0 + 64).min(pos + 1);
+                let x = s[t0..t1].iter().fold(m, |a, &b| a.max(b));
+                let a = es(m - x) as f64;
+                sum *= a;
+                acc.iter_mut().for_each(|o| *o *= a);
+                for (t, &st) in (t0..t1).zip(&s[t0..t1]) {
+                    let w = es(st - x);
+                    sum += w as f64;
+                    let u = ((w * 255.0 + crate::attn8::dither(t)).floor() as i32).clamp(0, 255) as f64;
+                    acc.iter_mut().enumerate().for_each(|(d, o)| *o += u * card_v(kvh, t, d) as f64 / 255.0);
+                }
+                m = x;
+            }
+            for d in 0..hd {
+                let want = acc[d] * vs_h[kvh * hd + d] as f64 / sum;
+                let g10 = got10[i * hd + d] as f64;
+                by_10 += (g10 - want).powi(2);
+                by_9q += (g10 - got9[i * hd + d] as f64).powi(2);
+                worst10 = worst10.max((g10 - want).abs());
+            }
+        }
+        println!("level 10: worst {worst10:e} from its exp_s u8 walk; squared distance {by_10:e} to it, {by_9q:e} to level 9's attention");
+        assert!(worst10 < 1e-4, "level 10's attention is {worst10} from the one its exp_s u8 weights and i8 values give");
+        assert!(by_10 < 0.01 * by_9q, "level 10 is no nearer its exp_s u8 walk ({by_10:e}) than level 9's attention ({by_9q:e})");
     }
 
     #[test]

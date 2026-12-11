@@ -1,9 +1,11 @@
 //! STORY — someone with the 0.6B on a CPU writes its `.warp` sidecar with `lemur warp-pack --calib
 //! FILE`, then asks for `--warp-speed=prune` (level 7): TEAL stays off, because its thresholds make
 //! some answers loop, and the run says so and reports the level its CPU ran. With `--warp-teal` the
-//! run says TEAL is on, reports `warp_level=7`, writes text, and ends by saying what share of decode's
-//! matrix inputs it zeroed, about a quarter. Without the calibrated sidecar, `--warp-teal` says which
-//! section is missing.
+//! run says TEAL is on at 25%, reports `warp_level=7`, writes text, and ends by saying what share of
+//! decode's matrix inputs it zeroed, about a quarter. Without the calibrated sidecar, `--warp-teal`
+//! says which section is missing. At level 9 the same
+//! sidecar's 40% thresholds take over: the TEAL line says 40%, the run reports `warp_level=9`, and
+//! decode zeroes more of its inputs than at level 7.
 
 use std::process::Command;
 use story::{lemur_bin, model, Run};
@@ -62,13 +64,23 @@ fn a_person_calibrates_the_0_6b_and_its_cpu_decode_runs_teal_at_level_7() {
     let levels: Vec<&str> = off.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
     assert_eq!(levels, vec!["3"], "the CPU at level 7 without TEAL runs level 3's gears:\n{off}");
 
-    let err = stderr_of(&ask);
+
+    // Each level names the share of thresholds it takes, says its level, and counts what decode zeroed.
+    let zeroed = |level: &str, share: u8| -> f64 {
+        let warp = format!("--warp-speed={level}");
+        let args: Vec<&str> = ask.iter().map(|a| if a.starts_with("--warp-speed=") { warp.as_str() } else { *a }).collect();
+        let err = stderr_of(&args);
+        assert!(err.contains(&format!("TEAL — CPU decode zeroes each matrix input under its {share}% threshold")), "level {level} says TEAL is on at {share}%:\n{err}");
+        let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+        let want = if level == "prune" { "7" } else { level };
+        assert_eq!(levels, vec![want], "{err}");
+        let line = err.lines().find(|l| l.starts_with("lemur: TEAL — decode zeroed ")).unwrap_or_else(|| panic!("no TEAL count at the end:\n{err}"));
+        println!("level {level}: {line}");
+        line.rsplit('(').next().and_then(|p| p.strip_suffix("%)")).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("{line}"))
+    };
+    let pct7 = zeroed("prune", 25);
+    let pct9 = zeroed("9", 40);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(err.contains("TEAL — CPU decode zeroes each matrix input under its 25% threshold"), "the run says TEAL is on:\n{err}");
-    let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
-    assert_eq!(levels, vec!["7"], "{err}");
-    let line = err.lines().find(|l| l.starts_with("lemur: TEAL — decode zeroed ")).unwrap_or_else(|| panic!("no TEAL count at the end:\n{err}"));
-    println!("{line}");
-    let pct: f64 =line.rsplit('(').next().and_then(|p| p.strip_suffix("%)")).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("{line}"));
-    assert!((15.0..40.0).contains(&pct), "decode zeroed {pct}% of its inputs; TEAL 25% should zero about a quarter: {line}");
+    assert!((15.0..40.0).contains(&pct7), "decode zeroed {pct7}% of its inputs; TEAL 25% should zero about a quarter");
+    assert!(pct9 > pct7, "level 9's 40% thresholds zero more than level 7's 25%: {pct9}% against {pct7}%");
 }

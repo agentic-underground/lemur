@@ -13,9 +13,6 @@ use std::collections::BTreeMap;
 /// The sidecar section's name.
 pub const SECTION: &str = "moe.lda";
 
-/// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = crate::warp_pack::CALIB_CHUNK;
-
 /// The fewer-expert counts fitted for a layer that runs `used`: three quarters and half of it (the
 /// 30B's 8: 6 and 4), each at least one and below `used`.
 pub fn ks(used: usize) -> Vec<usize> {
@@ -275,7 +272,7 @@ mod tests {
                 e.1 += fixed.iter().zip(&full).map(|(p, f)| ((p - f) as f64).powi(2)).sum::<f64>();
             }
         };
-        net.calibrate(&file, &tokens, CHUNK, &mut tap).unwrap();
+        net.calibrate(&file, &tokens, crate::warp_pack::CALIB_CHUNK, &mut tap).unwrap();
         assert_eq!(err.keys().copied().collect::<Vec<_>>(), vec![(1, 4), (1, 6), (2, 4), (2, 6)]);
         for ((li, k), (plain, fixed)) in err {
             assert!(fixed < plain, "layer {li} k {k}: corrected {fixed} not under plain {plain}");

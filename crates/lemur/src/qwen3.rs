@@ -748,6 +748,7 @@ impl Qwen3 {
         if tokens.is_empty() {
             return Err("calibration: no tokens".into());
         }
+        #[cfg(test)]
         CALIBRATIONS.with(|n| n.set(n.get() + 1));
         let mut s = self.session(tokens.len(), KvType::F32);
         for part in tokens.chunks(chunk.max(1)) {
@@ -789,9 +790,16 @@ impl Qwen3 {
     /// `pack_for_cpu`, calling `packed(offset, length)` with each matrix's bytes in the file as soon
     /// as it is packed, so the caller can let those pages go one matrix at a time.
     /// At --warp level 2 or more (`set_cpu_warp`, read here once) the packing holds G10's rows too.
-    /// With `teal` (the sidecar's thresholds, given at --warp level 7) it holds TEAL's columns too.
+    /// With `teal` (the sidecar's thresholds) it holds TEAL's columns too, from --warp level 7.
     pub fn pack_for_cpu_releasing(&self, file: &[u8], teal: Option<crate::teal::Teal>, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
-        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), cpu_warp_level() >= 2, teal.map(|t| (t, 0)), packed)
+        self.pack_for_cpu_at_warp(file, teal, cpu_warp_level(), packed)
+    }
+
+    /// `pack_for_cpu_releasing` at --warp level `warp` rather than the process's.
+    pub fn pack_for_cpu_at_warp(&self, file: &[u8], teal: Option<crate::teal::Teal>, warp: u8, packed: &mut dyn FnMut(usize, usize)) -> Option<CpuPacks> {
+        // The 25% thresholds from level 7, the 40% from level 9 (`Teal::index_for`).
+        let teal = teal.and_then(|t| t.index_for(warp).map(|i| (t, i)));
+        self.pack_where_releasing(file, PACK_LIMIT, quant::Packed8::available(), warp >= 2, teal, packed)
     }
 
     /// `pack_for_cpu_within` with --warp level 2's rows (G10) as well, whatever the process's level.
@@ -2899,13 +2907,15 @@ pub(crate) enum Seen<'t> {
     Output(&'t [f32]),
 }
 
+#[cfg(test)]
 thread_local! {
     /// How many times this thread has read a calibration text through the model.
     static CALIBRATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times this thread has read a calibration text through the model (`Qwen3::calibrate`):
-/// a `warp-pack` costs that many forwards of the whole text.
+/// a `warp-pack` costs that many forwards of the whole text. Test builds only.
+#[cfg(test)]
 pub(crate) fn calibrations() -> usize {
     CALIBRATIONS.with(|n| n.get())
 }

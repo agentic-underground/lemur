@@ -187,6 +187,18 @@ impl ValsQ8 {
         ValsQ8 { data, scale, hd, nkv, groups }
     }
 
+    /// Key/value head `kvh`'s value at position `t`, dimension `d`, as rounded.
+    #[cfg(test)]
+    pub(crate) fn byte(&self, kvh: usize, t: usize, d: usize) -> i8 {
+        self.data[((kvh * self.groups + t / PV_GROUP) * self.hd + d) * PV_GROUP + t % PV_GROUP]
+    }
+
+    /// Key/value head `kvh`'s scale for dimension `d`.
+    #[cfg(test)]
+    pub(crate) fn scale_of(&self, kvh: usize, d: usize) -> f32 {
+        self.scale[kvh * self.hd + d]
+    }
+
     /// Key/value head `kvh`'s values weighted by `p`, one query head's softmax over its first
     /// `p.len()` positions, into `o` (`hd`): P rounded by `p_bytes` into `bytes`, then the exact i32
     /// sum of u8 P x i8 V, scaled once by P's step and each dimension's scale. Needs AVX-VNNI

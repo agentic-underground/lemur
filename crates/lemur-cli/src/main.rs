@@ -75,10 +75,10 @@ const WARP_ADDS: [&str; 8] = [
     "runs each MoE token through 3/4 of its experts (6 of 8)",
     "runs the card's experts in 4 bits from the model's .warp sidecar, which it builds once if missing",
     "takes the softmax's exponentials in integers (base 2), on the card and the CPU alike",
-    "prunes: a MoE model routes among the experts its sidecar's keep-lists keep, and decode skips the inputs under the sidecar's thresholds",
+    "prunes: a MoE model routes among the experts its sidecar's keep-lists keep, and with --warp-teal decode skips the inputs under the sidecar's thresholds",
     "routes each MoE token through 4 of its experts; with --warp-q4h it also reads the prompt and decodes q, k, v, o, gate and up as rotated 4-bit rows from the sidecar, which make some answers loop",
     "weighs the attention's values in int8 by its probabilities in u8",
-    "is every gear at once",
+    "is every gear at once, the held gears still off unless asked",
 ];
 
 /// --warp-speed's help: the switch, its names, and what each level built so far adds.
@@ -185,6 +185,10 @@ struct WarpPackArgs {
     /// q, k, v, o, gate, up, down. A run at level 8 and up reads those as the model's own int8 rows.
     #[arg(long, value_name = "MATRICES", value_delimiter = ',')]
     int8: Vec<String>,
+    /// Leave this section out of the sidecar (repeatable), e.g. proj.q4h: a sidecar lacking one
+    /// gear's data, to tell which gear a change in the text comes from.
+    #[arg(long, value_name = "SECTION")]
+    leave_out: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -427,13 +431,25 @@ fn warp_pack_cmd(a: &WarpPackArgs) -> ExitCode {
         },
         None => None,
     };
-    let report = match model.warp_pack(a.out.as_deref(), &lemur::warp_pack::Inputs { calib: calib.as_deref(), int8: &a.int8 }) {
+    let producers = match lemur::warp_pack::leaving_out(lemur::warp_pack::PRODUCERS, &a.leave_out) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    let out = a.out.clone().unwrap_or_else(|| lemur::warp_pack::path_for(&path));
+    let inputs = lemur::warp_pack::Inputs { calib: calib.as_deref(), int8: &a.int8 };
+    let report = match lemur::warp_pack::pack_with(&model, &out, &producers, &inputs) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("lemur: {e}");
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
+    for name in &a.leave_out {
+        eprintln!("lemur: warp-pack: {name} left out (--leave-out)");
+    }
     for (name, why) in &report.skipped {
         eprintln!("lemur: warp-pack: {name} skipped: {why}");
     }
@@ -896,8 +912,8 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 if p.layers > 0 {
                     eprintln!("lemur: --warp-speed={level}: pruned — {} MoE layers route among the {} of {} experts their keep-lists keep (REAP)", p.layers, p.kept, p.experts);
                 }
-                if p.teal {
-                    eprintln!("lemur: --warp-speed={level}: TEAL — CPU decode zeroes each matrix input under its 25% threshold and reads the columns left");
+                if let Some(pct) = p.teal {
+                    eprintln!("lemur: --warp-speed={level}: TEAL — CPU decode zeroes each matrix input under its {pct}% threshold and reads the columns left");
                 }
                 for s in &p.missing {
                     eprintln!("lemur: --warp-speed={level}: no {s} section in the model's .warp sidecar: `lemur warp-pack --calib FILE` writes it");
@@ -1271,7 +1287,8 @@ mod tests {
     #[test]
     fn a_held_warp_level_runs_when_lemur_warp_held_is_1() {
         assert_eq!(warp_level_in("8", true, &HELD_8), Ok(WarpSpeed(8)));
-        assert!(warp_level_in("9", true, &HELD_8).is_err(), "a level not built stays refused");
+        let unbuilt = (WARP_BUILT + 1).to_string();
+        assert!(warp_level_in(&unbuilt, true, &HELD_8).is_err(), "a level not built stays refused");
         let line = held_line_in(WarpSpeed(8), &HELD_8).expect("level 8 says it is held");
         assert!(line.contains("warp level 8 is held") && line.contains("checked") && line.contains("LEMUR_WARP_HELD=1"), "{line}");
         assert_eq!(held_line_in(WarpSpeed(7), &HELD_8), None, "a level not held says nothing");
@@ -1333,6 +1350,12 @@ mod tests {
         // Level 8 (route4: top-k 4 with LDA, and the projections as rotated 4-bit rows) is built, and held.
         assert_eq!(warp_of(&["--warp-speed=route4"]), Ok(Some(WarpSpeed(8))), "route4 is level 8, and not held");
         assert_eq!(warp_of(&["--warp-speed", "8"]), Ok(Some(WarpSpeed(8))));
+        // Level 9 (int8-pv: u8 P x i8 V, TEAL's 40% on the 0.6B's CPU decode, gate rerouting) is built,
+        // and not held: with the held gears off it passed the sense rail on the 0.6B's card (0 of 69
+        // degenerate, PPL +0.8% judged, EXACT 40 of 40).
+        assert_eq!(warp_of(&["--warp-speed=int8-pv"]), Ok(Some(WarpSpeed(9))), "int8-pv is level 9, and not held");
+        assert_eq!(warp_of(&["--warp-speed", "9"]), Ok(Some(WarpSpeed(9))));
+        assert_eq!(held_line(WarpSpeed(9)), None, "level 9 runs without a held line");
         for bad in ["0", "11", "-1"] {
             let e = warp_of(&[&format!("--warp-speed={bad}")]).expect_err(bad);
             assert!(e.contains("1 to 10"), "{bad}: {e}");

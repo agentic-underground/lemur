@@ -1,5 +1,6 @@
 //! STORY — someone with the 0.6B on a card writes its `.warp` sidecar with `lemur warp-pack`, then
-//! asks for `--warp-speed=10`: the run says how many of the dense model's matrices decode reads as
+//! asks for `--warp-speed=10`: the run says the 4-bit rows are off unless `--warp-q4h`, and still
+//! reports `warp_level=10`. With `--warp-q4h` it says how many of the dense model's matrices decode reads as
 //! the sidecar's rotated 4-bit rows (level 10's 4-bit body: every layer's q, k, v, o, gate, up and
 //! down), reports `warp_level=10`, and writes text. Without a sidecar the same request says the
 //! matrices stay int8 and which section is missing.
@@ -46,6 +47,16 @@ fn a_person_packs_the_0_6b_and_at_level_10_its_card_decodes_over_the_whole_4_bit
 
     let (ok, _, packed) = run(&["warp-pack", "--model", m]);
     assert!(ok && packed.contains("lemur: warp-pack: proj.q4h: "), "warp-pack makes the 4-bit rows' section:\n{packed}");
+
+    // Asked for plainly, level 10 leaves the 4-bit rows off, because they make some answers loop:
+    // the run says so, still runs level 10's own softmax, reports level 10, and writes text.
+    let plain = &ask[..ask.len() - 1];
+    let (ok, text, off) = run(plain);
+    assert!(ok, "lemur run --warp-speed=10 exited non-zero\n{off}");
+    assert!(off.contains("--warp-speed=10: the projections stay level 7's int8") && off.contains("off unless --warp-q4h"), "plain level 10 says its 4-bit rows are off:\n{off}");
+    let levels: Vec<&str> = off.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+    assert_eq!(levels, vec!["10"], "plain level 10 reports level 10:\n{off}");
+    assert!(!text.trim().is_empty(), "plain level 10 wrote no text:\n{off}");
 
     let (ok, text, err) = run(&ask);
     let _ = std::fs::remove_dir_all(&dir);

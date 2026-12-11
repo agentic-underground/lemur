@@ -19,9 +19,6 @@ pub const SITES: [Site; 3] = [Site::Qkv, Site::GateUp, Site::Down];
 /// What a record holds, as the meta names it.
 pub const STAT: &str = "max |x|";
 
-/// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = crate::warp_pack::CALIB_CHUNK;
-
 /// Why `net` gets no clips, or None.
 pub fn skip(_net: &Qwen3, inputs: &Inputs) -> Option<String> {
     match inputs.calib {
@@ -208,7 +205,7 @@ mod tests {
             }
             _ => {}
         };
-        net.calibrate(&file, &tokens, CHUNK, &mut tap).unwrap();
+        net.calibrate(&file, &tokens, crate::warp_pack::CALIB_CHUNK, &mut tap).unwrap();
         assert!(every > seen[&(1, Site::Down)] * 1.001, "the fixture tells routed experts from all: {every} against {}", seen[&(1, Site::Down)]);
         assert!(matches!(net.layers[1].ffn, Ffn::Moe(_)), "layer 1 is the MoE layer");
         for layer in 0..2 {

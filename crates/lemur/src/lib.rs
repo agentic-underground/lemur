@@ -86,8 +86,10 @@ pub struct Pruned {
     pub layers: usize,
     pub kept: usize,
     pub experts: usize,
-    /// Whether decode on the CPU takes TEAL's thresholds (a dense model whose sidecar has them).
-    pub teal: bool,
+    /// The share in percent of TEAL's thresholds decode on the CPU takes at this level (a dense model
+    /// whose sidecar has that set, and TEAL asked for: 25 from level 7, 40 from level 9), from
+    /// `teal::Teal::percent_for`.
+    pub teal: Option<u8>,
     /// A dense model at level 7 and up left TEAL off (`set_warp_teal`), for the run to say.
     pub teal_off: bool,
     /// What a sidecar lacked, for the run to say: the sections `warp-pack --calib` writes.
@@ -121,7 +123,7 @@ pub const MOE_PROMPT_CHUNK: usize = 1024;
 pub const DENSE_PROMPT_CHUNK: usize = 1024;
 
 /// The highest warp level built (`Model::warp`); levels run 1 to 10 and the rest are refused.
-pub const WARP_BUILT: u8 = 8;
+pub const WARP_BUILT: u8 = 10;
 
 /// A warp level switched off for users: why, in one sentence, a word for the help, and the
 /// highest level a person can pick instead. `LEMUR_WARP_HELD=1` runs it anyway, for measuring a fix.
@@ -134,10 +136,7 @@ pub struct WarpHeld {
 }
 
 /// The held warp levels: refused until checked. A gear that loops is held in `HELD_GEARS` instead.
-pub const WARP_HELD: [WarpHeld; 2] = [
-    WarpHeld { level: 9, why: "it has not yet been checked for looping answers with the held gears off", tag: "unchecked", instead: 8 },
-    WarpHeld { level: 10, why: "it has not yet been checked for looping answers with the held gears off", tag: "unchecked", instead: 8 },
-];
+pub const WARP_HELD: [WarpHeld; 0] = [];
 
 /// A warp gear that makes some answers loop: off at every level unless `flag` (or its environment
 /// twin, `env`) asks for it. `section` is the `.warp` sidecar section it reads.
@@ -249,7 +248,7 @@ impl Model {
         let packs = self.packs.get_or_init(|| {
             let page = page_size();
             // Each matrix's pages go as soon as it is packed, so the peak holds one matrix twice, not all.
-            // From level 7 decode takes TEAL's thresholds (`warp_prune` read them).
+            // From level 7 decode takes TEAL's thresholds (`warp_prune` read them): 25%, and 40% from level 9.
             let teal = self.teal.clone().filter(|_| qwen3::cpu_warp_level() >= 7);
             self.net.pack_for_cpu_releasing(&self.map, teal, &mut |off, len| {
                 // inward, so a neighbouring tensor's pages are left alone
@@ -657,8 +656,8 @@ impl Model {
         } else {
             match teal::Teal::read(&side)? {
                 Some(t) => {
+                    done.teal = t.percent_for(level);
                     self.teal = Some(t);
-                    done.teal = true;
                 }
                 None => done.missing.push(teal::SECTION),
             }
@@ -724,9 +723,12 @@ impl Model {
         let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
         // Every layer on the CPU (`read_prompt`'s cpu_only): the prompt's attention takes the warp
         // softmax from level 1, and G10's rows add level 2 where the packing makes them.
-        // From level 7 the sidecar's TEAL thresholds sparsify decode, where the packing makes its columns.
+        // From level 7 the sidecar's TEAL thresholds sparsify decode, where the packing makes its columns:
+        // the 25% set, and from level 9 the 40% (`teal::Teal::index_for`), where the sidecar holds it.
+        let teal_set = |l: u8| self.teal.as_ref().and_then(|t| t.index_for(l)).is_some();
         let cpu = match qwen3::cpu_warp_level() {
-            l if cpu_only && l >= 7 && self.teal.is_some() && self.net.cpu_teal_engages() => 7,
+            l if cpu_only && l >= 9 && teal_set(l) && self.net.cpu_teal_engages() => 9,
+            l if cpu_only && l >= 7 && teal_set(l) && self.net.cpu_teal_engages() => 7,
             l if cpu_only && l >= 3 && quant::Packed8::available() => 3,
             l if cpu_only && l >= 2 && self.net.cpu_rows_engage() => 2,
             l if cpu_only && l >= 1 => 1,
