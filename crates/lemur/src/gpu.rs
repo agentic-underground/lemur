@@ -4097,6 +4097,14 @@ impl Gpu {
     /// Device 0's context, with cudarc's event tracking off. Every opening wraps the one primary
     /// context, and with tracking on a context object's first stream synchronises that whole context
     /// first: illegal while any other thread is capturing a graph there, and it breaks that capture.
+    /// Whether there is a card to place layers on: the driver library loads and shows at least one
+    /// device. False with no driver, and where `CUDA_VISIBLE_DEVICES` hides every card.
+    pub fn card_visible() -> bool {
+        // SAFETY: it only tries to load the driver library, and says whether it loaded.
+        let driver = unsafe { cudarc::driver::sys::is_culib_present() };
+        driver && CudaContext::device_count().is_ok_and(|n| n > 0)
+    }
+
     pub(crate) fn open_card() -> Result<Arc<CudaContext>, cudarc::driver::DriverError> {
         let ctx = CudaContext::new(0)?;
         // SAFETY: no buffer crosses streams through cudarc's events: each opening's work runs on its

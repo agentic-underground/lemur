@@ -489,6 +489,9 @@ fn warp_pack_cmd(a: &WarpPackArgs) -> ExitCode {
 
 const CPU_ONLY: tune::Placement = tune::Placement { vram: 0, ssd: 0, experts_gib: 0, threads: 0 };
 
+/// What a run says when its placement wanted a card and none is visible.
+const NO_CARD: &str = "lemur: no card is visible (CUDA_VISIBLE_DEVICES hides them all, or there is no driver): every layer runs on the CPU, as --vram 0 places them";
+
 /// What `run` and `score` decide before the model is placed: the prompt file read, the placement
 /// chosen, the context checked. `answer` is how many tokens follow the prompt, read from the opened
 /// model, in place of --max-tokens; None keeps the flag's. Err is the exit code, its line printed.
@@ -535,7 +538,37 @@ fn prepare(args: &mut RunArgs, answer: impl FnOnce(&lemur::Model) -> Option<usiz
     }
     // Neither flags nor a placement file: what fits the card now, else CPU only.
     let (place, from) = chosen.unwrap_or_else(|| (opened.as_ref().and_then(|m| fitted(args, m)).unwrap_or(CPU_ONLY), None));
+    let place = match without_a_card(place, args.vram.is_some(), lemur::gpu::Gpu::card_visible) {
+        Ok((p, note)) => {
+            if let Some(n) = note {
+                eprintln!("{n}");
+            }
+            p
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::from(EXIT_NO_VRAM));
+        }
+    };
     Ok((place, from, opened))
+}
+
+/// The placement a run takes when it would put layers or experts on a card and `visible` says none
+/// is there. A placement file's falls back to every layer on the CPU, as `--vram 0` places them,
+/// keeping its thread count, with one line saying so. `--vram N` (`flagged`) asked for the card by
+/// name, so it is refused in one line that says how to run on the CPU. A placement that needs no
+/// card is returned as it is, without asking.
+fn without_a_card(place: tune::Placement, flagged: bool, visible: impl FnOnce() -> bool) -> Result<(tune::Placement, Option<&'static str>), String> {
+    if (place.vram == 0 && place.experts_gib == 0) || visible() {
+        return Ok((place, None));
+    }
+    if flagged && place.vram > 0 {
+        return Err(format!(
+            "lemur: --vram {} puts layers on a card, and none is visible (CUDA_VISIBLE_DEVICES hides them all, or there is no driver): --vram 0 runs on the CPU",
+            place.vram
+        ));
+    }
+    Ok((tune::Placement { threads: place.threads, ssd: place.ssd, ..CPU_ONLY }, Some(NO_CARD)))
 }
 
 /// The placement a person chose, and the placement file it came from: the run's flags; else the
@@ -1313,6 +1346,23 @@ mod tests {
         let line = held_line_in(WarpSpeed(8), &HELD_8).expect("level 8 says it is held");
         assert!(line.contains("warp level 8 is held") && line.contains("checked") && line.contains("LEMUR_WARP_HELD=1"), "{line}");
         assert_eq!(held_line_in(WarpSpeed(7), &HELD_8), None, "a level not held says nothing");
+    }
+
+    #[test]
+    fn with_no_card_visible_a_file_placement_runs_on_the_cpu_and_a_vram_flag_is_refused() {
+        let file = tune::Placement { vram: 28, ssd: 0, experts_gib: 0, threads: 6 };
+        let (p, note) = without_a_card(file, false, || false).unwrap();
+        assert_eq!((p.vram, p.ssd, p.experts_gib, p.threads), (0, 0, 0, 6), "every layer on the CPU, the file's threads kept");
+        assert_eq!(note, Some(NO_CARD));
+        let refused = without_a_card(file, true, || false).unwrap_err();
+        assert_eq!(refused, "lemur: --vram 28 puts layers on a card, and none is visible (CUDA_VISIBLE_DEVICES hides them all, or there is no driver): --vram 0 runs on the CPU");
+        let experts = tune::Placement { vram: 0, ssd: 0, experts_gib: 4, threads: 0 };
+        assert_eq!(without_a_card(experts, false, || false).unwrap().0.experts_gib, 0, "experts on the card fall back too");
+        let (kept, quiet) = without_a_card(file, false, || true).unwrap();
+        assert_eq!((kept.vram, quiet), (28, None), "with a card the placement stands, silently");
+        let cpu = tune::Placement { vram: 0, ssd: 2, experts_gib: 0, threads: 0 };
+        let (same, none) = without_a_card(cpu, true, || panic!("a placement needing no card never asks")).unwrap();
+        assert_eq!((same.ssd, none), (2, None));
     }
 
     #[test]
