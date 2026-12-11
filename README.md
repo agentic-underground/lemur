@@ -134,7 +134,7 @@ Levels 4 and 5 add nothing on a dense model: on Qwen3-0.6B their text is byte-id
 
 **Levels 7 and 8 are held.** They are built and reachable with `--warp-speed`, but they have not passed the sense rail.
 
-Level 3 scores attention in 8 bits, on the card and on the CPU. Level 4 runs each token of a MoE model through three quarters of its experts (6 of 8 on Qwen3-30B-A3B), with a correction for the ones it skips. Level 5 runs the card's experts in 4 bits. Level 6 takes attention's exponentials in integers. Level 7 routes a MoE model among its most salient experts, and skips the smallest activations in the 0.6B's CPU decode. Level 8 multiplies the projections as rotated 4-bit rows. Levels 4, 5, 7 and 8 use what `lemur warp-pack` writes into a `.warp` file beside the model.
+Level 3 scores attention in 8 bits, on the card and on the CPU. Level 4 runs each token of a MoE model through three quarters of its experts (6 of 8 on Qwen3-30B-A3B), with a correction for the ones it skips. Level 5 runs the card's experts in 4 bits. Level 6 takes attention's exponentials in integers. Level 7 routes a MoE model among its most salient experts, and skips the smallest activations in the 0.6B's CPU decode. Level 8 multiplies the projections as rotated 4-bit rows. Levels 4, 5, 7 and 8 use what `lemur warp-pack` writes into a `.warp` file beside the model. `lemur warp-pack --int8 <matrices>` (any of q, k, v, o, gate, up, down, comma-separated) keeps the named projections at 8 bits in that file, so a level-8 run reads them as the model's own int8 rows and says which it kept. It is a packing option; it does not change whether level 8 passes the rail.
 
 **Levels 9 and 10 are coming.** Ask for a level that is not built and lemur refuses by name.
 

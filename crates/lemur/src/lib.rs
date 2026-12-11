@@ -115,6 +115,28 @@ pub const DENSE_PROMPT_CHUNK: usize = 1024;
 /// The highest warp level built (`Model::warp`); levels run 1 to 10 and the rest are refused.
 pub const WARP_BUILT: u8 = 8;
 
+/// A warp level switched off for users: why, in one sentence, a word for the help, and the
+/// highest level a person can pick instead. `LEMUR_WARP_HELD=1` runs it anyway, for measuring a fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarpHeld {
+    pub level: u8,
+    pub why: &'static str,
+    pub tag: &'static str,
+    pub instead: u8,
+}
+
+/// The held warp levels. Each level adds to the one below, so a level above a held one is held.
+pub const WARP_HELD: [WarpHeld; 3] = [
+    WarpHeld { level: 8, why: "its 4-bit weights make some answers loop", tag: "loops", instead: 7 },
+    WarpHeld { level: 9, why: "it runs on level 8, whose 4-bit weights make some answers loop", tag: "loops", instead: 7 },
+    WarpHeld { level: 10, why: "it runs on level 8, whose 4-bit weights make some answers loop", tag: "loops", instead: 7 },
+];
+
+/// Whether warp level `level` is held, and why.
+pub fn warp_held(level: u8) -> Option<&'static WarpHeld> {
+    WARP_HELD.iter().find(|h| h.level == level)
+}
+
 /// Whether warp level `level` is built: 1 to `WARP_BUILT`.
 pub fn warp_is_built(level: u8) -> bool {
     (1..=WARP_BUILT).contains(&level)
@@ -470,6 +492,13 @@ impl Model {
         let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
         let Some(p) = q4h::ProjQ4H::read(&side)? else { return Ok(Some(0)) };
         self.gpu.as_mut().map(|g| g.rotated_from(&p)).transpose()
+    }
+
+    /// The projections the `.warp` sidecar's `proj.q4h` kept at int8 (`warp-pack --int8`): a run that
+    /// takes the section reads these as the model's own int8 rows. Empty with no sidecar or section.
+    pub fn warp_int8(&self) -> Result<Vec<&'static str>, String> {
+        let Some(side) = self.warp_sidecar()? else { return Ok(Vec::new()) };
+        Ok(q4h::ProjQ4H::read(&side)?.map(|p| p.int8().to_vec()).unwrap_or_default())
     }
 
     /// G23 for the experts, warp level 10, after `warp` took on the card and before any expert is on

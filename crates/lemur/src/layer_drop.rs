@@ -5,13 +5,10 @@
 //! sidecar; `LayerDrop::read` gives them back.
 
 use crate::qwen3::{Qwen3, Seen};
-use crate::warp_pack::{Inputs, Section, Sidecar};
+use crate::warp_pack::{Collect, Inputs, Section, Sidecar};
 
 /// The sidecar section's name.
 pub const SECTION: &str = "layer.drop";
-
-/// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = 256;
 
 /// Why `net` gets no layer to drop, or None.
 pub fn skip(net: &Qwen3, inputs: &Inputs) -> Option<String> {
@@ -47,26 +44,43 @@ fn least(scores: &[f64]) -> usize {
 /// Score every layer on `tokens` and write the scores, one little-endian f32 per layer in order.
 /// Meta: `{tokens, layers, drop}`, `drop` the layer of least influence.
 pub fn fill(net: &Qwen3, file: &[u8], tokens: &[u32], s: &mut Section) -> Result<serde_json::Value, String> {
-    let d = net.cfg.d_model;
-    let mut sum = vec![0f64; net.layers.len()];
-    let mut rows = 0usize;
-    let mut input: Vec<f32> = Vec::new();
-    let mut tap = |li: usize, seen: Seen<'_>| match seen {
-        Seen::Input(x) => input = x.to_vec(),
-        Seen::Output(x) => {
-            for (a, b) in input.chunks_exact(d).zip(x.chunks_exact(d)) {
-                sum[li] += influence(a, b);
+    crate::warp_pack::fill_alone(net, file, tokens, collector(net, file, tokens.len()), s)
+}
+
+/// [`fill`]'s state while the calibration text is read.
+pub(crate) fn collector<'m>(net: &'m Qwen3, _file: &'m [u8], tokens: usize) -> Box<dyn Collect + 'm> {
+    Box::new(Scores { d: net.cfg.d_model, tokens, sum: vec![0f64; net.layers.len()], rows: 0, input: Vec::new() })
+}
+
+struct Scores {
+    d: usize,
+    tokens: usize,
+    sum: Vec<f64>,
+    rows: usize,
+    input: Vec<f32>,
+}
+
+impl Collect for Scores {
+    fn see(&mut self, li: usize, seen: Seen<'_>) {
+        match seen {
+            Seen::Input(x) => self.input = x.to_vec(),
+            Seen::Output(x) => {
+                for (a, b) in self.input.chunks_exact(self.d).zip(x.chunks_exact(self.d)) {
+                    self.sum[li] += influence(a, b);
+                }
+                if li == 0 {
+                    self.rows += x.len() / self.d;
+                }
             }
-            if li == 0 {
-                rows += x.len() / d;
-            }
+            _ => {}
         }
-        _ => {}
-    };
-    net.calibrate(file, tokens, CHUNK, &mut tap)?;
-    let scores: Vec<f64> = sum.iter().map(|s| s / rows.max(1) as f64).collect();
-    s.write(&scores.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect::<Vec<u8>>())?;
-    Ok(serde_json::json!({ "tokens": tokens.len(), "layers": scores.len(), "drop": least(&scores) }))
+    }
+
+    fn write(self: Box<Self>, s: &mut Section) -> Result<serde_json::Value, String> {
+        let scores: Vec<f64> = self.sum.iter().map(|s| s / self.rows.max(1) as f64).collect();
+        s.write(&scores.iter().flat_map(|&v| (v as f32).to_le_bytes()).collect::<Vec<u8>>())?;
+        Ok(serde_json::json!({ "tokens": self.tokens, "layers": scores.len(), "drop": least(&scores) }))
+    }
 }
 
 /// A sidecar's layer scores and the layer to drop.
@@ -127,7 +141,7 @@ mod tests {
             file[m.offset..m.offset + m.rows * m.cols / 32 * 34].fill(0);
         }
         let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens) }), None);
+        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens), ..Default::default() }), None);
         let dir = std::env::temp_dir().join(format!("lemur-layer-drop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.warp");

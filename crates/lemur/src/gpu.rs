@@ -1937,15 +1937,25 @@ __device__ __forceinline__ float exp_q(int n) {
     return __uint_as_float(((unsigned)(i + 127) << 23) | ((unsigned)m << 7));
 }
 
-// The softmax's e^d: expf, or at level 6 exp_q of d * attn8::EXP_SCALE to nearest even (saturating,
-// so a masked score gives 0).
-template <bool IX>
+// Level 10 (§3 [A]): attn8::exp_s_bits, bit for bit. 2^(n / 2^16) as the float whose bits are
+// n*2^7 + 127*2^23 - attn8::EXP_S_C, the fraction landing in the mantissa linearly; 0 where the
+// exponent field would fall below 1.
+__device__ __forceinline__ float exp_s(int n) {
+    long long b = (long long)n * 128 + (127ll << 23) - 486408ll;
+    if (b < (1ll << 23)) return 0.0f;
+    return __uint_as_float((unsigned)min(b, 0x7f7fffffll));
+}
+
+// The softmax's e^d: expf (IX 0), or of d * attn8::EXP_SCALE to nearest even (saturating, so a
+// masked score gives 0) exp_q at level 6 (IX 1) and exp_s at level 10 (IX 2).
+template <int IX>
 __device__ __forceinline__ float sm_exp(float d) {
-    if (IX) return exp_q(__float2int_rn(d * (1.44269504088896340736f * 65536.0f)));
+    if (IX == 1) return exp_q(__float2int_rn(d * (1.44269504088896340736f * 65536.0f)));
+    if (IX == 2) return exp_s(__float2int_rn(d * (1.44269504088896340736f * 65536.0f)));
     return LX_EXP(d);
 }
 
-template <bool Q8, bool IX>
+template <bool Q8, int IX>
 __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const signed char* qq, const float* qd, const unsigned short* kc,
                                               const signed char* kq, const float* ksc, const unsigned short* vc,
                                               int nh, int nkv, const int* posp, float scale, int B) {
@@ -2112,19 +2122,25 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
 
 extern "C" __global__ void __launch_bounds__(128) attn_mma_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                              int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<false, false>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nh, nkv, posp, scale, B);
+    attn_mma_body<false, 0>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nh, nkv, posp, scale, B);
 }
 
 // Level 3: queries_q8's and keys_q8's bytes and scales for the scores, the f16 cache's values.
 extern "C" __global__ void __launch_bounds__(128) attn_mma_q8(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
                                                               const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<true, false>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
+    attn_mma_body<true, 0>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
 }
 
 // Level 6: level 3's, with the softmax's exponentials in integers (exp_q).
 extern "C" __global__ void __launch_bounds__(128) attn_mma_q8x(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
                                                                const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<true, true>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
+    attn_mma_body<true, 1>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
+}
+
+// Level 10: level 3's, with the softmax's exponentials first-order (exp_s).
+extern "C" __global__ void __launch_bounds__(128) attn_mma_q8s(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
+                                                               const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
+    attn_mma_body<true, 2>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nh, nkv, posp, scale, B);
 }
 "#);
 
@@ -2670,8 +2686,8 @@ fn load_kernels(ctx: &Arc<CudaContext>, fast: bool) -> Result<Kernels, String> {
         fast_tokens: km("q8_tokens")?,
         fast_swiglu: km("swiglu_tokens")?,
         attn_mma: km("attn_mma_h")?,
-        attn_q8: match (km("key_centre")?, km("keys_q8")?, km("queries_q8")?, km("attn_mma_q8")?, km("attn_mma_q8x")?) {
-            (Some(a), Some(b), Some(c), Some(d), Some(x)) => Some([a, b, c, d, x]),
+        attn_q8: match (km("key_centre")?, km("keys_q8")?, km("queries_q8")?, km("attn_mma_q8")?, km("attn_mma_q8x")?, km("attn_mma_q8s")?) {
+            (Some(a), Some(b), Some(c), Some(d), Some(x), Some(s)) => Some([a, b, c, d, x, s]),
             _ => None,
         },
         f32_matvec: k("f32_matvec")?,
@@ -2750,8 +2766,9 @@ struct Kernels {
     /// A prompt's attention over an f16 cache on tensor cores, on a card with mma over f16.
     attn_mma: Option<CudaFunction>,
     /// Warp level 3's: key_centre, keys_q8, queries_q8 and attn_mma_q8, on a card with mma over s8;
-    /// then level 6's attn_mma_q8x, the same with the softmax's exponentials in integers.
-    attn_q8: Option<[CudaFunction; 5]>,
+    /// then level 6's attn_mma_q8x, the same with the softmax's exponentials in integers, and level
+    /// 10's attn_mma_q8s, with them first-order.
+    attn_q8: Option<[CudaFunction; 6]>,
     f32_matvec: CudaFunction,
     /// Level 8's decode: one token at a time over G23's rotated 4-bit rows.
     q4h_matvec: CudaFunction,
@@ -3862,11 +3879,20 @@ impl Gpu {
     /// Level 7's gear on the card is REAP's masks (G24): without a MoE layer whose keep-list drops
     /// experts (a dense model such as the 0.6B, or an unpruned MoE), level 7 runs level 6's arithmetic
     /// and says 6, and so does level 8 without its rows. The level said is the highest whose gear runs.
+    /// Level 8's rows are any projection's: a sidecar may keep some at int8 (`warp-pack --int8`), q
+    /// among them, and the rest still run in 4 bits.
     pub fn warp_level(&self) -> u8 {
         let masked = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Moe { drop: Some(_), .. }));
         let seven = if masked { 7 } else { 6 };
+        let rotated = self.layers.iter().any(|l| {
+            let ffn = match &l.ffn {
+                DevFfn::Dense { gate, up, .. } => gate.q4h.is_some() || up.q4h.is_some(),
+                _ => false,
+            };
+            ffn || [&l.q, &l.k, &l.v, &l.o].iter().any(|m| m.q4h.is_some())
+        });
         match self.warp {
-            8.. if !self.layers.iter().any(|l| l.q.q4h.is_some()) => seven,
+            8.. if !rotated => seven,
             7 => seven,
             w => w,
         }
@@ -4880,9 +4906,13 @@ impl Gpu {
                 };
                 let qv = q.slice(q0..b * c.n_head * c.head_dim);
                 let bi = rows_q as i32;
-                if let (Some([centre_f, keys_f, queries_f, attn3_f, attn6_f]), Some((centre, kq, ks, qq, qd))) = (q8, q8_room.as_mut()) {
-                    // Level 6 (W-L6a) takes the softmax's exponentials in integers.
-                    let attn_f = if self.warp >= 6 { attn6_f } else { attn3_f };
+                if let (Some([centre_f, keys_f, queries_f, attn3_f, attn6_f, attn10_f]), Some((centre, kq, ks, qq, qd))) = (q8, q8_room.as_mut()) {
+                    // Level 6 (W-L6a) takes the softmax's exponentials in integers; level 10 first-order.
+                    let attn_f = match self.warp {
+                        10.. => attn10_f,
+                        6..=9 => attn6_f,
+                        _ => attn3_f,
+                    };
                     let (top, kvd) = ((pos0 + b) as i32, (c.n_kv * c.head_dim) as i32);
                     let heads = (rows_q * c.n_head) as i32;
                     let mut l2 = self.stream.launch_builder(centre_f);
@@ -7101,6 +7131,44 @@ mod tests {
         }
     }
 
+    /// The softmax's exponentials are the CPU's bits: level 6's `sm_exp<1>` is `attn8::exp_q` and
+    /// level 10's `sm_exp<2>` is `attn8::exp_s`, each of `attn8::exp_q_in(d)`, for 2^22 differences d
+    /// from 0 down to -48 and the edges: a masked score, a tiny one, and past the exponent's floor.
+    #[test]
+    fn the_cards_softmax_exponentials_are_the_cpus_bit_for_bit() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        let n = 1usize << 22;
+        let mut d: Vec<f32> = (0..n).map(|i| -(i as f32) * (48.0 / n as f32)).collect();
+        d.extend([-3.0e38f32, -1e-30, -0.0, -88.0, -90.0, -150.0, -1e4]);
+        let probe = r#"
+extern "C" __global__ void sm_exp_probe(float* q, float* s, const float* d, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) { q[i] = sm_exp<1>(d[i]); s[i] = sm_exp<2>(d[i]); }
+}
+"#;
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(format!("{}{probe}", super::KERNELS_MMA), opts).unwrap()).unwrap();
+        let k = m.load_function("sm_exp_probe").unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let ni = d.len() as i32;
+        let dd = stream.clone_htod(&d).unwrap();
+        let (mut q, mut s) = (stream.alloc_zeros::<f32>(d.len()).unwrap(), stream.alloc_zeros::<f32>(d.len()).unwrap());
+        let mut l = stream.launch_builder(&k);
+        l.arg(&mut q).arg(&mut s).arg(&dd).arg(&ni);
+        // SAFETY: q, s and d hold n floats; each thread reads and writes its own one.
+        unsafe { l.launch(LaunchConfig { grid_dim: ((ni as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        let (q, s) = (stream.clone_dtoh(&q).unwrap(), stream.clone_dtoh(&s).unwrap());
+        for (name, got, cpu) in [("exp_q", &q, crate::attn8::exp_q as fn(i32) -> f32), ("exp_s", &s, crate::attn8::exp_s)] {
+            let bad = d.iter().zip(got.iter()).find(|&(&x, g)| g.to_bits() != cpu(crate::attn8::exp_q_in(x)).to_bits());
+            assert!(bad.is_none(), "the card's {name} of {bad:?} is not the CPU's {:?}", bad.map(|(&x, _)| cpu(crate::attn8::exp_q_in(x))));
+        }
+    }
+
     #[test]
     fn every_sum_an_int8_mma_block_can_make_turns_to_the_float_a_cast_gives() {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
@@ -7281,6 +7349,49 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
         assert!(worst6 < 2e-3, "level 6's attention is {worst6} from the one exp_q's weights give");
         assert!(by_q < 0.25 * by_e, "level 6 is no nearer exp_q's weights ({by_q:e}) than the exact softmax's ({by_e:e})");
         assert!(got6.iter().zip(&got).any(|(a, b)| a.to_bits() != b.to_bits()), "level 6 attends as level 3 does");
+
+        // Level 10 (§3 [A]): the same walk weighed by attn8::exp_s. Nearer that than level 6's
+        // exp_q walk, by far.
+        let mut a10 = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+        let s_f = f("attn_mma_q8s");
+        let mut l = stream.launch_builder(&s_f);
+        l.arg(&mut a10).arg(&qq).arg(&qd).arg(&kq).arg(&ks).arg(&vc).arg(&nhi).arg(&nkvi).arg(&posp).arg(&scale).arg(&bi);
+        // SAFETY: as attn_mma_q8's launch above.
+        unsafe { l.launch(cfg) }.unwrap();
+        let got10 = stream.clone_dtoh(&a10).unwrap();
+        let walk = |e: &dyn Fn(f32) -> f64, i: usize| -> Vec<f64> {
+            let (kvh, pos) = ((i % nh) / g, p0 + i / nh);
+            let s: Vec<f32> = (0..=pos).map(|t| card_score(i, t)).collect();
+            let (mut m, mut sum, mut acc) = (-3.0e38f32, 0f64, vec![0f64; hd]);
+            for t0 in (0..=pos).step_by(64) {
+                let t1 = (t0 + 64).min(pos + 1);
+                let x = s[t0..t1].iter().fold(m, |a, &b| a.max(b));
+                let a = e(m - x);
+                sum *= a;
+                acc.iter_mut().for_each(|o| *o *= a);
+                for (t, &st) in (t0..t1).zip(&s[t0..t1]) {
+                    let w = e(st - x);
+                    sum += w;
+                    acc.iter_mut().enumerate().for_each(|(d, o)| *o += w * vh[t * kvd + kvh * hd + d].to_f32() as f64);
+                }
+                m = x;
+            }
+            acc.iter().map(|o| o / sum).collect()
+        };
+        let es = |x: f32| crate::attn8::exp_s(crate::attn8::exp_q_in(x)) as f64;
+        let (mut by_s, mut by_q6, mut worst10) = (0f64, 0f64, 0f64);
+        for i in 0..b * nh {
+            let (ws, wq) = (walk(&es, i), walk(&ex, i));
+            for d in 0..hd {
+                let g10 = got10[i * hd + d] as f64;
+                by_s += (g10 - ws[d]).powi(2);
+                by_q6 += (g10 - wq[d]).powi(2);
+                worst10 = worst10.max((g10 - ws[d]).abs());
+            }
+        }
+        println!("level 10: worst {worst10:e} from exp_s's weights; squared distance {by_s:e} to them, {by_q6:e} to exp_q's");
+        assert!(worst10 < 2e-3, "level 10's attention is {worst10} from the one exp_s's weights give");
+        assert!(by_s < 0.25 * by_q6, "level 10 is no nearer exp_s's weights ({by_s:e}) than exp_q's ({by_q6:e})");
     }
 
     #[test]

@@ -301,6 +301,31 @@ pub fn exp_q(n: i32) -> f32 {
     f32::from_bits(exp_q_bits(n))
 }
 
+/// Level 10's exponent's constant, in units of the f32 mantissa's last place: Schraudolph's 60801 on
+/// a double's 20-bit high word, times 8. It minimises the RMS relative error over an octave: 1.770%,
+/// 3.94% at worst (`scripts/schraudolph.py` in the run's materials).
+pub const EXP_S_C: i64 = 486_408;
+
+/// Level 10's first-order exponential (docs/WARP_GEARBOX.md §3, Schraudolph) on [`exp_q_in`]'s input,
+/// as f32 bits: 2^(n / 2^16) as the float whose bits are n·2^7 + 127·2^23 − [`EXP_S_C`], the whole
+/// part landing in the exponent field and the fraction in the mantissa as it is, linearly. The error
+/// repeats each octave, so it cancels in a softmax's division and only there: never for SiLU. 0 where
+/// the exponent field would fall below 1. The card's `exp_s` is this, bit for bit.
+#[inline]
+pub fn exp_s_bits(n: i32) -> u32 {
+    let b = ((n as i64) << 7) + (127 << 23) - EXP_S_C;
+    if b < 1 << 23 {
+        return 0;
+    }
+    b.min(0x7f7f_ffff) as u32
+}
+
+/// [`exp_s_bits`] as the f32 it is.
+#[inline]
+pub fn exp_s(n: i32) -> f32 {
+    f32::from_bits(exp_s_bits(n))
+}
+
 /// [`exp_q`] over a row.
 pub fn exp_q_row(n: &[i32], out: &mut [f32]) {
     for (o, &v) in out.iter_mut().zip(n) {
@@ -333,6 +358,31 @@ mod tests {
         assert_eq!(exp_q_in(-3.0e38), i32::MIN, "a masked score");
         let x = -1.5f32;
         assert!((exp_q(exp_q_in(x)) / x.exp() - 1.0).abs() < 0.0027, "e^x through the scale");
+    }
+
+    /// Level 10: within Schraudolph's bounds of 2^x over an octave (1.770% rms, 3.94% at worst), the
+    /// same error every octave (one octave down is exactly half), never rising as n falls, and 0 where
+    /// the exponent field would fall below 1.
+    #[test]
+    fn the_first_order_exp2_is_within_schraudolphs_bounds_and_the_same_each_octave() {
+        let (mut sq, mut worst, mut prev) = (0f64, 0f64, f32::INFINITY);
+        for n in (-65536..=0).rev() {
+            let got = exp_s(n);
+            assert!(got <= prev, "exp_s({n}) = {got} rises past exp_s({}) = {prev}", n + 1);
+            prev = got;
+            let r = got as f64 / (n as f64 / 65536.0).exp2() - 1.0;
+            sq += r * r;
+            worst = worst.max(r.abs());
+            for k in 1..=60 {
+                assert_eq!(exp_s(n - (k << 16)), got * (-(k as f32)).exp2(), "exp_s({n}) and {k} octaves down");
+            }
+        }
+        let rms = (sq / 65537.0).sqrt();
+        assert!((0.0176..0.0178).contains(&rms), "rms relative error {rms}");
+        assert!((0.0393..0.0395).contains(&worst), "worst relative error {worst}");
+        assert_eq!(exp_s(-126 * 65536 - 65536), 0.0, "the exponent field would be 0");
+        assert_eq!(exp_s(i32::MIN), 0.0, "a masked score");
+        assert!(exp_s(-125 * 65536) > 0.0);
     }
 
     fn xorshift(mut s: u64) -> impl FnMut() -> u64 {

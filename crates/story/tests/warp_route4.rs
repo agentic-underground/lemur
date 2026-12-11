@@ -10,7 +10,8 @@ const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 
 /// `lemur <args>`'s stdout and stderr, which must exit 0.
 fn run(args: &[&str]) -> (String, String) {
-    let out = Run::spawn(Command::new(lemur_bin()).args(args)).wait();
+    // Level 8 is held for users; this story measures it, so it lets the held level run.
+    let out = Run::spawn(Command::new(lemur_bin()).args(args).env("LEMUR_WARP_HELD", "1")).wait();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "lemur {args:?} exited {:?}\n{err}", out.status);
     (String::from_utf8_lossy(&out.stdout).into_owned(), err)

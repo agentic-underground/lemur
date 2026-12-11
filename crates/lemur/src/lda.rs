@@ -7,14 +7,14 @@
 //! sidecar; the router that runs fewer experts reads it with `Lda::read` and applies it.
 
 use crate::qwen3::{experts_ffn, route, Moe, Qwen3, Seen};
-use crate::warp_pack::{Inputs, Section, Sidecar};
+use crate::warp_pack::{Collect, Inputs, Section, Sidecar};
 use std::collections::BTreeMap;
 
 /// The sidecar section's name.
 pub const SECTION: &str = "moe.lda";
 
 /// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = 256;
+const CHUNK: usize = crate::warp_pack::CALIB_CHUNK;
 
 /// The fewer-expert counts fitted for a layer that runs `used`: three quarters and half of it (the
 /// 30B's 8: 6 and 4), each at least one and below `used`.
@@ -93,26 +93,43 @@ fn moe_out(net: &Qwen3, file: &[u8], m: &Moe, h: &[f32], chosen: &[(usize, f32)]
 /// `a` then `b`, `d_model` little-endian f32 each. Meta: `{d_model, tokens, records: [[layer, k,
 /// offset]...]}`, records in order of layer, then k from the most experts down.
 pub fn fill(net: &Qwen3, file: &[u8], tokens: &[u32], s: &mut Section) -> Result<serde_json::Value, String> {
-    let d = net.cfg.d_model;
-    let mut sums: BTreeMap<(usize, std::cmp::Reverse<usize>), Moments> = BTreeMap::new();
-    let mut tap = |li: usize, seen: Seen<'_>| {
+    crate::warp_pack::fill_alone(net, file, tokens, collector(net, file, tokens.len()), s)
+}
+
+/// [`fill`]'s state while the calibration text is read.
+pub(crate) fn collector<'m>(net: &'m Qwen3, file: &'m [u8], tokens: usize) -> Box<dyn Collect + 'm> {
+    Box::new(Fits { net, file, tokens, sums: BTreeMap::new() })
+}
+
+struct Fits<'m> {
+    net: &'m Qwen3,
+    file: &'m [u8],
+    tokens: usize,
+    sums: BTreeMap<(usize, std::cmp::Reverse<usize>), Moments>,
+}
+
+impl Collect for Fits<'_> {
+    fn see(&mut self, li: usize, seen: Seen<'_>) {
         let Seen::Moe { m, h, score } = seen else { return };
-        let full = moe_out(net, file, m, h, &route(&mut score.to_vec(), m.used));
+        let d = self.net.cfg.d_model;
+        let full = moe_out(self.net, self.file, m, h, &route(&mut score.to_vec(), m.used));
         for k in ks(m.used) {
-            let fewer = moe_out(net, file, m, h, &route(&mut score.to_vec(), k));
-            sums.entry((li, std::cmp::Reverse(k))).or_insert_with(|| Moments::new(d)).add(&fewer, &full);
+            let fewer = moe_out(self.net, self.file, m, h, &route(&mut score.to_vec(), k));
+            self.sums.entry((li, std::cmp::Reverse(k))).or_insert_with(|| Moments::new(d)).add(&fewer, &full);
         }
-    };
-    net.calibrate(file, tokens, CHUNK, &mut tap)?;
-    let mut records = Vec::new();
-    for ((layer, std::cmp::Reverse(k)), m) in &sums {
-        let (a, b) = m.fit();
-        let at = s.position();
-        let bytes: Vec<u8> = a.iter().chain(&b).flat_map(|v| v.to_le_bytes()).collect();
-        s.write(&bytes)?;
-        records.push(serde_json::json!([layer, k, at]));
     }
-    Ok(serde_json::json!({ "d_model": d, "tokens": tokens.len(), "records": records }))
+
+    fn write(self: Box<Self>, s: &mut Section) -> Result<serde_json::Value, String> {
+        let mut records = Vec::new();
+        for ((layer, std::cmp::Reverse(k)), m) in &self.sums {
+            let (a, b) = m.fit();
+            let at = s.position();
+            let bytes: Vec<u8> = a.iter().chain(&b).flat_map(|v| v.to_le_bytes()).collect();
+            s.write(&bytes)?;
+            records.push(serde_json::json!([layer, k, at]));
+        }
+        Ok(serde_json::json!({ "d_model": self.net.cfg.d_model, "tokens": self.tokens, "records": records }))
+    }
 }
 
 /// The LDA corrections a sidecar holds, by (layer, k).
@@ -220,8 +237,8 @@ mod tests {
             }
         }
         let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        assert_eq!(skip(&net, &Inputs { calib: None }).as_deref(), Some("no calibration text (--calib FILE)"));
-        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens) }), None);
+        assert_eq!(skip(&net, &Inputs { calib: None, ..Default::default() }).as_deref(), Some("no calibration text (--calib FILE)"));
+        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens), ..Default::default() }), None);
         // Its own directory per call: tests run in parallel in one process, and each removes its own.
         static CALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let call = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

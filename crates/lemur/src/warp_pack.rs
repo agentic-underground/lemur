@@ -10,6 +10,7 @@
 //! the tail is on disk, so a pack that dies leaves no `.warp` a run could read half of.
 
 use crate::gguf::Gguf;
+use crate::qwen3::{Qwen3, Seen};
 use memmap2::Mmap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -113,27 +114,61 @@ pub fn path_for(model: &Path) -> PathBuf {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Inputs<'a> {
     pub calib: Option<&'a [u32]>,
+    /// The projections `proj.q4h` leaves at int8 by name (`--int8`, `q4h::fill_keeping`).
+    pub int8: &'a [String],
 }
 
 /// One section `lemur warp-pack` can make: `skip` says why this model gets none (None when it
 /// applies), `fill` writes it and returns its `meta`. A gear that reads the sidecar adds its entry
-/// to [`PRODUCERS`].
+/// to [`PRODUCERS`]. A section fitted to the calibration text also has a `collect`: then
+/// [`pack_with`] reads the text once for every such section, not once each.
 pub struct Producer {
     pub name: &'static str,
     pub skip: fn(&crate::Model, &Inputs) -> Option<String>,
     pub fill: fn(&crate::Model, &Inputs, &mut Section) -> Result<serde_json::Value, String>,
+    pub(crate) collect: Option<Collector>,
+}
+
+/// The chunk every calibrated section reads the calibration text in, so one read serves them all.
+pub(crate) const CALIB_CHUNK: usize = 256;
+
+/// A calibrated section while the calibration text is read: `see` keeps what it needs of what each
+/// layer shows (`Seen`), and `write` writes the section once the text is done.
+pub(crate) trait Collect {
+    fn see(&mut self, li: usize, seen: Seen<'_>);
+    fn write(self: Box<Self>, s: &mut Section) -> Result<serde_json::Value, String>;
+}
+
+/// Makes a calibrated section's [`Collect`] for a calibration text of `tokens` tokens.
+pub(crate) type Collector = for<'m> fn(&'m Qwen3, &'m [u8], usize) -> Box<dyn Collect + 'm>;
+
+/// Read `tokens` through the model once, every one of `all` seeing every layer, in turn.
+pub(crate) fn calibrate_all(net: &Qwen3, file: &[u8], tokens: &[u32], all: &mut [Box<dyn Collect + '_>]) -> Result<(), String> {
+    net.calibrate(file, tokens, CALIB_CHUNK, &mut |li: usize, seen: Seen<'_>| {
+        for c in all.iter_mut() {
+            c.see(li, seen);
+        }
+    })
+}
+
+/// One calibrated section on its own: the text read for `c` alone, then its bytes.
+pub(crate) fn fill_alone(net: &Qwen3, file: &[u8], tokens: &[u32], c: Box<dyn Collect + '_>, s: &mut Section) -> Result<serde_json::Value, String> {
+    let mut all = [c];
+    calibrate_all(net, file, tokens, &mut all)?;
+    let [c] = all;
+    c.write(s)
 }
 
 /// Every section `lemur warp-pack` knows how to make, in the order it writes them.
 pub const PRODUCERS: &[Producer] = &[
-    Producer { name: crate::q4::SECTION, skip: q4_skip, fill: q4_fill },
-    Producer { name: crate::q4h::SECTION, skip: q4h_skip, fill: q4h_fill },
-    Producer { name: crate::q4h::EXPERT_SECTION, skip: expert_q4h_skip, fill: expert_q4h_fill },
-    Producer { name: crate::lda::SECTION, skip: lda_skip, fill: lda_fill },
-    Producer { name: crate::reap::SECTION, skip: reap_skip, fill: reap_fill },
-    Producer { name: crate::teal::SECTION, skip: teal_skip, fill: teal_fill },
-    Producer { name: crate::layer_drop::SECTION, skip: drop_skip, fill: drop_fill },
-    Producer { name: crate::clip::SECTION, skip: clip_skip, fill: clip_fill },
+    Producer { name: crate::q4::SECTION, skip: q4_skip, fill: q4_fill, collect: None },
+    Producer { name: crate::q4h::SECTION, skip: q4h_skip, fill: q4h_fill, collect: None },
+    Producer { name: crate::q4h::EXPERT_SECTION, skip: expert_q4h_skip, fill: expert_q4h_fill, collect: None },
+    Producer { name: crate::lda::SECTION, skip: lda_skip, fill: lda_fill, collect: Some(crate::lda::collector) },
+    Producer { name: crate::reap::SECTION, skip: reap_skip, fill: reap_fill, collect: Some(crate::reap::collector) },
+    Producer { name: crate::teal::SECTION, skip: teal_skip, fill: teal_fill, collect: Some(crate::teal::collector) },
+    Producer { name: crate::layer_drop::SECTION, skip: drop_skip, fill: drop_fill, collect: Some(crate::layer_drop::collector) },
+    Producer { name: crate::clip::SECTION, skip: clip_skip, fill: clip_fill, collect: Some(crate::clip::collector) },
 ];
 
 fn clip_skip(m: &crate::Model, i: &Inputs) -> Option<String> {
@@ -148,8 +183,8 @@ fn q4h_skip(m: &crate::Model, _: &Inputs) -> Option<String> {
     crate::q4h::skip(&m.net)
 }
 
-fn q4h_fill(m: &crate::Model, _: &Inputs, s: &mut Section) -> Result<serde_json::Value, String> {
-    crate::q4h::fill(&m.net, &m.map, s)
+fn q4h_fill(m: &crate::Model, i: &Inputs, s: &mut Section) -> Result<serde_json::Value, String> {
+    crate::q4h::fill_keeping(&m.net, &m.map, i.int8, s)
 }
 
 fn expert_q4h_skip(m: &crate::Model, _: &Inputs) -> Option<String> {
@@ -225,9 +260,32 @@ pub fn pack_with(model: &crate::Model, out: &Path, producers: &[Producer], input
     if todo.is_empty() {
         return Ok(report);
     }
+    // Every calibrated section from one read of the text, before the file is begun.
+    let tokens = inputs.calib.unwrap_or_default();
+    let mut collected: Vec<Box<dyn Collect + '_>> = Vec::new();
+    let slots: Vec<Option<usize>> = todo
+        .iter()
+        .map(|p| {
+            p.collect.map(|make| {
+                collected.push(make(&model.net, &model.map, tokens.len()));
+                collected.len() - 1
+            })
+        })
+        .collect();
+    if !collected.is_empty() {
+        calibrate_all(&model.net, &model.map, tokens, &mut collected).map_err(|e| format!("warp-pack: {e}"))?;
+    }
+    let mut collected: Vec<Option<Box<dyn Collect + '_>>> = collected.into_iter().map(Some).collect();
     let mut w = Writer::create(out, model.fingerprint())?;
-    for p in todo {
-        if let Err(e) = w.section(p.name, |s| (p.fill)(model, inputs, s)) {
+    for (p, slot) in todo.into_iter().zip(slots) {
+        let written = match slot {
+            Some(i) => {
+                let c = collected[i].take().expect("each collector is written once");
+                w.section(p.name, |s| c.write(s))
+            }
+            None => w.section(p.name, |s| (p.fill)(model, inputs, s)),
+        };
+        if let Err(e) = written {
             w.abandon();
             return Err(format!("warp-pack: {}: {e}", p.name));
         }
@@ -523,6 +581,64 @@ mod tests {
         w.abandon();
         assert_eq!(std::fs::read(&p).unwrap(), before);
         assert!(!p.with_extension("warp.tmp").exists());
+    }
+
+    /// Every calibrated section, each made on its own and then all made together, into two sidecars.
+    fn calibrated_alone_and_together() -> (Sidecar, Sidecar, usize, usize) {
+        let mut s = 0x0f05_ed0c_a11b_0001u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, true, true], 8, 64, 96);
+        // More than one chunk, the last one short.
+        let tokens: Vec<u32> = (0..CALIB_CHUNK + 40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let calibrated: Vec<&Producer> = PRODUCERS.iter().filter(|p| p.collect.is_some()).collect();
+        assert_eq!(calibrated.len(), 5, "lda, reap, teal, layer drop and clip");
+        let d = dir();
+        let before = crate::qwen3::calibrations();
+        let alone = d.join("alone.warp");
+        let mut w = Writer::create(&alone, MODEL).unwrap();
+        for p in &calibrated {
+            let c = (p.collect.unwrap())(&net, &file, tokens.len());
+            w.section(p.name, |s| fill_alone(&net, &file, &tokens, c, s)).unwrap();
+        }
+        w.finish().unwrap();
+        let reads_alone = crate::qwen3::calibrations() - before;
+        let before = crate::qwen3::calibrations();
+        let together = d.join("together.warp");
+        let mut all: Vec<Box<dyn Collect + '_>> = calibrated.iter().map(|p| (p.collect.unwrap())(&net, &file, tokens.len())).collect();
+        calibrate_all(&net, &file, &tokens, &mut all).unwrap();
+        let mut w = Writer::create(&together, MODEL).unwrap();
+        for (p, c) in calibrated.iter().zip(all) {
+            w.section(p.name, |s| c.write(s)).unwrap();
+        }
+        w.finish().unwrap();
+        let reads_together = crate::qwen3::calibrations() - before;
+        (Sidecar::open(&alone, MODEL).unwrap(), Sidecar::open(&together, MODEL).unwrap(), reads_alone, reads_together)
+    }
+
+    #[test]
+    fn every_calibrated_section_comes_from_one_read_of_the_calibration_text() {
+        let (_, _, alone, together) = calibrated_alone_and_together();
+        assert_eq!(alone, 5, "made one at a time, each section reads the text itself");
+        assert_eq!(together, 1, "made together, the five sections share one read of the text");
+    }
+
+    #[test]
+    fn a_calibrated_section_made_with_the_others_is_the_bytes_it_is_alone() {
+        let (alone, together, _, _) = calibrated_alone_and_together();
+        let names: Vec<&str> = alone.names().collect();
+        assert_eq!(names, together.names().collect::<Vec<_>>());
+        for n in names {
+            let (a, am) = alone.section(n).unwrap();
+            let (t, tm) = together.section(n).unwrap();
+            assert!(!a.is_empty(), "{n} wrote something");
+            assert_eq!(a, t, "{n}: the same bytes");
+            assert_eq!(am, tm, "{n}: the same meta");
+        }
     }
 
     #[test]

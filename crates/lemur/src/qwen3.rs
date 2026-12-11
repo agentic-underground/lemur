@@ -748,6 +748,7 @@ impl Qwen3 {
         if tokens.is_empty() {
             return Err("calibration: no tokens".into());
         }
+        CALIBRATIONS.with(|n| n.set(n.get() + 1));
         let mut s = self.session(tokens.len(), KvType::F32);
         for part in tokens.chunks(chunk.max(1)) {
             self.forward_chunk(file, &mut s, part, None, None, Some(&mut *tap));
@@ -1818,7 +1819,8 @@ pub(crate) fn attention_chunk<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: us
 /// `softmax_q`, the integer base-2 exponential the card shares (`attn8::exp_q`, G15 W-L6a); from 9, where the CPU has
 /// AVX-VNNI and the head is a multiple of 8 wide, u8 P x i8 V weighted sums (`attn8::ValsQ8`, G15
 /// W-L9a): each softmax row rounded to u8 with a dither by position, the values to i8 at one scale a
-/// dimension. Level 0 is the default's bits.
+/// dimension; at 10 the softmax `softmax_s`, the first-order exponential (`attn8::exp_s`, §3 [A]).
+/// Level 0 is the default's bits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, att: &mut [f32], team: Option<&Team>) {
     let Heads { hd, nh, nkv } = s;
@@ -1956,19 +1958,13 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
     // same row, so the same bits as a region of its own, without that region's wait and its pass
     // over every score.
     let rows = Shared(sc.as_mut_ptr());
-    let (warp, softq) = (level >= 1, level >= 6);
+    let soft = softmax_at(level);
     // Query i's head h's row of n(i) scores, its softmax taken; this task's alone (see above).
     let row = |i: usize, h: usize| -> &[f32] {
         // SAFETY: row (i, h) lies inside `sc`, and only the task holding query i and head h's
         // key/value head touches it, here, once.
         let r = unsafe { std::slice::from_raw_parts_mut(rows.at(off[i] + h * n(i)), n(i)) };
-        if softq {
-            softmax_q(r)
-        } else if warp {
-            softmax_warp(r)
-        } else {
-            softmax(r)
-        }
+        soft(r);
         r
     };
     let out = Shared(att.as_mut_ptr());
@@ -2621,10 +2617,35 @@ pub(crate) fn cpu_warp_level() -> u8 {
 /// 1/sum. The maximum's weight before the multiply is exactly 1. Each weight is within 0.27% of
 /// e^(score - max) (`attn8`'s bound), so within about twice that of `softmax`'s after the sum.
 pub fn softmax_q(x: &mut [f32]) {
+    softmax_exp2(x, crate::attn8::exp_q)
+}
+
+/// Softmax for --warp level 10 (docs/WARP_GEARBOX.md §3 [A], G15): `softmax_q` with the first-order
+/// exponential `attn8::exp_s` in place of `exp_q`, the card's kernel sharing it bit for bit. Each
+/// exponential is within 3.94% of e^(score - max), 1.770% rms, and the error repeats each octave, so
+/// a weight's is what remains of that after the division by the sum. The maximum's weight before
+/// the multiply is `exp_s(0)`, not 1.
+pub fn softmax_s(x: &mut [f32]) {
+    softmax_exp2(x, crate::attn8::exp_s)
+}
+
+/// The prompt softmax at --warp level `level`: `softmax` at 0, `softmax_warp` from 1, `softmax_q`
+/// from 6 and `softmax_s` from 10.
+pub(crate) fn softmax_at(level: u8) -> fn(&mut [f32]) {
+    match level {
+        0 => softmax,
+        1..=5 => softmax_warp,
+        6..=9 => softmax_q,
+        _ => softmax_s,
+    }
+}
+
+/// `softmax_q`'s arithmetic with base-2 exponential `e` of `attn8::exp_q_in`'s fixed-point input.
+fn softmax_exp2(x: &mut [f32], e: fn(i32) -> f32) {
     let m = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for v in x.iter_mut() {
-        *v = crate::attn8::exp_q(crate::attn8::exp_q_in(*v - m));
+        *v = e(crate::attn8::exp_q_in(*v - m));
         sum += *v;
     }
     let inv = 1.0 / sum;
@@ -2866,6 +2887,7 @@ impl Site {
 /// What a calibration pass (`Qwen3::calibrate`) sees as a layer runs on the CPU, for a chunk of `b`
 /// rows: in order, the layer's input rows, each site's input (`Act`), each MoE row before its experts
 /// run, and the layer's output rows.
+#[derive(Clone, Copy)]
 pub(crate) enum Seen<'t> {
     /// The residual rows the layer reads, `b` of `d_model`.
     Input(&'t [f32]),
@@ -2875,6 +2897,17 @@ pub(crate) enum Seen<'t> {
     Moe { m: &'t Moe, h: &'t [f32], score: &'t [f32] },
     /// The residual rows the layer writes, `b` of `d_model`.
     Output(&'t [f32]),
+}
+
+thread_local! {
+    /// How many times this thread has read a calibration text through the model.
+    static CALIBRATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read a calibration text through the model (`Qwen3::calibrate`):
+/// a `warp-pack` costs that many forwards of the whole text.
+pub(crate) fn calibrations() -> usize {
+    CALIBRATIONS.with(|n| n.get())
 }
 
 /// A calibration pass's tap: the layer's index among all layers, and what it saw.
@@ -5014,6 +5047,56 @@ pub(crate) mod tests {
             check("f16 cache", run(5, &q, &kh, &vh, pos0, b, s, None), run(6, &q, &kh, &vh, pos0, b, s, None), run(6, &q, &kh, &vh, pos0, b, s, Some(&team)));
         }
     }
+
+    /// --warp level 10 (§3 [A], G15): a prompt chunk's softmax is `softmax_s`, the first-order
+    /// exponential, and level 9's is still `softmax_q`. Row by row, the level's softmax gives those
+    /// bits; with either cache, on the int8 path (hd 128) and off it (hd 20), level 10's attention is
+    /// the same bits on the pool and on a team, differs from level 9's, and is within `SOFTS_TOL` of it.
+    #[test]
+    fn warp_ten_takes_a_chunks_softmax_through_the_first_order_exp2_and_nine_does_not() {
+        let mut rnd = xorshift(0x0015_6e2a_e5ce_0010);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let x: Vec<f32> = (0..300).map(|_| 8.0 * f()).collect();
+        for (level, want) in [(9u8, softmax_q as fn(&mut [f32])), (10, softmax_s)] {
+            let (mut got, mut w) = (x.clone(), x.clone());
+            softmax_at(level)(&mut got);
+            want(&mut w);
+            assert!(bits(&got) == bits(&w), "level {level}'s row softmax is not the one it names");
+        }
+        let (mut q6, mut s10) = (x.clone(), x.clone());
+        softmax_q(&mut q6);
+        softmax_s(&mut s10);
+        assert!(bits(&q6) != bits(&s10), "the case tells the two exponentials apart");
+        let team = crate::threads::Team::new(4, crate::threads::PARK_AFTER);
+        #[allow(clippy::too_many_arguments)]
+        fn run<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: &[E], pos0: usize, b: usize, s: Heads, t: Option<&crate::threads::Team>) -> Vec<f32> {
+            let mut att = vec![f32::NAN; b * s.nh * s.hd];
+            attention_chunk_at(level, q, kc, vc, pos0, b, s, &mut att, t);
+            att
+        }
+        for (hd, nh, nkv) in [(128, 16, 8), (20, 3, 1)] {
+            let s = Heads { hd, nh, nkv };
+            let (kvd, qd, cap, pos0, b) = (s.nkv * s.hd, s.nh * s.hd, 300, 71, 64);
+            let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f() + 2.0).collect();
+            let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+            let q: Vec<f32> = (0..b * qd).map(|_| 6.0 * f()).collect();
+            let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+            let check = |name: &str, nine: Vec<f32>, ten: Vec<f32>, ten_team: Vec<f32>| {
+                assert!(bits(&ten) == bits(&ten_team), "hd {hd}, {name}: level 10 on the pool and on a team differ");
+                assert!(bits(&ten) != bits(&nine), "hd {hd}, {name}: level 10 gave level 9's bits, so the first-order exp2 is not in use");
+                let worst = nine.iter().zip(&ten).map(|(a, c)| (a - c).abs()).fold(0f32, f32::max);
+                println!("hd {hd}, {name}: level 10 is {worst} off level 9 at worst");
+                assert!(worst < SOFTS_TOL, "hd {hd}, {name}: level 10 is {worst} off level 9 at worst");
+            };
+            check("f32 cache", run(9, &q, &kf, &vf, pos0, b, s, None), run(10, &q, &kf, &vf, pos0, b, s, None), run(10, &q, &kf, &vf, pos0, b, s, Some(&team)));
+            check("f16 cache", run(9, &q, &kh, &vh, pos0, b, s, None), run(10, &q, &kh, &vh, pos0, b, s, None), run(10, &q, &kh, &vh, pos0, b, s, Some(&team)));
+        }
+    }
+
+    /// Level 10's largest deviation from level 9 on `warp_ten_takes…`'s case, values in [-1, 1]:
+    /// measured at 1.23e-2 (hd 20) to 2.06e-2 (hd 128, f32 cache), given twice that.
+    const SOFTS_TOL: f32 = 0.042;
 
     /// Level 6's largest deviation from level 5 on `warp_six_takes…`'s case, values in [-1, 1]:
     /// measured at 9.7e-4 (hd 128, f32 cache) to 1.00e-3 (hd 128, f16), given twice that.

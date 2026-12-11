@@ -35,7 +35,7 @@ impl WarpSpeed {
 }
 
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
-use lemur::{warp_is_built, WARP_BUILT};
+use lemur::{warp_held, warp_is_built, WARP_BUILT, WARP_HELD};
 
 /// Whether a run drafts tokens and verifies them in one pass: with --speculate or --draft-model, and
 /// never with --no-speculate. Off by default because on the 30B it decodes at half the speed of one
@@ -46,12 +46,56 @@ fn speculates(a: &RunArgs) -> bool {
 }
 
 /// Each warp level's name, level 1 first (docs/WARP_GEARBOX.md §5): `--warp-speed=int4` is level 5.
-const WARP_NAMES: [&str; 10] = ["int8", "int8-cpu", "int8-attn", "route6", "int4", "intexp", "prune", "route4", "int8-pv", "max"];
+/// What each warp level from 3 adds, level 3 first: `warp_help` says the built ones.
+const WARP_ADDS: [&str; 8] = [
+    "adds int8 attention scores",
+    "runs each MoE token through 3/4 of its experts (6 of 8)",
+    "runs the card's experts in 4 bits from the model's .warp sidecar, which it builds once if missing",
+    "takes the softmax's exponentials in integers (base 2), on the card and the CPU alike",
+    "prunes: a MoE model routes among the experts its sidecar's keep-lists keep, and decode skips the inputs under the sidecar's thresholds",
+    "routes each MoE token through 4 of its experts, and reads the prompt and decodes q, k, v, o, gate and up as rotated 4-bit rows from the sidecar",
+    "weighs the attention's values in int8 by its probabilities in u8",
+    "is every gear at once",
+];
+
+/// --warp-speed's help: the switch, its names, and what each level built so far adds.
+fn warp_help() -> String {
+    let adds: Vec<String> = (3..=WARP_BUILT).map(|l| format!("level {l} {}", WARP_ADDS[l as usize - 3])).collect();
+    let held: Vec<String> = WARP_HELD.iter().filter(|h| warp_is_built(h.level)).map(|h| format!("{} ({})", h.level, h.tag)).collect();
+    let held = if held.is_empty() { String::new() } else { format!("; held: {}", held.join(", ")) };
+    format!(
+        "Read the prompt faster on the card, AND CHANGE THE TEXT: a model wholly in VRAM, on a card with int8 tensor \
+         cores, multiplies the prompt's matrices in int8 with one scale per weight row and one per token, instead of the \
+         exact default's scale per 32 values. The answer can differ from the default's and from the CPU's. Off by \
+         default. Elsewhere it says so and does nothing. About 0.45 GB more VRAM on Qwen3-0.6B. LEVEL is 1 to 10, after \
+         = or a space, or its name: {}. Bare is level 1. Built so far: 1 to {WARP_BUILT}{held}. Each level adds to the one \
+         below: {}. --warp and --fast-prompt are the same switch.",
+        WARP_NAMES.join(" "),
+        adds.join("; ")
+    )
+}
+
+const WARP_NAMES: [&str; 10] =["int8", "int8-cpu", "int8-attn", "route6", "int4", "intexp", "prune", "route4", "int8-pv", "max"];
+
+/// `LEMUR_WARP_HELD=1` lets a held level run: for measuring a fix, and not in the help.
+const WARP_HELD_ENV: &str = "LEMUR_WARP_HELD";
 
 fn warp_level(s: &str) -> Result<WarpSpeed, String> {
+    warp_level_with(s, std::env::var_os(WARP_HELD_ENV).is_some_and(|v| v == "1"))
+}
+
+/// The one line a held level that runs anyway prints first.
+fn held_line(w: WarpSpeed) -> Option<String> {
+    warp_held(w.0).map(|h| format!("lemur: warp level {} is held, because {}; it runs because {WARP_HELD_ENV}=1", h.level, h.why))
+}
+
+fn warp_level_with(s: &str, held_ok: bool) -> Result<WarpSpeed, String> {
     let named = WARP_NAMES.iter().position(|n| *n == s).map(|i| i as i64 + 1);
     match named.map_or_else(|| s.parse::<i64>(), Ok) {
-        Ok(n @ 1..=10) if warp_is_built(n as u8) => Ok(WarpSpeed(n as u8)),
+        Ok(n @ 1..=10) if warp_is_built(n as u8) => match warp_held(n as u8) {
+            Some(h) if !held_ok => Err(format!("--warp-speed={n} is held: {}. The highest level available is {}.", h.why, h.instead)),
+            _ => Ok(WarpSpeed(n as u8)),
+        },
         Ok(n @ 1..=10) => Err(format!("warp level {n} is not built yet; the highest built is {WARP_BUILT}")),
         _ => Err(format!("{s} is not a warp level: a level is 1 to 10, or its name: {}", WARP_NAMES.join(", "))),
     }
@@ -105,6 +149,10 @@ struct WarpPackArgs {
     /// any rail scores.
     #[arg(long, value_name = "FILE")]
     calib: Option<PathBuf>,
+    /// Projections to keep at int8 in the rotated 4-bit section (proj.q4h), by name, comma-separated:
+    /// q, k, v, o, gate, up, down. A run at level 8 and up reads those as the model's own int8 rows.
+    #[arg(long, value_name = "MATRICES", value_delimiter = ',')]
+    int8: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -125,6 +173,11 @@ struct TuneArgs {
     /// The most VRAM, in MiB by NVML's account, a placement may hold. Default: no limit.
     #[arg(long, value_name = "MIB")]
     vram_budget: Option<f64>,
+    /// The most a placement may read from the SSD for each token it decodes, in MiB, as tune
+    /// measures it: a placement past it is "over_ssd_budget" and cannot win. For a laptop on
+    /// battery, or an SSD whose wear matters. Default: no limit.
+    #[arg(long, value_name = "MIB")]
+    ssd_budget: Option<f64>,
     /// Tokens decoded per measurement (end-of-turn is ignored, so exactly this many).
     #[arg(long, default_value_t = 128)]
     max_tokens: usize,
@@ -221,17 +274,8 @@ struct RunArgs {
     /// example --draft-model qwen3-0.6b beside a Qwen3-30B.
     #[arg(long, value_name = "MODEL")]
     draft_model: Option<String>,
-    /// Read the prompt faster on the card, AND CHANGE THE TEXT: a model wholly in VRAM, on a card
-    /// with int8 tensor cores, multiplies the prompt's matrices in int8 with one scale per weight row
-    /// and one per token, instead of the exact default's scale per 32 values. The answer can differ
-    /// from the default's and from the CPU's; decode is unchanged. Off by default. Elsewhere it says
-    /// so and does nothing. About 0.45 GB more VRAM on Qwen3-0.6B.
-    /// LEVEL is 1 to 10, after = or a space, or its name: int8 int8-cpu int8-attn route6 int4 intexp
-    /// prune route4 int8-pv max. Bare is level 1. Built so far: 1 to 5. Level 3 adds int8 attention
-    /// scores; level 4 runs each MoE token through 3/4 of its experts (6 of 8); level 5 runs the card's
-    /// experts in 4 bits from the model's .warp sidecar, which it builds once if missing.
-    /// --warp and --fast-prompt are the same switch.
-    #[arg(long = "warp-speed", value_name = "LEVEL", aliases = ["warp", "fast-prompt"], num_args = 0..=1, require_equals = true, default_missing_value = "int8", value_parser = warp_level)]
+    /// `warp_help`: written from WARP_BUILT, so the levels it describes are the levels that run.
+    #[arg(long = "warp-speed", value_name = "LEVEL", aliases = ["warp", "fast-prompt"], num_args = 0..=1, require_equals = true, default_missing_value = "int8", value_parser = warp_level, help = warp_help())]
     warp_speed: Option<WarpSpeed>,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
@@ -265,6 +309,14 @@ fn main() -> ExitCode {
         std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     }
     let cli = parse_cli(std::env::args()).unwrap_or_else(|e| e.exit());
+    let warp = match &cli.cmd {
+        Cmd::Run(a) => a.warp_speed,
+        Cmd::Score(a) => a.run.warp_speed,
+        _ => None,
+    };
+    if let Some(line) = warp.and_then(held_line) {
+        eprintln!("{line}");
+    }
     match cli.cmd {
         Cmd::Run(mut args) => {
             let (place, from, opened) = match prepare(&mut args, |_| None) {
@@ -330,7 +382,7 @@ fn warp_pack_cmd(a: &WarpPackArgs) -> ExitCode {
         },
         None => None,
     };
-    let report = match model.warp_pack(a.out.as_deref(), &lemur::warp_pack::Inputs { calib: calib.as_deref() }) {
+    let report = match model.warp_pack(a.out.as_deref(), &lemur::warp_pack::Inputs { calib: calib.as_deref(), int8: &a.int8 }) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("lemur: {e}");
@@ -494,6 +546,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         }
     };
     let budget_mib = a.vram_budget.unwrap_or(f64::INFINITY);
+    let ssd_budget_mib = a.ssd_budget.unwrap_or(f64::INFINITY);
     // For a MoE: what the largest expert budget was fitted to, recorded in the placement file.
     let mut expert_fit = None;
     let candidates = match experts {
@@ -501,7 +554,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         Some(gib) => {
             // Experts up to the largest budget that fits beside the split, measured, other processes'
             // VRAM and a long context's KV cache, within the VRAM budget.
-            let probe = tune::Args { exe: &exe, model: &path, prompt: &a.prompt, max_tokens: 16, reps: 1, budget_mib, candidates: vec![], moe: true, reference_only: false, not_measured: 0 };
+            let probe = tune::Args { exe: &exe, model: &path, prompt: &a.prompt, max_tokens: 16, reps: 1, budget_mib, ssd_budget_mib, candidates: vec![], moe: true, reference_only: false, not_measured: 0 };
             let top = match tune::split_fit(&probe, n_layer) {
                 Ok(f) => {
                     let top = tune::top_expert_gib(budget_mib.min(f.card_mib - f.others_mib), f.base_mib, kv_mib);
@@ -552,6 +605,7 @@ fn tune_cmd(a: &TuneArgs) -> ExitCode {
         max_tokens: a.max_tokens,
         reps: a.reps,
         budget_mib,
+        ssd_budget_mib,
         candidates,
         moe: experts.is_some(),
     };
@@ -845,7 +899,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         // From level 10 the 4-bit body (G23) takes warp_rotated's place: the same projections and each
         // dense layer's down, for decode. Never both: each would upload the same rows to the card.
         let rotated = if level >= 10 { model.warp_q4_body(level) } else { model.warp_rotated(level) };
-        match rotated {
+        match &rotated {
             Ok(None) => {}
             Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: the projections stay int8 (no proj.q4h in a .warp sidecar: warp-pack writes one)"),
             Ok(Some(n)) if level >= 10 => eprintln!("lemur: --warp-speed={level}: {n} matrices of the dense body, down included, decode as rotated 4-bit rows; the prompt reads each down as int8"),
@@ -853,6 +907,16 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             Err(e) => {
                 eprintln!("lemur: {e}");
                 return Err(ExitCode::from(EXIT_NO_VRAM));
+            }
+        }
+        if matches!(rotated, Ok(Some(1..))) {
+            match model.warp_int8() {
+                Ok(kept) if !kept.is_empty() => eprintln!("lemur: --warp-speed={level}: {} stay int8 in every layer (kept out of proj.q4h by warp-pack --int8)", kept.join(", ")),
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("lemur: {e}");
+                    return Err(ExitCode::from(EXIT_NO_VRAM));
+                }
             }
         }
     }
@@ -1067,6 +1131,20 @@ mod tests {
     }
 
     #[test]
+    fn run_help_names_every_built_warp_level_up_to_the_highest() {
+        let help = match parse_cli(["lemur", "run", "--help"].into_iter().map(String::from)) {
+            Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => e.to_string(),
+            other => panic!("lemur run --help did not print help: {:?}", other.err()),
+        };
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        let built = format!("Built so far: 1 to {WARP_BUILT}");
+        assert!(help.contains(&built), "--warp-speed's help does not say {built:?}:\n{help}");
+        for level in 3..=WARP_BUILT {
+            assert!(help.contains(&format!("level {level} ")), "--warp-speed's help does not describe level {level}:\n{help}");
+        }
+    }
+
+    #[test]
     fn a_run_decodes_one_token_at_a_time_unless_asked_to_draft_because_drafting_is_the_slower() {
         assert!(!speculates(&run_args(&[])), "the default (strict) does not draft");
         assert!(!speculates(&run_args(&["--warp-speed"])), "nor does warp speed");
@@ -1109,13 +1187,43 @@ mod tests {
     }
 
     #[test]
+    fn a_held_warp_level_is_refused_with_why_and_the_highest_level_to_pick_instead() {
+        let e = warp_level_with("8", false).expect_err("level 8 is held");
+        assert_eq!(e, "--warp-speed=8 is held: its 4-bit weights make some answers loop. The highest level available is 7.");
+        assert_eq!(warp_level_with("route4", false), Err(e), "by name too");
+        assert_eq!(warp_level_with("7", false), Ok(WarpSpeed(7)), "the level below is not held");
+    }
+
+    #[test]
+    fn a_held_warp_level_runs_when_lemur_warp_held_is_1() {
+        assert_eq!(warp_level_with("8", true), Ok(WarpSpeed(8)));
+        assert!(warp_level_with("9", true).is_err(), "a level not built stays refused");
+        let line = held_line(WarpSpeed(8)).expect("level 8 says it is held");
+        assert!(line.contains("warp level 8 is held") && line.contains("loop") && line.contains("LEMUR_WARP_HELD=1"), "{line}");
+        assert_eq!(held_line(WarpSpeed(7)), None, "a level not held says nothing");
+    }
+
+    #[test]
+    fn run_help_lists_the_held_levels_and_never_the_way_past_them() {
+        let help = match parse_cli(["lemur", "run", "--help"].into_iter().map(String::from)) {
+            Err(e) => e.to_string().split_whitespace().collect::<Vec<_>>().join(" "),
+            Ok(_) => panic!("lemur run --help did not print help"),
+        };
+        assert!(help.contains(&format!("Built so far: 1 to {WARP_BUILT}; held: 8 (loops).")), "{help}");
+        assert!(!help.contains("LEMUR_WARP_HELD"), "the way past a held level is ours, not the help's");
+    }
+
+    #[test]
     fn warp_speed_takes_a_level_from_1_to_10_after_an_equals_or_as_the_next_bare_number() {
         assert_eq!(WarpSpeed::INT8, WarpSpeed(1), "today's int8 is level 1");
         for args in [&["--warp-speed=1"][..], &["--warp-speed", "1"], &["--warp", "1"], &["--fast-prompt=1"]] {
             assert_eq!(warp_of(args), Ok(Some(WarpSpeed(1))), "{args:?}");
         }
         for level in (1..=10).filter(|&l| warp_is_built(l)) {
-            assert_eq!(warp_of(&["--warp-speed", &level.to_string()]), Ok(Some(WarpSpeed(level))), "level {level} is built");
+            match warp_held(level) {
+                None => assert_eq!(warp_of(&["--warp-speed", &level.to_string()]), Ok(Some(WarpSpeed(level))), "level {level} is built"),
+                Some(_) => assert!(warp_of(&["--warp-speed", &level.to_string()]).expect_err("held").contains("is held")),
+            }
         }
         for level in (1..=10).filter(|&l| !warp_is_built(l)) {
             let e = warp_of(&["--warp-speed", &level.to_string()]).expect_err("a level not built yet");
@@ -1126,7 +1234,8 @@ mod tests {
         let names = ["int8", "int8-cpu", "int8-attn", "route6", "int4", "intexp", "prune", "route4", "int8-pv", "max"];
         for (n, name) in (1..=10u8).zip(names) {
             match warp_of(&[&format!("--warp-speed={name}")]) {
-                Ok(got) if warp_is_built(n) => assert_eq!(got, Some(WarpSpeed(n)), "{name} is level {n}"),
+                Ok(got) if warp_is_built(n) && warp_held(n).is_none() => assert_eq!(got, Some(WarpSpeed(n)), "{name} is level {n}"),
+                Err(e) if warp_held(n).is_some() && warp_is_built(n) => assert!(e.contains(&format!("--warp-speed={n} is held")), "{name}: {e}"),
                 Err(e) if !warp_is_built(n) => assert!(e.contains(&format!("warp level {n} is not built yet")), "{name}: {e}"),
                 other => panic!("{name} (level {n}, built to {WARP_BUILT}): {other:?}"),
             }
@@ -1136,9 +1245,9 @@ mod tests {
         assert_eq!(warp_of(&["--warp-speed=prune"]), Ok(Some(WarpSpeed(7))), "prune is level 7");
         assert_eq!(warp_of(&["--warp-speed", "7"]), Ok(Some(WarpSpeed(7))));
         assert_eq!(warp_of(&["--warp-speed=intexp"]), Ok(Some(WarpSpeed(6))), "intexp, below it, is built");
-        // Level 8 (route4: top-k 4 with LDA, and the projections as rotated 4-bit rows) is built.
-        assert_eq!(warp_of(&["--warp-speed=route4"]), Ok(Some(WarpSpeed(8))), "route4 is level 8");
-        assert_eq!(warp_of(&["--warp-speed", "8"]), Ok(Some(WarpSpeed(8))));
+        // Level 8 (route4: top-k 4 with LDA, and the projections as rotated 4-bit rows) is built, and held.
+        assert_eq!(warp_level_with("route4", true), Ok(WarpSpeed(8)), "route4 is level 8");
+        assert_eq!(warp_level_with("8", true), Ok(WarpSpeed(8)));
         for bad in ["0", "11", "-1"] {
             let e = warp_of(&[&format!("--warp-speed={bad}")]).expect_err(bad);
             assert!(e.contains("1 to 10"), "{bad}: {e}");

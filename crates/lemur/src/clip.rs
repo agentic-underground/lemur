@@ -7,7 +7,7 @@
 //! them. A row past its clip saturates: the clip is the calibration text's maximum, not a quantile.
 
 use crate::qwen3::{matvec, route, silu_mul, Qwen3, Seen, Site};
-use crate::warp_pack::{Inputs, Section, Sidecar};
+use crate::warp_pack::{Collect, Inputs, Section, Sidecar};
 use std::collections::BTreeMap;
 
 /// The sidecar section's name.
@@ -20,7 +20,7 @@ pub const SITES: [Site; 3] = [Site::Qkv, Site::GateUp, Site::Down];
 pub const STAT: &str = "max |x|";
 
 /// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = 256;
+const CHUNK: usize = crate::warp_pack::CALIB_CHUNK;
 
 /// Why `net` gets no clips, or None.
 pub fn skip(_net: &Qwen3, inputs: &Inputs) -> Option<String> {
@@ -38,34 +38,52 @@ fn fold_max(m: &mut f32, xs: &[f32]) {
 /// Every layer's clip at each of `SITES` over `tokens`, one little-endian f32 a (layer, site). Meta:
 /// `{stat, sites, tokens, records: [[layer, site, offset]...]}`, a site by its index in `sites`.
 pub fn fill(net: &Qwen3, file: &[u8], tokens: &[u32], s: &mut Section) -> Result<serde_json::Value, String> {
-    let d_ff = net.cfg.d_ff;
-    let mut amax: BTreeMap<(usize, Site), f32> = BTreeMap::new();
-    let mut tap = |li: usize, seen: Seen<'_>| match seen {
-        Seen::Act(site, rows) if SITES.contains(&site) => fold_max(amax.entry((li, site)).or_insert(0.0), rows),
-        Seen::Moe { m, h, score } => {
-            // The experts this row routes to, each's SwiGLU output as `experts_ffn` makes it.
-            let m_down = amax.entry((li, Site::Down)).or_insert(0.0);
-            for (e, _) in route(&mut score.to_vec(), m.used) {
-                let [gm, um, _] = m.expert(e);
-                let (mut g, mut up) = (vec![0f32; d_ff], vec![0f32; d_ff]);
-                matvec(file, gm, h, &mut g);
-                matvec(file, um, h, &mut up);
-                silu_mul(&mut g, &up);
-                fold_max(m_down, &g);
+    crate::warp_pack::fill_alone(net, file, tokens, collector(net, file, tokens.len()), s)
+}
+
+/// [`fill`]'s state while the calibration text is read.
+pub(crate) fn collector<'m>(net: &'m Qwen3, file: &'m [u8], tokens: usize) -> Box<dyn Collect + 'm> {
+    Box::new(Amax { d_ff: net.cfg.d_ff, file, tokens, amax: BTreeMap::new() })
+}
+
+struct Amax<'m> {
+    d_ff: usize,
+    file: &'m [u8],
+    tokens: usize,
+    amax: BTreeMap<(usize, Site), f32>,
+}
+
+impl Collect for Amax<'_> {
+    fn see(&mut self, li: usize, seen: Seen<'_>) {
+        match seen {
+            Seen::Act(site, rows) if SITES.contains(&site) => fold_max(self.amax.entry((li, site)).or_insert(0.0), rows),
+            Seen::Moe { m, h, score } => {
+                // The experts this row routes to, each's SwiGLU output as `experts_ffn` makes it.
+                let m_down = self.amax.entry((li, Site::Down)).or_insert(0.0);
+                for (e, _) in route(&mut score.to_vec(), m.used) {
+                    let [gm, um, _] = m.expert(e);
+                    let (mut g, mut up) = (vec![0f32; self.d_ff], vec![0f32; self.d_ff]);
+                    matvec(self.file, gm, h, &mut g);
+                    matvec(self.file, um, h, &mut up);
+                    silu_mul(&mut g, &up);
+                    fold_max(m_down, &g);
+                }
             }
+            _ => {}
         }
-        _ => {}
-    };
-    net.calibrate(file, tokens, CHUNK, &mut tap)?;
-    let mut records = Vec::new();
-    for ((layer, site), a) in &amax {
-        let at = s.position();
-        s.write(&a.to_le_bytes())?;
-        let si = SITES.iter().position(|x| x == site).expect("only SITES are kept");
-        records.push(serde_json::json!([layer, si, at]));
     }
-    let sites: Vec<&str> = SITES.iter().map(|s| s.name()).collect();
-    Ok(serde_json::json!({ "stat": STAT, "sites": sites, "tokens": tokens.len(), "records": records }))
+
+    fn write(self: Box<Self>, s: &mut Section) -> Result<serde_json::Value, String> {
+        let mut records = Vec::new();
+        for ((layer, site), a) in &self.amax {
+            let at = s.position();
+            s.write(&a.to_le_bytes())?;
+            let si = SITES.iter().position(|x| x == site).expect("only SITES are kept");
+            records.push(serde_json::json!([layer, si, at]));
+        }
+        let sites: Vec<&str> = SITES.iter().map(|s| s.name()).collect();
+        Ok(serde_json::json!({ "stat": STAT, "sites": sites, "tokens": self.tokens, "records": records }))
+    }
 }
 
 /// The clips a sidecar holds, by (layer, site).
@@ -158,8 +176,8 @@ mod tests {
             m.used = 1;
         }
         let tokens: Vec<u32> = (0..40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        assert_eq!(skip(&net, &Inputs { calib: None }).as_deref(), Some("no calibration text (--calib FILE)"));
-        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens) }), None);
+        assert_eq!(skip(&net, &Inputs { calib: None, ..Default::default() }).as_deref(), Some("no calibration text (--calib FILE)"));
+        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens), ..Default::default() }), None);
         let clip = packed(&net, &file, &tokens, "seen");
         assert_eq!(clip.tokens, tokens.len());
         let d_ff = net.cfg.d_ff;

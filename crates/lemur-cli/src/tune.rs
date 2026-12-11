@@ -344,11 +344,11 @@ pub struct Measured {
 pub const DISTURBED_CORES: f64 = 1.75;
 
 /// The verdict on each candidate, and the winner. A candidate qualifies when it ran, answered as
-/// the CPU reference did, stayed within the VRAM budget, and ran with no more than
+/// the CPU reference did, stayed within the VRAM budget and the SSD budget per token, and ran with no more than
 /// [`DISTURBED_CORES`] of other processes' CPU beside it. Among those, a candidate whose best
 /// run reaches the slowest run of the fastest (by median) is the same speed within run-to-run
 /// noise; the winner is the one of these that holds the least VRAM, the faster median on a tie.
-pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<usize>) {
+pub fn verdicts(ms: &[Measured], budget_mib: f64, ssd_budget_mib: f64) -> (Vec<&'static str>, Option<usize>) {
     let mut v: Vec<&'static str> = ms
         .iter()
         .map(|m| {
@@ -360,6 +360,8 @@ pub fn verdicts(ms: &[Measured], budget_mib: f64) -> (Vec<&'static str>, Option<
                 "wrong_answer"
             } else if m.peak_vram_mib > budget_mib {
                 "over_budget"
+            } else if m.ssd_mib_per_token > ssd_budget_mib {
+                "over_ssd_budget"
             } else if m.foreign_cpu_cores > DISTURBED_CORES {
                 "disturbed"
             } else {
@@ -397,6 +399,8 @@ pub struct Args<'a> {
     pub max_tokens: usize,
     pub reps: usize,
     pub budget_mib: f64,
+    /// The most a placement may read from the SSD per decoded token, in MiB.
+    pub ssd_budget_mib: f64,
     /// The candidates to measure, CPU reference first.
     pub candidates: Vec<Placement>,
     /// Is the model a mixture of experts? Its placement file then records an expert budget.
@@ -720,7 +724,7 @@ pub fn machine() -> Value {
 }
 
 pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured]) -> (Value, Option<usize>) {
-    let (verdicts, winner) = verdicts(ms, a.budget_mib);
+    let (verdicts, winner) = verdicts(ms, a.budget_mib, a.ssd_budget_mib);
     let cands: Vec<Value> = ms
         .iter()
         .zip(&verdicts)
@@ -754,6 +758,7 @@ pub fn document(a: &Args, prompt_tokens: usize, n_layer: usize, ms: &[Measured])
         "machine": machine(),
         "workload": {"prompt_tokens": prompt_tokens, "decode_tokens": a.max_tokens, "reps": a.reps.max(1)},
         "vram_budget_mib": if a.budget_mib.is_finite() { json!(a.budget_mib) } else { Value::Null },
+        "ssd_budget_mib_per_token": if a.ssd_budget_mib.is_finite() { json!(a.ssd_budget_mib) } else { Value::Null },
         "candidates": cands,
         "winner": winner,
         "fastest": fastest(ms, &verdicts),
@@ -772,7 +777,7 @@ pub fn table(doc: &Value) -> String {
         Some("winner") => 0,
         Some("ok") => 1,
         Some("disturbed") => 2,
-        Some("over_budget") => 3,
+        Some("over_budget") | Some("over_ssd_budget") => 3,
         Some("wrong_answer") => 4,
         _ => 5,
     };
@@ -909,7 +914,7 @@ pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String
                 rates: [floats("/decode_tok_s/runs"), floats("/use_tok_s/runs")].concat(),
                 first_token_s: 0.0,
                 peak_vram_mib: num(c, "/peak_vram_mib"),
-                ssd_mib_per_token: 0.0,
+                ssd_mib_per_token: num(c, "/ssd_mib_per_token"),
                 answer_matches_reference: c["answer_matches_reference"] == true,
                 gpus_used: vec![],
                 first_run_tok_s: None,
@@ -922,7 +927,8 @@ pub fn learn(path: &Path, ran: Placement, report: &Value) -> Result<bool, String
         })
         .collect();
     let budget = doc["vram_budget_mib"].as_f64().unwrap_or(f64::INFINITY);
-    let (verdicts, winner) = verdicts(&ms, budget);
+    let ssd_budget = doc["ssd_budget_mib_per_token"].as_f64().unwrap_or(f64::INFINITY);
+    let (verdicts, winner) = verdicts(&ms, budget, ssd_budget);
     for (c, v) in doc["candidates"].as_array_mut().into_iter().flatten().zip(&verdicts) {
         c["verdict"] = json!(v);
     }
@@ -1158,7 +1164,7 @@ mod tests {
     fn an_unnamed_reference_is_measured_but_cannot_win() {
         let mut cpu = m(0, 50.0, 0.0, true);
         cpu.named = false;
-        let (v, w) = verdicts(&[cpu, m(14, 10.0, 400.0, true), m(28, 12.0, 900.0, true)], f64::INFINITY);
+        let (v, w) = verdicts(&[cpu, m(14, 10.0, 400.0, true), m(28, 12.0, 900.0, true)], f64::INFINITY, f64::INFINITY);
         assert_eq!(v, ["reference", "ok", "winner"]);
         assert_eq!(w, Some(2));
     }
@@ -1210,7 +1216,7 @@ mod tests {
         // A machine's own services at rest (1.04 measured) do not disturb a run; two busy loops do.
         let quiet = Measured { foreign_cpu_cores: 1.04, ..m(0, 44.0, 0.0, true) };
         let busy = Measured { foreign_cpu_cores: 2.5, ..m(28, 300.0, 600.0, true) };
-        let (v, w) = verdicts(&[quiet, busy], f64::INFINITY);
+        let (v, w) = verdicts(&[quiet, busy], f64::INFINITY, f64::INFINITY);
         assert_eq!(v, ["winner", "disturbed"]);
         assert_eq!(w, Some(0));
     }
@@ -1218,14 +1224,27 @@ mod tests {
     #[test]
     fn the_winner_is_the_fastest_that_fits_and_answers_right() {
         let ms = [m(0, 44.0, 0.0, true), m(14, 90.0, 600.0, true), m(21, 300.0, 650.0, false), m(28, 256.0, 930.0, true)];
-        let (v, w) = verdicts(&ms, 700.0);
+        let (v, w) = verdicts(&ms, 700.0, f64::INFINITY);
         assert_eq!(v, ["ok", "winner", "wrong_answer", "over_budget"]);
         assert_eq!(w, Some(1));
-        let (_, w) = verdicts(&ms, f64::INFINITY);
+        let (_, w) = verdicts(&ms, f64::INFINITY, f64::INFINITY);
         assert_eq!(w, Some(3));
         let mut failed = m(7, 999.0, 0.0, true);
         failed.ran = false;
-        assert_eq!(verdicts(&[failed], 700.0), (vec!["failed"], None));
+        assert_eq!(verdicts(&[failed], 700.0, f64::INFINITY), (vec!["failed"], None));
+    }
+
+    #[test]
+    fn a_placement_reading_more_of_the_ssd_per_token_than_the_budget_cannot_win() {
+        let reads = |p: Measured, mib: f64| Measured { ssd_mib_per_token: mib, ..p };
+        // The fastest reads 40 MiB of every token from the SSD; under a 10 MiB budget the next wins.
+        let ms = [m(0, 44.0, 0.0, true), reads(m(14, 90.0, 600.0, true), 4.0), reads(m(21, 120.0, 650.0, true), 40.0)];
+        let (v, w) = verdicts(&ms, f64::INFINITY, 10.0);
+        assert_eq!(v, ["ok", "winner", "over_ssd_budget"]);
+        assert_eq!(w, Some(1));
+        // A read exactly at the budget is within it, and with no budget the fastest wins again.
+        assert_eq!(verdicts(&ms, f64::INFINITY, 40.0).1, Some(2));
+        assert_eq!(verdicts(&ms, f64::INFINITY, f64::INFINITY).1, Some(2));
     }
 
     /// Runs of the 30B on a 3090 with 8, 12 and 16 GiB of experts, as tune measured them.
@@ -1243,13 +1262,13 @@ mod tests {
         ];
         // 16 GiB has the fastest median, but 12 GiB's best run reaches 16's slowest: they are one
         // speed, and 12 holds 4096 MiB less. 8 GiB is slower in every run.
-        let (v, w) = verdicts(&ms, f64::INFINITY);
+        let (v, w) = verdicts(&ms, f64::INFINITY, f64::INFINITY);
         assert_eq!(w, Some(1));
         assert_eq!(v, ["ok", "winner", "ok"]);
         assert_eq!(fastest(&ms, &v), Some(2));
         // With one run each, nothing reaches the fastest but itself.
         let single = [at(12, &[38.42], 13858.0), at(16, &[38.57], 17954.0)];
-        assert_eq!(verdicts(&single, f64::INFINITY).1, Some(1));
+        assert_eq!(verdicts(&single, f64::INFINITY, f64::INFINITY).1, Some(1));
     }
 
     #[test]

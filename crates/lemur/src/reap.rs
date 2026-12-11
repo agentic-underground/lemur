@@ -6,7 +6,7 @@
 //! gives it back and `Keep::route` routes with the pruned experts masked.
 
 use crate::qwen3::{experts_ffn, route, Qwen3, Seen};
-use crate::warp_pack::{Inputs, Section, Sidecar};
+use crate::warp_pack::{Collect, Inputs, Section, Sidecar};
 use std::collections::BTreeMap;
 
 /// The sidecar section's name.
@@ -14,9 +14,6 @@ pub const SECTION: &str = "moe.keep";
 
 /// The share of a layer's experts kept.
 pub const KEEP: f64 = 0.75;
-
-/// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = 256;
 
 /// Experts a layer of `experts` keeps: three quarters, rounded up, at least its top-k.
 pub fn kept(experts: usize, used: usize) -> usize {
@@ -55,29 +52,47 @@ fn keep_lists(saliency: &BTreeMap<usize, Vec<f64>>, keep: impl Fn(usize, usize) 
 /// indices as little-endian u16, a layer after another. Meta: `{keep, tokens, records: [[layer,
 /// experts, count, offset]...]}`.
 pub fn fill(net: &Qwen3, file: &[u8], tokens: &[u32], s: &mut Section) -> Result<serde_json::Value, String> {
-    // Per layer, per expert: the sum of gate x |output| over the rows that chose it, and their count.
-    let mut sums: BTreeMap<usize, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
-    let mut shape: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
-    let mut tap = |li: usize, seen: Seen<'_>| {
+    crate::warp_pack::fill_alone(net, file, tokens, collector(net, file, tokens.len()), s)
+}
+
+/// [`fill`]'s state while the calibration text is read.
+pub(crate) fn collector<'m>(net: &'m Qwen3, file: &'m [u8], tokens: usize) -> Box<dyn Collect + 'm> {
+    Box::new(Saliency { net, file, tokens, sums: BTreeMap::new(), shape: BTreeMap::new() })
+}
+
+struct Saliency<'m> {
+    net: &'m Qwen3,
+    file: &'m [u8],
+    tokens: usize,
+    /// Per layer, per expert: the sum of gate x |output| over the rows that chose it, and their count.
+    sums: BTreeMap<usize, (Vec<f64>, Vec<f64>)>,
+    shape: BTreeMap<usize, (usize, usize)>,
+}
+
+impl Collect for Saliency<'_> {
+    fn see(&mut self, li: usize, seen: Seen<'_>) {
         let Seen::Moe { m, h, score } = seen else { return };
-        let (sum, n) = sums.entry(li).or_insert_with(|| (vec![0.0; m.experts], vec![0.0; m.experts]));
-        shape.insert(li, (m.experts, m.used));
+        let (sum, n) = self.sums.entry(li).or_insert_with(|| (vec![0.0; m.experts], vec![0.0; m.experts]));
+        self.shape.insert(li, (m.experts, m.used));
         for (e, w) in route(&mut score.to_vec(), m.used) {
-            let mut y = vec![0f32; net.cfg.d_model];
-            experts_ffn(file, m, net.cfg.d_ff, h, &[(e, 1.0)], &mut y);
+            let mut y = vec![0f32; self.net.cfg.d_model];
+            experts_ffn(self.file, m, self.net.cfg.d_ff, h, &[(e, 1.0)], &mut y);
             sum[e] += w as f64 * y.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
             n[e] += 1.0;
         }
-    };
-    net.calibrate(file, tokens, CHUNK, &mut tap)?;
-    let saliency: BTreeMap<usize, Vec<f64>> = sums.into_iter().map(|(l, (s, n))| (l, s.iter().zip(&n).map(|(s, n)| if *n > 0.0 { s / n } else { 0.0 }).collect())).collect();
-    let mut records = Vec::new();
-    for (layer, k) in keep_lists(&saliency, |layer, experts| kept(experts, shape[&layer].1)) {
-        let at = s.position();
-        s.write(&k.iter().flat_map(|&e| (e as u16).to_le_bytes()).collect::<Vec<u8>>())?;
-        records.push(serde_json::json!([layer, shape[&layer].0, k.len(), at]));
     }
-    Ok(serde_json::json!({ "keep": KEEP, "tokens": tokens.len(), "records": records }))
+
+    fn write(self: Box<Self>, s: &mut Section) -> Result<serde_json::Value, String> {
+        let Saliency { tokens, sums, shape, .. } = *self;
+        let saliency: BTreeMap<usize, Vec<f64>> = sums.into_iter().map(|(l, (s, n))| (l, s.iter().zip(&n).map(|(s, n)| if *n > 0.0 { s / n } else { 0.0 }).collect())).collect();
+        let mut records = Vec::new();
+        for (layer, k) in keep_lists(&saliency, |layer, experts| kept(experts, shape[&layer].1)) {
+            let at = s.position();
+            s.write(&k.iter().flat_map(|&e| (e as u16).to_le_bytes()).collect::<Vec<u8>>())?;
+            records.push(serde_json::json!([layer, shape[&layer].0, k.len(), at]));
+        }
+        Ok(serde_json::json!({ "keep": KEEP, "tokens": tokens, "records": records }))
+    }
 }
 
 /// The keep-lists a sidecar holds, by layer.
@@ -334,7 +349,7 @@ mod tests {
             }
         }
         let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens) }), None);
+        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens), ..Default::default() }), None);
         let dir = std::env::temp_dir().join(format!("lemur-reap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.warp");

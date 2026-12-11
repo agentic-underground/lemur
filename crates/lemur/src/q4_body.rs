@@ -7,7 +7,8 @@
 //! The body is all or nothing: every matrix the pack covers (`q4h::matrices`: q, k, v, o, and a
 //! dense layer's gate, up and down) must be in the section at the model's own shape, or the body is
 //! refused by the first one that is not, so a decode never mixes 4-bit layers with layers it could
-//! not find.
+//! not find. The one exception is a matrix the pack kept at int8 by name (`warp-pack --int8`, the
+//! section's `int8` list): no layer has it in 4 bits, and each reads the model's own rows.
 
 use crate::q4h::{matrices, ProjQ4H, RotatedQ4, MATRICES, SECTION};
 use crate::qwen3::Qwen3;
@@ -34,6 +35,9 @@ impl Q4Body {
             for (li, l) in net.layers.iter().enumerate() {
                 for (i, m) in matrices(l) {
                     let name = MATRICES[i];
+                    if p.int8().contains(&name) {
+                        continue;
+                    }
                     let r = p.get(li, name).ok_or_else(|| format!("{}: {SECTION} has no {name} of layer {li}", side.path().display()))?;
                     if (r.rows, r.cols) != (m.rows, m.cols) {
                         return Err(format!("{}: {SECTION}: layer {li}'s {name} is {} x {}, the model's {} x {}", side.path().display(), r.rows, r.cols, m.rows, m.cols));

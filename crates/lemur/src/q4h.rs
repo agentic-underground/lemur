@@ -93,9 +93,23 @@ pub(crate) fn rotate_and_round(m: &Mat, file: &[u8]) -> Vec<u8> {
 /// boundary of the section. Meta: `{block: "q4_0", hadamard, matrices, records: [[layer, matrix,
 /// offset, rows, cols]...]}`, a matrix by its index in `matrices`.
 pub fn fill(net: &Qwen3, file: &[u8], s: &mut Section) -> Result<serde_json::Value, String> {
+    fill_keeping(net, file, &[], s)
+}
+
+/// `fill`, leaving out every matrix named in `int8` (`warp-pack --int8`): the section holds no
+/// record of it, and its meta lists it under `int8`, so a run reads that matrix as the model's own
+/// int8 rows. A name not in `MATRICES` is refused.
+pub fn fill_keeping(net: &Qwen3, file: &[u8], int8: &[String], s: &mut Section) -> Result<serde_json::Value, String> {
+    if let Some(bad) = int8.iter().find(|n| !MATRICES.contains(&n.as_str())) {
+        return Err(format!("--int8 {bad}: not a projection (the projections: {})", MATRICES.join(", ")));
+    }
+    let kept: Vec<&str> = MATRICES.into_iter().filter(|n| int8.iter().any(|k| k == n)).collect();
     let mut records = Vec::new();
     for (li, l) in net.layers.iter().enumerate() {
         for (i, m) in matrices(l) {
+            if kept.contains(&MATRICES[i]) {
+                continue;
+            }
             let bytes = rotate_and_round(&m, file);
             s.align(RECORD_ALIGN)?;
             let at = s.position();
@@ -103,7 +117,7 @@ pub fn fill(net: &Qwen3, file: &[u8], s: &mut Section) -> Result<serde_json::Val
             records.push(serde_json::json!([li, i, at, m.rows, m.cols]));
         }
     }
-    Ok(serde_json::json!({ "block": "q4_0", "hadamard": HAD, "matrices": MATRICES, "records": records }))
+    Ok(serde_json::json!({ "block": "q4_0", "hadamard": HAD, "matrices": MATRICES, "int8": kept, "records": records }))
 }
 
 /// One rotated 4-bit matrix: `rows` rows of `cols` weights in Q4_0, each row `W[r] H`.
@@ -116,6 +130,7 @@ pub struct RotatedQ4<'a> {
 /// The rotated 4-bit matrices a sidecar holds.
 pub struct ProjQ4H<'a> {
     records: BTreeMap<(usize, &'static str), RotatedQ4<'a>>,
+    int8: Vec<&'static str>,
 }
 
 impl<'a> ProjQ4H<'a> {
@@ -146,13 +161,33 @@ impl<'a> ProjQ4H<'a> {
             let bytes = at.checked_add(matrix_bytes(rows, cols)).and_then(|end| data.get(at..end)).ok_or_else(|| bad(&format!("layer {layer}'s {name} does not fit its section")))?;
             records.insert((layer, name), RotatedQ4 { bytes, rows, cols });
         }
-        Ok(Some(ProjQ4H { records }))
+        // A section packed before `int8` existed has no such list: it kept nothing.
+        let int8: Vec<&'static str> = match meta.get("int8") {
+            None => Vec::new(),
+            Some(v) => v
+                .as_array()
+                .ok_or_else(|| bad("int8 is not a list"))?
+                .iter()
+                .map(|v| MATRICES.into_iter().find(|n| Some(*n) == v.as_str()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("int8 names a matrix this lemur does not know"))?,
+        };
+        if let Some(((layer, name), _)) = records.iter().find(|((_, n), _)| int8.contains(n)) {
+            return Err(bad(&format!("layer {layer}'s {name} is listed as int8 yet packed")));
+        }
+        Ok(Some(ProjQ4H { records, int8 }))
     }
 
     /// Layer `layer`'s matrix `name` (one of `MATRICES`), or None.
     pub fn get(&self, layer: usize, name: &str) -> Option<&RotatedQ4<'a>> {
         let name = MATRICES.into_iter().find(|n| *n == name)?;
         self.records.get(&(layer, name))
+    }
+
+    /// The matrices the pack kept at int8 (`fill_keeping`), in `MATRICES` order: none of any layer
+    /// is in the section.
+    pub fn int8(&self) -> &[&'static str] {
+        &self.int8
     }
 
     /// How many matrices the section holds.
@@ -438,6 +473,49 @@ mod tests {
             }
         }
         drop(side);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `warp-pack --int8 v,up`: the section holds no v or up of any layer and lists them under
+    /// `int8`, every other matrix as `fill` rounds it; the 4-bit body takes such a section, those two
+    /// left to the model's own int8 rows; and a name that is not a projection is refused by name.
+    #[test]
+    fn matrices_kept_at_int8_are_left_out_of_the_section_and_listed_in_its_meta() {
+        let mut rnd = xorshift(0x0023_4ada_ca1b_0008);
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 128, 256);
+        let dir = std::env::temp_dir().join(format!("lemur-q4h-int8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = crate::warp_pack::Fingerprint { bytes: file.len() as u64, hash: 24 };
+        let keep = ["v".to_string(), "up".to_string()];
+        let path = dir.join("kept.warp");
+        let mut w = crate::warp_pack::Writer::create(&path, fp).unwrap();
+        w.section(SECTION, |s| fill_keeping(&net, &file, &keep, s)).unwrap();
+        w.finish().unwrap();
+        let side = Sidecar::open(&path, fp).unwrap();
+        {
+            let p = ProjQ4H::read(&side).unwrap().expect("the section is there");
+            assert_eq!(p.int8(), ["v", "up"]);
+            assert_eq!(p.len(), 2 * (MATRICES.len() - 2));
+            for (li, l) in net.layers.iter().enumerate() {
+                for (i, m) in matrices(l) {
+                    let name = MATRICES[i];
+                    match p.get(li, name) {
+                        None => assert!(keep.iter().any(|k| k == name), "layer {li}'s {name} is missing, not kept"),
+                        Some(r) => {
+                            assert!(!keep.iter().any(|k| k == name), "layer {li}'s {name} was kept at int8 yet packed");
+                            assert_eq!(r.bytes, &rotate_and_round(&m, &file)[..], "layer {li}'s {name}");
+                        }
+                    }
+                }
+            }
+        }
+        let body = crate::q4_body::Q4Body::new(side, &net).unwrap().expect("the body takes a section with matrices kept at int8");
+        assert!(body.matrix(0, "v").is_none() && body.matrix(1, "up").is_none());
+        assert!(body.matrix(0, "q").is_some() && body.matrix(1, "down").is_some());
+        let mut w = crate::warp_pack::Writer::create(&dir.join("bad.warp"), fp).unwrap();
+        let e = w.section(SECTION, |s| fill_keeping(&net, &file, &["vv".to_string()], s)).unwrap_err();
+        w.abandon();
+        assert!(e.contains("--int8 vv") && e.contains("gate"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

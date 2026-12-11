@@ -25,7 +25,8 @@ fn a_person_runs_the_30b_at_level_10_and_every_experts_gate_and_up_are_rotated_4
         return println!("SKIPPED — no .warp sidecar beside {}: `lemur warp-pack --model {}` writes it", path.display(), path.display());
     }
     let m = path.to_str().unwrap();
-    let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=10"])).wait();
+    // Level 10 is held for users; this story measures it, so it lets the held level run.
+    let out = Run::spawn(Command::new(lemur_bin()).env("LEMUR_WARP_HELD", "1").args(["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=10"])).wait();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     if err.contains("warp level 10 is not built yet") {
         return println!("PENDING — warp level 10 is not built yet:\n{err}");

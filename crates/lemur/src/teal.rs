@@ -6,7 +6,7 @@
 //! to the sidecar, and `Teal::sparsify` applies one.
 
 use crate::qwen3::{Qwen3, Seen, Site};
-use crate::warp_pack::{Inputs, Section, Sidecar};
+use crate::warp_pack::{Collect, Inputs, Section, Sidecar};
 use std::collections::BTreeMap;
 
 /// The sidecar section's name.
@@ -16,7 +16,7 @@ pub const SECTION: &str = "act.teal";
 pub const LEVELS: [f64; 2] = [0.25, 0.40];
 
 /// Prompt tokens the calibration pass reads at once.
-const CHUNK: usize = 256;
+const CHUNK: usize = crate::warp_pack::CALIB_CHUNK;
 
 /// The magnitudes a histogram covers, as powers of two, and its bins per octave: a quantile is read
 /// to within one bin, under 1.1% of its value. Smaller magnitudes count below the range, larger ones
@@ -87,21 +87,36 @@ fn site_index(s: Site) -> usize {
 /// little-endian f32 per level. Meta: `{levels, sites, tokens, records: [[layer, site, offset]...]}`,
 /// a site by its index in `sites`. A MoE layer has no `down` site: its experts' inputs are not seen.
 pub fn fill(net: &Qwen3, file: &[u8], tokens: &[u32], s: &mut Section) -> Result<serde_json::Value, String> {
-    let mut hist: BTreeMap<(usize, Site), Histogram> = BTreeMap::new();
-    let mut tap = |li: usize, seen: Seen<'_>| {
+    crate::warp_pack::fill_alone(net, file, tokens, collector(net, file, tokens.len()), s)
+}
+
+/// [`fill`]'s state while the calibration text is read.
+pub(crate) fn collector<'m>(_net: &'m Qwen3, _file: &'m [u8], tokens: usize) -> Box<dyn Collect + 'm> {
+    Box::new(Bins { tokens, hist: BTreeMap::new() })
+}
+
+struct Bins {
+    tokens: usize,
+    hist: BTreeMap<(usize, Site), Histogram>,
+}
+
+impl Collect for Bins {
+    fn see(&mut self, li: usize, seen: Seen<'_>) {
         if let Seen::Act(site, rows) = seen {
-            hist.entry((li, site)).or_insert_with(Histogram::new).add(rows);
+            self.hist.entry((li, site)).or_insert_with(Histogram::new).add(rows);
         }
-    };
-    net.calibrate(file, tokens, CHUNK, &mut tap)?;
-    let mut records = Vec::new();
-    for ((layer, site), h) in &hist {
-        let at = s.position();
-        s.write(&LEVELS.iter().flat_map(|&p| h.quantile(p).to_le_bytes()).collect::<Vec<u8>>())?;
-        records.push(serde_json::json!([layer, site_index(*site), at]));
     }
-    let sites: Vec<&str> = Site::ALL.iter().map(|s| s.name()).collect();
-    Ok(serde_json::json!({ "levels": LEVELS, "sites": sites, "tokens": tokens.len(), "records": records }))
+
+    fn write(self: Box<Self>, s: &mut Section) -> Result<serde_json::Value, String> {
+        let mut records = Vec::new();
+        for ((layer, site), h) in &self.hist {
+            let at = s.position();
+            s.write(&LEVELS.iter().flat_map(|&p| h.quantile(p).to_le_bytes()).collect::<Vec<u8>>())?;
+            records.push(serde_json::json!([layer, site_index(*site), at]));
+        }
+        let sites: Vec<&str> = Site::ALL.iter().map(|s| s.name()).collect();
+        Ok(serde_json::json!({ "levels": LEVELS, "sites": sites, "tokens": self.tokens, "records": records }))
+    }
 }
 
 /// The thresholds a sidecar holds, by (layer, site).
@@ -260,8 +275,8 @@ mod tests {
         let mut rnd = xorshift(0x0024_7ea1_ca1b_0003);
         let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 64, 96);
         let tokens: Vec<u32> = (0..48).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        assert_eq!(skip(&net, &Inputs { calib: None }).as_deref(), Some("no calibration text (--calib FILE)"));
-        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens) }), None);
+        assert_eq!(skip(&net, &Inputs { calib: None, ..Default::default() }).as_deref(), Some("no calibration text (--calib FILE)"));
+        assert_eq!(skip(&net, &Inputs { calib: Some(&tokens), ..Default::default() }), None);
         let dir = std::env::temp_dir().join(format!("lemur-teal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.warp");

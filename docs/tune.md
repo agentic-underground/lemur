@@ -33,7 +33,8 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
    so no placement is always the one that runs first.
 3. **Disqualified:** a placement that did not run (`failed`), one whose text differs from the CPU
    reference's (`wrong_answer`), one whose peak VRAM by NVML's account is over `--vram-budget`
-   (`over_budget`), and one measured on a busy machine (`disturbed`). Around every run, tune reads
+   (`over_budget`), one that reads more from the SSD per decoded token than `--ssd-budget`
+   (`over_ssd_budget`), and one measured on a busy machine (`disturbed`). Around every run, tune reads
    the machine's busy CPU time from `/proc/stat` and subtracts the run's own, from `getrusage`.
    If, during the worst of its runs, other processes used more than 1.75 CPU cores, the placement's
    numbers are kept in the file, but it cannot win: its speed is partly the machine's load. Tune
@@ -49,6 +50,7 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
 |---|---|---|
 | `--model` | — | a `.gguf` path, or a name looked up in `$LEMUR_MODELS` |
 | `--vram-budget MIB` | no limit | the most VRAM, in MiB by NVML's account, a placement may hold |
+| `--ssd-budget MIB` | no limit | the most a placement may read from the SSD per decoded token, in MiB: for a laptop on battery, or an SSD whose wear matters |
 | `--max-tokens` | 128 | tokens decoded per measurement; end-of-turn is ignored, so exactly this many |
 | `--reps` | 3 | measurements per placement; the median ranks them |
 | `--prompt` | "Explain how a CPU cache works." | the prompt every placement answers |
@@ -61,7 +63,7 @@ One JSON file holds everything needed to check the decision:
 - `lemur_sha`: the commit that measured it, ending in `-dirty` if the tree differed from that commit.
 - `machine`: CPU threads, RAM, and every GPU with its VRAM. No hostname.
 - `workload`: prompt tokens, decode tokens, reps.
-- `vram_budget_mib`.
+- `vram_budget_mib` and `ssd_budget_mib_per_token`, null where unlimited.
 - `winner` and `fastest`: indexes into `candidates`, or null when nothing qualified. The table
   `lemur tune` prints, and the picture below, mark the fastest when it is not the winner.
 
