@@ -1129,6 +1129,29 @@ byte-identical to STRICT's; that is not guaranteed in general, since level 1 is 
 runtimes find the fact; where their texts part, at the 12th token, the two choices are a near-tie
 in llama.cpp's own scores (see [status](status.md)). Level 1 is `--warp-speed=1`.
 
+## A 121,700-token document at STRICT and at WARP level 1, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `a9fb321`, 2026-12-12
+
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server. The document is built as for the 65,486-
+and 121,808-token runs above, with the fact in its first sentence, and runs to 121,700 tokens. lemur is `a9fb321`, a branch build whose every change is on main. Past 40,960 tokens
+lemur turns YaRN on by itself (factor 4 over 32,768), and 121,700 is inside the 131,072 positions
+that reaches. Each run asked for 21 GiB of experts on the card and wrote 16 tokens; one run each.
+The check that refuses a length the card cannot hold before anything loads let both runs through.
+
+The prompt length is derived, not counted directly: it is lemur's count of expert choices, less
+the 5,760 made in decode, divided by the 384 a token makes (48 layers, 8 experts each). The same
+arithmetic on the 65,486-token document above gives exactly 65,486.
+
+| arm | first token | decode tok/s, 16 tokens | experts that fitted on the card | decode's expert choices on the CPU |
+|---|---|---|---|---|
+| STRICT (default) | 502.6 s | 10.3 | 10,561 MiB | 3,127 of 5,760 |
+| WARP level 1 (beta, opt-in) | **135.7 s** | 10.2 | 9,691 MiB | 3,346 of 5,760 |
+
+**Both found the fact and wrote the same text, byte for byte:** " 48213", then "Okay, let's try to
+figure out what". Level 1 reaches the first token 3.7× sooner. Decode is slow at this length because
+the attention cache takes most of the card: only about 10 GiB of the 21 GiB of experts asked for
+fitted beside it, so more than half of decode's expert choices ran on the CPU. No other runtime was
+run at this length yet.
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at

@@ -53,7 +53,7 @@ Those rows are the work list. [bench](docs/bench.md) has every run behind every 
 - **It shows its working.** `--trace` reports speed, VRAM, RAM residency and SSD reads, taken from the driver and the kernel rather than from lemur's own bookkeeping.
 - **It tunes itself.** `lemur tune` times real placements on your machine and keeps the best.
 - **It scores text.** `lemur score` gives the log-probability of any text, token by token, and how far the model's first choice leads its second at each position.
-- **Long documents.** Prompts from a file, contexts up to 131,072 tokens.
+- **Long documents.** Prompts from a file, contexts up to 131,072 tokens. Qwen3-30B-A3B read a 121,700-token document on one 24 GB card and found a fact planted in its first sentence, its first token 502.6 s after ready by default and 135.7 s at WARP level 1 (beta), with the same text.
 
 ## How lemur is fast
 
