@@ -660,7 +660,7 @@ The rivals: 264 tokens, decode llama.cpp 442.9 and vLLM 391.4 tok/s, prompt llam
 
 **From a first launch, kernels compiled at launch, every warp level now reaches its first token as soon as STRICT does: 5.77 to 5.93 s at the warp levels and 5.95 to 5.97 s at STRICT.** At `f62fa45`, where warp compiled its kernels a second time, the warp levels took 10.37 to 10.51 s and STRICT 5.55 to 5.58 s, on the same machine and prompts.
 
-**Reading the prompt, lemur leads llama.cpp at every level and length. After 264 tokens it also leads vLLM at every level: 40,534 tok/s at STRICT, 1.23× vLLM's 32,825. After 528 tokens lemur is behind vLLM W8A8 at STRICT, by 5%: 48,650 tok/s against vLLM's 51,231 (0.95× its pace).** Level 1 (1.19×), level 3 (1.19×), level 6 (1.21×), level 9 (1.21×) and level 10 (1.21×) read it faster than vLLM.
+**Reading the prompt, lemur leads llama.cpp at every level and length. After 264 tokens it also leads vLLM at every level: 40,534 tok/s at STRICT, 1.23× vLLM's 32,825. After 528 tokens lemur is behind vLLM W8A8 at STRICT, by 5%: 48,650 tok/s against vLLM's 51,231 (0.95× its pace).** Level 1 (1.19×), level 3 (1.19×), level 6 (1.21×), level 9 (1.21×) and level 10 (1.21×) read it faster than vLLM. STRICT's 0.5 ms behind vLLM there is the price of its exact Q8_0 arithmetic: measured separately on the same RTX 3090, lemur's matrix multiplications over a 528-token prompt take 7.66 ms at STRICT, 4.76 ms at level 1 and about 4.93 ms in vLLM.
 
 † Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
 
