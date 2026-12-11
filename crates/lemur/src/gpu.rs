@@ -4208,6 +4208,45 @@ pub fn int8_prompt_attn(sms: Option<usize>, n_head: usize, n_kv: usize, level: u
     INT8_PROMPT_WINS.iter().any(|&(s, h, kv, l, from)| s == sms && h == n_head && kv == n_kv && l == level && prompt >= from)
 }
 
+/// Whether `int8_prompt_attn` engages for some prompt length at `level` on this card and model: the
+/// prompt-length gate counted as present (`CardGears::three`).
+fn int8_prompt_named(sms: Option<usize>, n_head: usize, n_kv: usize, level: u8) -> bool {
+    INT8_PROMPT_WINS.iter().any(|&(s, h, kv, l, _)| Some(s) == sms && h == n_head && kv == n_kv && l == level)
+}
+
+/// The card's gears that run at a warp level: a MoE layer's prompt rerouting (`moe`, a share of
+/// its tail experts' gate mass that grows at levels 6, 7 and 9, `reroute_budget`), the int8
+/// attention (`int8`, where levels 6, 9 and 10 take theirs), rotated 4-bit rows on any projection
+/// (`rotated`, level 8's) and on a dense layer's down (`body`, level 10's 4-bit body), and REAP's
+/// masks on a MoE layer (`masked`, level 7's). Level 5 has none on the card: its 4-bit experts are
+/// the model's (`Model::warp_level`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CardGears {
+    pub clips: bool,
+    pub three: bool,
+    pub moe: bool,
+    pub int8: bool,
+    pub rotated: bool,
+    pub body: bool,
+    pub masked: bool,
+}
+
+/// The level whose arithmetic the card runs when asked for `asked`: the highest level at or below it
+/// whose own gear runs, walking down past each level whose gear is absent here.
+pub fn card_level(asked: u8, g: CardGears) -> u8 {
+    let runs = |level: u8| match level {
+        10 => g.int8 || g.body,
+        9 | 6 => g.int8 || g.moe,
+        8 => g.rotated,
+        7 => g.masked || g.moe,
+        5 | 2 => false,
+        4 => g.clips || g.moe,
+        3 => g.three || g.int8,
+        _ => true,
+    };
+    (0..=asked).rev().find(|&l| runs(l)).unwrap_or(0)
+}
+
 /// The prompt chunk from `floor` rows up whose attention fills whole waves of attn_flash blocks on a
 /// card of `sms` multiprocessors. A chunk of b rows launches nkv * ceil(b * G / 64) blocks, and the
 /// card runs sms * FLASH_BLOCKS_PER_SM at a time: a part-filled last wave costs as long as a full one.
@@ -4569,20 +4608,19 @@ impl Gpu {
         self.layers.first().is_some_and(|l| l.q.fast.is_some())
     }
 
-    /// The warp level in force, 0 when off.
-    /// The warp level the card runs: as asked, except that level 8 with no rotated 4-bit rows on the
-    /// card (`rotated`) runs level 7's arithmetic, and says 7.
-    /// Level 7's gear on the card is REAP's masks (G24): without a MoE layer whose keep-list drops
-    /// experts (a dense model such as the 0.6B, or an unpruned MoE), level 7 runs level 6's arithmetic
-    /// and says 6, and so does level 8 without its rows. The level said is the highest whose gear runs.
-    /// Level 8's rows are any projection's: a sidecar may keep some at int8 (`warp-pack --int8`), q
-    /// among them, and the rest still run in 4 bits.
-    /// Level 9 and up say their own level with or without those rows: level 9's own gear, the int8
-    /// attention's u8 P x i8 V sums (W-L9a), runs either way, and the run's lines say whether the
-    /// projections stay int8.
+    /// The warp level whose arithmetic the card runs, 0 when off: the level asked for, walked down past
+    /// each level whose gear is absent here (`card_level`). Level 6's, 9's and 10's gears are inside
+    /// the int8 attention, which runs past level 3 only where --warp-int8-attn asks for it; level 7's
+    /// is REAP's masks (G24, none on a dense model or an unpruned MoE); level 8's are rotated 4-bit
+    /// rows on any projection (a sidecar may keep some at int8, `warp-pack --int8`), and level 10's
+    /// also a dense layer's down in 4 bits (the 4-bit body).
     pub fn warp_level(&self) -> u8 {
+        card_level(self.warp, self.gears())
+    }
+
+    /// The gears the card holds for `card_level`.
+    fn gears(&self) -> CardGears {
         let masked = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Moe { drop: Some(_), .. }));
-        let seven = if masked { 7 } else { 6 };
         let rotated = self.layers.iter().any(|l| {
             let ffn = match &l.ffn {
                 DevFfn::Dense { gate, up, .. } => gate.q4h.is_some() || up.q4h.is_some(),
@@ -4590,11 +4628,14 @@ impl Gpu {
             };
             ffn || [&l.q, &l.k, &l.v, &l.o].iter().any(|m| m.q4h.is_some())
         });
-        match self.warp {
-            8 if !rotated => seven,
-            7 => seven,
-            w => w,
-        }
+        let body = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Dense { down, .. } if down.q4h.is_some()));
+        let moe = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Moe { .. }));
+        let int8 = self.int8_attn && self.f.attn_q8.is_some();
+        let c = &self.cfg;
+        let named = int8_prompt_named(sm_count(), c.n_head, c.n_kv, self.warp);
+        let three = named && self.f.attn_q8.is_some();
+        let clips = self.clip.iter().flatten().any(|s| s.is_some());
+        CardGears { clips, three, moe, int8, rotated, body, masked }
     }
 
     /// Whether a model with experts decodes as graphs: each run of kernels between two points where
@@ -7032,6 +7073,53 @@ pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
 mod tests {
     use super::{cpu_runs, cpu_us, cpu_warp_us, decode_part_floats, reroute_budget, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
 
+    /// A level whose card gear is absent runs the level below's arithmetic and says so. Level 5 has
+    /// none on the card (its 4-bit experts are the model's, `Model::warp_level`); levels 6, 9 and 10
+    /// take theirs in the int8 attention (--warp-int8-attn), and a MoE model's prompt reroutes more
+    /// of its tail experts at 6, 7 and 9 (`reroute_budget`); 7 masks a pruned MoE's experts, 8 reads
+    /// rotated rows, 10 a dense down's rows (the 4-bit body). 4 runs a sidecar's static clips or a
+    /// MoE's 1% rerouting; 3 the int8 attention, where it is asked for or INT8_PROMPT_WINS names the
+    /// card and model (a long prompt's gear counts as there); 2 is the CPU's and never the card's, so
+    /// a card asked for 2 says 1.
+    #[test]
+    fn a_level_whose_card_gear_is_absent_says_the_level_whose_arithmetic_ran() {
+        use super::{card_level, CardGears};
+        let moe = CardGears { moe: true, ..CardGears::default() };
+        let pruned = CardGears { masked: true, ..moe };
+        let bare = CardGears::default();
+        let named = CardGears { three: true, ..bare };
+        let clipped = CardGears { clips: true, ..named };
+        let int8 = |g: CardGears| CardGears { int8: true, ..g };
+        let rows = |g: CardGears| CardGears { rotated: true, ..g };
+        let levels = |g: CardGears| (0..=10u8).map(|l| card_level(l, g)).collect::<Vec<_>>();
+        assert_eq!(levels(pruned), [0, 1, 1, 1, 4, 4, 6, 7, 7, 9, 9], "the pruned 30B, no int8 attention, no rows");
+        assert_eq!(levels(moe), [0, 1, 1, 1, 4, 4, 6, 7, 7, 9, 9], "an unpruned MoE reroutes at 7 too");
+        assert_eq!(levels(named), [0, 1, 1, 3, 3, 3, 3, 3, 3, 3, 3], "the 0.6B on a card INT8_PROMPT_WINS names, no clips");
+        assert_eq!(levels(bare), [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], "a dense model on a card it does not name");
+        assert_eq!(levels(clipped), [0, 1, 1, 3, 4, 4, 4, 4, 4, 4, 4], "with the sidecar's clips");
+        assert_eq!(levels(int8(pruned)), [0, 1, 1, 3, 4, 4, 6, 7, 7, 9, 10], "the 30B with int8 attention");
+        assert_eq!(levels(int8(bare)), [0, 1, 1, 3, 3, 3, 6, 6, 6, 9, 10], "a dense model with int8 attention");
+        assert_eq!(levels(rows(named)), [0, 1, 1, 3, 3, 3, 3, 3, 8, 8, 8], "the 0.6B's rows, no down");
+        assert_eq!(card_level(10, CardGears { body: true, ..rows(named) }), 10, "the 4-bit body is level 10's");
+        assert_eq!(levels(rows(pruned)), [0, 1, 1, 1, 4, 4, 6, 7, 8, 9, 9], "the 30B's rows");
+    }
+
+    /// The prompt-length int8 gate engages only at the level its row names: the 0.6B (16 heads on 8)
+    /// on the 3060 (28 multiprocessors) and the 3090 (82) at level 3, and at no other level, so a run
+    /// asked for 6, 9 or 10 never attends in int8 there and its level-3 gear is absent.
+    #[test]
+    fn the_prompt_length_int8_gate_counts_only_at_the_level_it_names() {
+        use super::int8_prompt_named;
+        for sms in [28, 82] {
+            assert!(int8_prompt_named(Some(sms), 16, 8, 3), "{sms} SMs, level 3");
+            for level in [1, 2, 4, 6, 9, 10] {
+                assert!(!int8_prompt_named(Some(sms), 16, 8, level), "{sms} SMs, level {level}");
+            }
+        }
+        assert!(!int8_prompt_named(Some(28), 32, 4, 3), "the 30B's heads are not named");
+        assert!(!int8_prompt_named(None, 16, 8, 3), "a card whose multiprocessors cannot be read");
+    }
+
     /// WARP_GEARBOX's rerouting arms: none to level 3, 1% at 4 and 5, 3% at 6, 6% at 7 and 8, and
     /// 10% from level 9, which level 10 stacks.
     #[test]
@@ -7776,10 +7864,12 @@ mod tests {
         assert!(!refused.fast_math, "a refused warp puts the strict kernels back");
     }
 
-    /// Level 10 with the 4-bit projections off (the default: proj.q4h is a held gear) still runs its
-    /// own softmax on the card, so the card says 10; level 8 without its rows says the level below.
+    /// A dense card with no rows, no clips and no int8 attention runs none of the gears of levels 2
+    /// to 10: asked for 8 or 10 it runs level 1's arithmetic and says 1 (its heads are not ones
+    /// INT8_PROMPT_WINS names). With --warp-int8-attn, level 10's first-order exponentials run, and it
+    /// says 10.
     #[test]
-    fn level_10_without_the_4_bit_projections_says_10_and_level_8_without_them_says_the_level_below() {
+    fn a_dense_card_without_its_level_8_and_10_gears_says_the_level_whose_arithmetic_ran() {
         let _card = super::card_alone();
         let mut seed = 0x0023_4ada_1010_0001u64;
         let mut rnd = move || {
@@ -7789,16 +7879,18 @@ mod tests {
             seed
         };
         let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false], 1, 256, 384);
-        let said = |level: u8| -> Option<u8> {
+        let said = |level: u8, int8: bool| -> Option<u8> {
             let mut gpu = super::Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
             if !gpu.has_int8_mma() || !gpu.warp(level).unwrap() {
                 return None;
             }
+            gpu.set_int8_prompt_attn(int8);
             Some(gpu.warp_level())
         };
-        let Some(eight) = said(8) else { return println!("SKIPPED — no GPU with int8 tensor cores") };
-        assert_eq!(eight, 6, "the dense model's level 8 without its rows runs level 6's gears");
-        assert_eq!(said(10), Some(10), "level 10's softmax runs without the rows");
+        let Some(eight) = said(8, false) else { return println!("SKIPPED — no GPU with int8 tensor cores") };
+        assert_eq!(eight, 1, "the dense model's level 8 without its rows runs level 1's gears");
+        assert_eq!(said(10, false), Some(1), "and so does its level 10 without int8 attention");
+        assert_eq!(said(10, true), Some(10), "with int8 attention, level 10's exponentials run");
     }
 
     /// `q4h_a16` (`--warp-a16`): a prompt chunk of 48 columns multiplies each rotated projection as

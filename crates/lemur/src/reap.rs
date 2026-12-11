@@ -300,12 +300,13 @@ mod tests {
         assert_eq!(dropped, 0, "pruned, the card chose a dropped expert {dropped} times of {all}");
     }
 
-    /// The card says the highest warp level whose gear it runs. Level 7's gear on the card is REAP's
-    /// masks: asked for 7, a dense model (the 0.6B) or an unpruned MoE runs level 6's arithmetic and
-    /// says 6, and a pruned MoE says 7. Asked for 8 with no rotated rows (9adf120's rule), each says
-    /// the level below that it does run. Levels 5 and 6 say themselves (the control).
+    /// The card says the highest warp level whose gear it runs (`gpu::card_level`). Level 7's gears on
+    /// the card are REAP's masks and a MoE prompt's 6% rerouting: asked for 7, a MoE says 7 pruned or
+    /// not, and a dense model with no int8 attention, clips or rows runs none of levels 2 to 10's
+    /// gears and says 1. Asked for 8 with no rotated rows, a pruned MoE says 7. Asked for 5, a MoE
+    /// runs level 4's 1% rerouting and says 4 (no 4-bit experts on the card here).
     #[test]
-    fn the_card_says_level_7_only_where_a_keep_list_masks_its_experts() {
+    fn the_card_says_the_level_whose_gears_ran_with_and_without_a_keep_list() {
         let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0024_0eef_ca1b_0077);
         let (dense, dfile) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, false], 2, 64, 96);
@@ -318,10 +319,11 @@ mod tests {
         let Some(five) = said(&dense, &dfile, 5) else {
             return println!("SKIPPED — no GPU that takes warp");
         };
-        assert_eq!((five, said(&dense, &dfile, 6)), (5, Some(6)), "levels 5 and 6 say themselves");
-        assert_eq!(said(&dense, &dfile, 7), Some(6), "a dense model asked for 7 runs level 6");
-        assert_eq!(said(&dense, &dfile, 8), Some(6), "a dense model asked for 8 with no rotated rows runs level 6");
-        assert_eq!(said(&moe, &mfile, 7), Some(6), "an unpruned MoE asked for 7 runs level 6");
+        assert_eq!((five, said(&dense, &dfile, 6)), (1, Some(1)), "a dense model asked for 5 or 6 runs level 1");
+        assert_eq!(said(&dense, &dfile, 7), Some(1), "a dense model asked for 7 runs level 1");
+        assert_eq!(said(&dense, &dfile, 8), Some(1), "a dense model asked for 8 with no rotated rows runs level 1");
+        assert_eq!(said(&moe, &mfile, 5), Some(4), "a MoE asked for 5 runs level 4's rerouting");
+        assert_eq!(said(&moe, &mfile, 7), Some(7), "an unpruned MoE asked for 7 runs level 7's rerouting");
         assert_eq!(moe.prune(&keep), 2);
         assert_eq!(said(&moe, &mfile, 7), Some(7), "a pruned MoE runs level 7");
         assert_eq!(said(&moe, &mfile, 8), Some(7), "a pruned MoE asked for 8 with no rotated rows runs level 7");

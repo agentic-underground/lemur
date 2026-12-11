@@ -56,6 +56,10 @@ fn a_person_packs_the_0_6b_and_at_level_10_its_card_decodes_over_the_whole_4_bit
     assert!(off.contains("--warp-speed=10: the projections stay level 7's int8") && off.contains("off unless --warp-q4h"), "plain level 10 says its 4-bit rows are off:\n{off}");
     let levels: Vec<&str> = off.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
     assert_eq!(levels, vec!["10"], "plain level 10 reports level 10:\n{off}");
+    // Held, the rows keep level 10's name, and the run says whose arithmetic ran: on the 0.6B, with no
+    // clips and no int8 attention asked for, level 1's (INT8_PROMPT_WINS engages int8 attention at
+    // level 3 only, not at 10).
+    assert!(off.lines().any(|l| l == "lemur: warp level 10 runs level 1's arithmetic: proj.q4h held"), "plain level 10 says which level ran:\n{off}");
     assert!(!text.trim().is_empty(), "plain level 10 wrote no text:\n{off}");
 
     let (ok, text, err) = run(&ask);

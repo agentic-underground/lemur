@@ -42,19 +42,19 @@ fn a_person_packs_the_0_6b_and_its_card_reads_prompt_and_decode_as_4_bit_rows_at
 
     let (_, bare) = run(&with("--warp-q4h"));
     assert!(bare.contains("the projections stay int8 (no proj.q4h in a .warp sidecar"), "without a sidecar the run names the missing section:\n{bare}");
-    // Without the rows the card runs the level below whose gear runs, and the field a script reads
-    // says so: for the dense 0.6B that is level 6 (level 7's gear on the card is REAP's masks, which
-    // a dense model has none of).
+    // With no rows to take (absent, not held) the card runs the highest level below whose gear runs,
+    // and the field a script reads says so: for the dense 0.6B with no clips and no int8 attention
+    // asked for, level 1 (INT8_PROMPT_WINS engages int8 attention at level 3 only, not at 8).
     if !bare.contains("lemur: warp_level=0") {
         let levels: Vec<&str> = bare.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
-        assert_eq!(levels, vec!["6"], "level 8 asked for without its rows reports the level that ran:\n{bare}");
+        assert_eq!(levels, vec!["1"], "level 8 asked for without its rows reports the level that ran:\n{bare}");
     }
 
     let (_, packed) = run(&["warp-pack", "--model", m]);
     assert!(packed.contains("proj.q4h"), "warp-pack names the 4-bit rows' section it wrote:\n{packed}");
 
     // Asked for plainly, level 8 leaves the sidecar's 4-bit projections off, because they make some
-    // answers loop: the dense 0.6B runs level 7's projections, and the card says the level that ran.
+    // answers loop: held, they keep level 8's name, and the run says whose arithmetic ran.
     let (text, err) = run(&ask);
     if err.contains("lemur: warp_level=0") {
         let _ = std::fs::remove_dir_all(&dir);
@@ -62,7 +62,8 @@ fn a_person_packs_the_0_6b_and_its_card_reads_prompt_and_decode_as_4_bit_rows_at
     }
     assert!(err.contains("the projections stay level 7's int8") && err.contains("off unless --warp-q4h"), "level 8 says its 4-bit projections are off:\n{err}");
     let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
-    assert_eq!(levels, vec!["6"], "the dense 0.6B at level 8 without its rows runs level 6's gears:\n{err}");
+    assert_eq!(levels, vec!["8"], "the dense 0.6B at level 8 with its rows held reports level 8:\n{err}");
+    assert!(err.lines().any(|l| l == "lemur: warp level 8 runs level 1's arithmetic: proj.q4h held"), "and says which level ran:\n{err}");
     assert!(!text.trim().is_empty(), "the run wrote no text:\n{err}");
 
     // --warp-a16 takes the rows with the prompt one f32 token at a time.

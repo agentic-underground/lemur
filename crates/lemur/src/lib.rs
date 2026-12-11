@@ -60,6 +60,13 @@ pub struct Model {
     /// The level the experts a token runs under warp report (`warp_route`, `routing_level`), where
     /// fewer than a layer's own.
     routed: Option<u8>,
+    /// The held gears (`HELD_GEARS`) whose sections the sidecar holds, at their levels: off unless
+    /// asked for, so the run reports their level and says which level's arithmetic ran.
+    held: Vec<(u8, &'static str)>,
+    /// Whether the card's experts took the sidecar's rotated 4-bit rows (`warp_rotated_experts`).
+    experts_q4h_took: bool,
+    /// Whether TEAL is held: the sidecar holds act.teal and --warp-teal did not ask (`warp_prune`).
+    teal_held: bool,
     /// How level 8 and up take the sidecar's rotated 4-bit projections (`set_warp_proj`).
     proj: WarpProj,
     /// Whether level 7 and up take the sidecar's TEAL thresholds (`set_warp_teal`): off.
@@ -201,7 +208,6 @@ pub fn warp_is_built(level: u8) -> bool {
     (1..=WARP_BUILT).contains(&level)
 }
 
-/// The error for a level that is not built.
 /// The level G09's fewer experts a token report, where a MoE layer trained with `own` runs `k`:
 /// level 8's k (the 30B's 4 of 8) where it is fewer than level 4's, else level 4's gear, else none.
 fn routing_level(k: usize, own: usize) -> u8 {
@@ -213,6 +219,68 @@ fn routing_level(k: usize, own: usize) -> u8 {
     }
 }
 
+/// The CPU's own gears, where every layer runs on it (`Model::warp_level`'s cpu_only): what the walk in
+/// `cpu_level` asks of each level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CpuGears {
+    /// AVX-VNNI (`quant::Packed8::available`): level 3's int8 attention scores can run.
+    vnni: bool,
+    /// They do run: AVX-VNNI and --warp-int8-attn (`qwen3::cpu_int8_attn`); otherwise held.
+    int8: bool,
+    /// Level 9's int8 P x V in the prompt's attention: AVX-VNNI and heads a multiple of 8.
+    pv8: bool,
+    /// G10's rows, where the packing makes them (`qwen3::Qwen3::cpu_rows_engage`): level 2.
+    rows: bool,
+    /// The sidecar's TEAL thresholds for level 7 (25%) and level 9 (40%), where decode engages them.
+    teal7: bool,
+    teal9: bool,
+}
+
+/// The highest level at or below `asked` whose gear the CPU runs: 10's first-order exponentials
+/// (`qwen3::softmax_s`) and 6's integer exponentials (`softmax_q`) run in every CPU prompt; 9 runs
+/// int8 P x V or TEAL's 40%; 7 TEAL's 25%; 3 the int8 scores; 2 G10's rows; 1 the warp softmax.
+fn cpu_level(asked: u8, g: CpuGears) -> u8 {
+    let runs = |level: u8| match level {
+        10 | 6 | 1 => true,
+        9 => g.pv8 || g.teal9,
+        7 => g.teal7,
+        3 => g.int8,
+        2 => g.rows,
+        _ => false,
+    };
+    (1..=asked).rev().find(|&l| runs(l)).unwrap_or(0)
+}
+
+/// The CPU's held gears at `asked` (`HELD_GEARS`' sense: present, off unless a flag asks).
+/// `teal_held`: the sidecar holds act.teal and --warp-teal did not ask for it.
+fn cpu_held(asked: u8, g: CpuGears, teal_held: bool) -> Vec<(u8, &'static str)> {
+    let mut held = Vec::new();
+    if asked >= 3 && g.vnni && !g.int8 {
+        held.push((3, CPU_INT8_HELD));
+    }
+    for level in [7, 9] {
+        if teal_held && asked >= level {
+            held.push((level, teal::SECTION));
+        }
+    }
+    held
+}
+
+/// What a run names as held where the CPU prompt's int8 attention scores are.
+const CPU_INT8_HELD: &str = "the CPU's int8 attention scores";
+
+/// The level a run reports, and the level whose arithmetic it ran where the two differ: the level
+/// that `ran` (its highest gear that runs), or higher, a gear `held` at its level (present in the
+/// sidecar, off unless asked for: `HELD_GEARS`), whichever is higher (LEAD ruling: a held gear keeps
+/// its level's name, and the run says what ran beside it).
+fn reported_level(ran: u8, held: &[(u8, &'static str)]) -> (u8, Option<u8>) {
+    match held.iter().map(|&(l, _)| l).max() {
+        Some(h) if h > ran => (h, Some(ran)),
+        _ => (ran, None),
+    }
+}
+
+/// The error for a level that is not built.
 fn not_built(level: u8) -> String {
     format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}")
 }
@@ -247,6 +315,9 @@ impl Model {
             packs: std::sync::OnceLock::new(),
             speculate: false,
             routed: None,
+            held: Vec::new(),
+            experts_q4h_took: false,
+            teal_held: false,
             proj: WarpProj::default(),
             teal_on: false,
             warp_planned: false,
@@ -613,6 +684,7 @@ impl Model {
             return Ok(None);
         }
         if self.proj == WarpProj::Off {
+            self.hold(8, q4h::SECTION)?;
             return Ok(Some(0));
         }
         let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
@@ -641,13 +713,17 @@ impl Model {
         let on_card = self.gpu.as_ref().is_some_and(|g| g.n_layers() > 0);
         match experts_q4h_gear(level, !self.net.moe_layers().is_empty(), on_card, self.experts_q4h_on) {
             None => return Ok(None),
-            Some(false) => return Ok(Some(ExpertsQ4h::Held)),
+            Some(false) => {
+                self.hold(10, q4h::EXPERT_SECTION)?;
+                return Ok(Some(ExpertsQ4h::Held));
+            }
             Some(true) => {}
         }
         let Some(side) = self.warp_sidecar()? else { return Ok(Some(ExpertsQ4h::Took(0))) };
         let Some(src) = q4_stream::SidecarExpertsQ4H::new(side, &self.net)? else { return Ok(Some(ExpertsQ4h::Took(0))) };
         let net = &self.net;
         let took = self.gpu.as_ref().map(|g| g.experts_q4h(net, std::sync::Arc::new(src))).transpose()?;
+        self.experts_q4h_took = took.is_some_and(|n| n > 0);
         Ok(took.map(ExpertsQ4h::Took))
     }
 
@@ -662,6 +738,7 @@ impl Model {
             return Ok(None);
         }
         if self.proj == WarpProj::Off {
+            self.hold(10, q4h::SECTION)?;
             return Ok(Some(0));
         }
         let a16 = self.proj == WarpProj::A16;
@@ -711,6 +788,7 @@ impl Model {
         let moe = !self.net.moe_layers().is_empty();
         let gears = prune_sections(level, moe, self.teal_on);
         done.teal_off = level >= 7 && !moe && !self.teal_on;
+        self.teal_held = done.teal_off && self.warp_sidecar()?.is_some_and(|s| s.names().any(|n| n == teal::SECTION));
         if gears.is_empty() {
             return Ok(done);
         }
@@ -790,27 +868,70 @@ impl Model {
     }
 
     /// The warp level in force, on the card and on the experts the CPU runs alike: 0 for the exact
-    /// default, and when `warp` did not take here. The card's level, or where the CPU reads the
-    /// whole prompt: 3 where it has AVX-VNNI for int8 attention scores (G15, the CPU at level 3; the
-    /// level asked for even while the CPU prompt holds those scores, `qwen3::cpu_int8_attn`), 2
-    /// where `pack_for_cpu` will make G10's rows (a dense model the CPU packs, the CPU at level 2),
-    /// 1 for the warp softmax; whichever is higher.
+    /// default, and when `warp` did not take here. The card's level (`gpu::card_level`), or where
+    /// the CPU reads the whole prompt, the CPU's (`cpu_level`); whichever is higher. A held gear
+    /// (the card's, whose section the sidecar holds, or the CPU's, `cpu_held`) keeps its level's
+    /// name (`reported_level`); `warp_ran` says which level's arithmetic ran.
     pub fn warp_level(&self) -> u8 {
-        let card = self.gpu.as_ref().map_or(0, gpu::Gpu::warp_level);
-        let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
-        // Every layer on the CPU (`read_prompt`'s cpu_only): the prompt's attention takes the warp
-        // softmax from level 1, and G10's rows add level 2 where the packing makes them.
-        // From level 7 the sidecar's TEAL thresholds sparsify decode, where the packing makes its columns:
-        // the 25% set, and from level 9 the 40% (`teal::Teal::index_for`), where the sidecar holds it.
+        reported_level(self.warp_ran_level(), &self.all_held()).0
+    }
+
+    /// Where a held gear names the level reported (`warp_level`), the level whose arithmetic ran and
+    /// the held gears; None where the level reported is the level that ran.
+    pub fn warp_ran(&self) -> Option<(u8, Vec<&'static str>)> {
+        let ran = self.warp_ran_level();
+        let held = self.all_held();
+        let (said, under) = reported_level(ran, &held);
+        under.map(|r| {
+            let mut names: Vec<&'static str> = held.iter().filter(|&&(l, _)| l > r && l <= said).map(|&(_, s)| s).collect();
+            names.dedup();
+            (r, names)
+        })
+    }
+
+    /// The held gears in force: the card's (`hold`) and, where every layer runs on the CPU, the
+    /// CPU's at the level it took (`cpu_held`).
+    fn all_held(&self) -> Vec<(u8, &'static str)> {
+        let mut held = self.held.clone();
+        if let Some(g) = self.cpu_gears() {
+            held.extend(cpu_held(qwen3::cpu_warp_level(), g, self.teal_held));
+        }
+        held
+    }
+
+    /// The CPU's gears (`CpuGears`) where every layer runs on it (`read_prompt`'s cpu_only); None
+    /// otherwise. TEAL's thresholds sparsify decode where the packing makes its columns, the 25% set
+    /// from level 7 and the 40% from 9 (`teal::Teal::index_for`), where the sidecar holds them.
+    fn cpu_gears(&self) -> Option<CpuGears> {
+        if self.gpu.is_some() || !self.ssd_ranges.is_empty() {
+            return None;
+        }
         let teal_set = |l: u8| self.teal.as_ref().and_then(|t| t.index_for(l)).is_some();
-        let cpu = match qwen3::cpu_warp_level() {
-            l if cpu_only && l >= 9 && teal_set(l) && self.net.cpu_teal_engages() => 9,
-            l if cpu_only && l >= 7 && teal_set(l) && self.net.cpu_teal_engages() => 7,
-            l if cpu_only && l >= 3 && quant::Packed8::available() => 3,
-            l if cpu_only && l >= 2 && self.net.cpu_rows_engage() => 2,
-            l if cpu_only && l >= 1 => 1,
-            _ => 0,
-        };
+        let teal = self.net.cpu_teal_engages();
+        let vnni = quant::Packed8::available();
+        Some(CpuGears {
+            vnni,
+            int8: vnni && qwen3::cpu_int8_attn(),
+            pv8: vnni && self.net.cfg.head_dim % 8 == 0,
+            rows: self.net.cpu_rows_engage(),
+            teal7: teal && teal_set(7),
+            teal9: teal && teal_set(9),
+        })
+    }
+
+    /// A held gear (`HELD_GEARS`) at `level`, where the sidecar holds its section.
+    fn hold(&mut self, level: u8, section: &'static str) -> Result<(), String> {
+        let has = self.warp_sidecar()?.is_some_and(|s| s.names().any(|n| n == section));
+        if has && !self.held.contains(&(level, section)) {
+            self.held.push((level, section));
+        }
+        Ok(())
+    }
+
+    /// The highest level whose gear runs, on the card and on the experts the CPU runs alike.
+    fn warp_ran_level(&self) -> u8 {
+        let card = self.gpu.as_ref().map_or(0, gpu::Gpu::warp_level);
+        let cpu = self.cpu_gears().map_or(0, |g| cpu_level(qwen3::cpu_warp_level(), g));
         // Fewer experts a token (`warp_route`) is level 4, and level 8's fewer still is 8, wherever the
         // experts run.
         let routed = self.routed.unwrap_or(0);
@@ -818,7 +939,9 @@ impl Model {
         let q4 = if self.q4 { 5 } else { 0 };
         // A MoE model pruned by its keep-lists (`warp_prune`) is level 7 wherever the experts run.
         let pruned = if self.pruned > 0 { 7 } else { 0 };
-        card.max(cpu).max(routed).max(q4).max(pruned)
+        // The experts' rotated 4-bit gate and up (`warp_rotated_experts`, taken) is level 10.
+        let experts = if self.experts_q4h_took { 10 } else { 0 };
+        card.max(cpu).max(routed).max(q4).max(pruned).max(experts)
     }
 
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or wholly in VRAM, as told: the
@@ -1086,6 +1209,56 @@ mod tests {
 
     /// A near-tie reads as the gap between the top two log probabilities, wherever they sit and
     /// whatever the rest are; a tie is 0. The rail's near-tie excuse reads it at 0.5 nats.
+    /// The CPU says the highest level whose gear it runs: the 0.6B (heads of 128) on a CPU with
+    /// AVX-VNNI runs a gear at every level but 4, 5 and 8, so 4 and 5 say 3 and 8 says 7 or 6; with
+    /// no TEAL in the sidecar 7 and 8 say 6; with no AVX-VNNI 9 says 6 and 3 says 2.
+    #[test]
+    fn the_cpu_says_the_level_whose_gear_ran() {
+        use super::{cpu_level, CpuGears};
+        let levels = |g: CpuGears| (0..=10u8).map(|l| cpu_level(l, g)).collect::<Vec<_>>();
+        let all = CpuGears { vnni: true, int8: true, pv8: true, rows: true, teal7: true, teal9: true };
+        assert_eq!(levels(all), [0, 1, 2, 3, 3, 3, 6, 7, 7, 9, 10], "AVX-VNNI and TEAL");
+        let no_teal = CpuGears { teal7: false, teal9: false, ..all };
+        assert_eq!(levels(no_teal), [0, 1, 2, 3, 3, 3, 6, 6, 6, 9, 10], "no TEAL section");
+        let no_vnni = CpuGears { vnni: false, int8: false, pv8: false, ..no_teal };
+        assert_eq!(levels(no_vnni), [0, 1, 2, 2, 2, 2, 6, 6, 6, 6, 10], "no AVX-VNNI");
+        let bare = CpuGears { rows: false, ..no_vnni };
+        assert_eq!(levels(bare), [0, 1, 1, 1, 1, 1, 6, 6, 6, 6, 10], "no rows either");
+    }
+
+    /// The CPU's held gears keep their level's name: level 3's int8 scores (present with AVX-VNNI, off
+    /// unless --warp-int8-attn) and TEAL at 7 and 9 (act.teal in the sidecar, off unless --warp-teal).
+    /// The run says the level asked for and, beside it, the level whose arithmetic ran.
+    #[test]
+    fn the_cpus_held_gears_keep_their_levels_name() {
+        use super::{cpu_held, cpu_level, reported_level, CpuGears};
+        let vnni = CpuGears { vnni: true, pv8: true, rows: true, ..CpuGears::default() };
+        let say = |asked: u8, g: CpuGears, teal_held: bool| reported_level(cpu_level(asked, g), &cpu_held(asked, g, teal_held));
+        assert_eq!(say(3, vnni, false), (3, Some(2)), "level 3, its int8 scores held, runs level 2's rows");
+        assert_eq!(say(3, CpuGears { int8: true, ..vnni }, false), (3, None), "level 3 with --warp-int8-attn");
+        assert_eq!(say(6, vnni, false), (6, None), "level 6 runs its own exponentials over the held scores");
+        assert_eq!(say(7, vnni, true), (7, Some(6)), "level 7, TEAL held, runs level 6's");
+        assert_eq!(say(7, vnni, false), (6, None), "level 7 with no act.teal runs, and says, 6");
+        assert_eq!(say(9, vnni, true), (9, None), "level 9 runs its P x V, TEAL held or not");
+        let plain = CpuGears { rows: false, ..CpuGears::default() };
+        assert_eq!(say(9, plain, true), (9, Some(6)), "level 9 with no AVX-VNNI, TEAL held, runs level 6's");
+        assert_eq!(say(3, plain, false), (1, None), "no AVX-VNNI: no int8 scores to hold");
+    }
+
+    /// A held gear keeps its level's name, with the level whose arithmetic ran beside it: the 30B at
+    /// level 10 with expert.q4h held runs level 9's and says 10; the 0.6B at 8 with proj.q4h held
+    /// runs level 3's and says 8. With nothing held, or a held gear below what ran, it says what ran.
+    #[test]
+    fn a_held_gear_keeps_its_levels_name_and_the_run_says_which_level_ran() {
+        use super::reported_level;
+        assert_eq!(reported_level(9, &[(10, "expert.q4h")]), (10, Some(9)), "the 30B at 10, expert.q4h held");
+        assert_eq!(reported_level(3, &[(8, "proj.q4h")]), (8, Some(3)), "the 0.6B at 8, proj.q4h held");
+        assert_eq!(reported_level(3, &[(8, "proj.q4h"), (10, "proj.q4h")]), (10, Some(3)), "the 0.6B at 10, its body held too");
+        assert_eq!(reported_level(8, &[]), (8, None), "nothing held");
+        assert_eq!(reported_level(9, &[(7, "act.teal")]), (9, None), "a held gear below what ran");
+        assert_eq!(reported_level(10, &[(10, "expert.q4h")]), (10, None), "level 10 ran anyway");
+    }
+
     /// Each level's top-k names itself: a MoE layer of the 30B's 8 runs 6 from level 4, reported as
     /// 4, and 4 from level 8, reported as 8, so a level-8 run is judged as level 8; below level 4 it
     /// runs its own and reports nothing. Two experts run one from level 4 on, level 4's gear.

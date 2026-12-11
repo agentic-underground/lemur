@@ -35,6 +35,16 @@ fn a_script_reads_the_warp_level_a_run_engaged_from_one_field() {
     assert_eq!(run(&["--vram", "0", "--warp-speed=2"]), vec![if vnni { 2 } else { 1 }], "--warp-speed=2 on the CPU is G10's rows where the CPU has AVX-VNNI (it has: {vnni}), else the softmax");
     // Level 3 on the CPU adds int8 attention scores (G15), on AVX-VNNI as well.
     assert_eq!(run(&["--vram", "0", "--warp-speed=3"]), vec![if vnni { 3 } else { 1 }], "--warp-speed=3 on the CPU is int8 attention scores where the CPU has AVX-VNNI (it has: {vnni}), else the softmax");
+    // Those scores are held unless --warp-int8-attn asks: level 3 keeps its name, and the run says
+    // beside it that the CPU ran level 2's arithmetic.
+    if vnni {
+        let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", "qwen3-0.6b", "--raw", "--max-tokens", "4", "--prompt", "The lemur", "--vram", "0", "--warp-speed=3"])).wait();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.lines().any(|l| l == "lemur: warp level 3 runs level 2's arithmetic: the CPU's int8 attention scores held"), "level 3 says which level ran:\n{err}");
+    }
+    // Level 6's integer exponentials and level 10's first-order ones run in every CPU prompt.
+    assert_eq!(run(&["--vram", "0", "--warp-speed=6"]), vec![6], "--warp-speed=6 on the CPU is its integer exponentials");
+    assert_eq!(run(&["--vram", "0", "--warp-speed=10"]), vec![10], "--warp-speed=10 on the CPU is its first-order exponentials");
     let text = std::env::temp_dir().join(format!("lemur-warp-level-{}.txt", std::process::id()));
     std::fs::write(&text, " was asleep").unwrap();
     let scored = levels(&["score", "--model", "qwen3-0.6b", "--raw", "--prompt", "The lemur", "--text-file", text.to_str().unwrap(), "--vram", "0"]);
@@ -46,4 +56,6 @@ fn a_script_reads_the_warp_level_a_run_engaged_from_one_field() {
     }
     assert_eq!(run(&["--vram", "28"]), vec![0], "the exact default on the card");
     assert_eq!(run(&["--vram", "28", "--warp-speed=1"]), vec![1], "level 1, wholly on an int8 card");
+    // Level 2's rows are the CPU's: a card asked for 2 runs level 1's arithmetic and says 1.
+    assert_eq!(run(&["--vram", "28", "--warp-speed=2"]), vec![1], "level 2, wholly on a card, runs level 1");
 }

@@ -57,12 +57,14 @@ fn a_person_calibrates_the_0_6b_and_its_cpu_decode_runs_teal_at_level_7() {
     assert!(packed.contains("act.teal"), "warp-pack names the TEAL section it wrote:\n{packed}");
 
     // Asked for plainly, level 7 leaves TEAL off, because its thresholds make some answers loop: the
-    // run says so, zeroes nothing, and reports the level its CPU ran.
+    // run says so, zeroes nothing, keeps level 7's name for the held thresholds, and says beside it
+    // that the CPU ran level 6's arithmetic (its integer exponentials).
     let off = stderr_of(&plain);
     assert!(off.contains("TEAL is off: its thresholds (act.teal) make some answers loop; --warp-teal turns them on"), "level 7 says TEAL is off:\n{off}");
     assert!(!off.contains("lemur: TEAL"), "no TEAL unless asked:\n{off}");
     let levels: Vec<&str> = off.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
-    assert_eq!(levels, vec!["3"], "the CPU at level 7 without TEAL runs level 3's gears:\n{off}");
+    assert_eq!(levels, vec!["7"], "the CPU at level 7 with TEAL held reports level 7:\n{off}");
+    assert!(off.lines().any(|l| l == "lemur: warp level 7 runs level 6's arithmetic: act.teal held"), "and says which level ran:\n{off}");
 
 
     // Each level names the share of thresholds it takes, says its level, and counts what decode zeroed.

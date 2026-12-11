@@ -1096,6 +1096,9 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     }
     // The level in force, as one field a script reads whatever the sentences above it say.
     eprintln!("lemur: warp_level={}", model.warp_level());
+    if let Some((ran, held)) = model.warp_ran() {
+        eprintln!("lemur: warp level {} runs level {ran}'s arithmetic: {} held", model.warp_level(), held.join(", "));
+    }
     // Packed while loading, before READY: a prompt read on the CPU is timed without the packing.
     model.pack_for_cpu();
     Ok(model)
