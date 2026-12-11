@@ -677,12 +677,12 @@ The kernel cache, timed on the same RTX 3090. A first launch keeps no kernel cac
 
 Peak VRAM was not sampled: lemur ran in a container.
 
-## WARP_SPEED on Qwen3-0.6B on the CPU, beta — lemur at `f62fa45`, 2026-12-11
+## WARP_SPEED on Qwen3-0.6B on the CPU, beta — lemur at `f62fa45`, level 3 at `b407a98`
 
 The same model and prompt as the card section above, in a container on the server's CPU only, with
 the model's `.warp` and placement files beside it. Each run generates 256 tokens with the end of
 text ignored, and the needle was found in every run. Medians of 3, one process per run, a warm-up
-run excluded, all runs listed. **The warp rows are beta.** **On the CPU, level 3 now holds its int8 attention scores in the prompt, so it runs level 2's arithmetic, and the sense rail passes it on a Core i9-13900F at `b407a98` with no loop excused: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.** Over 15 rounds on that machine its first token came in 0.285 s, against 0.336 s with the int8 scores on (paired, 0.830 of the time) and level 2's 0.284 s, and it decoded 65.7 tok/s against 64.6 and level 2's 65.1: on the CPU, level 3 runs at level 2's speed. The level 3 rows below were timed before the hold, with the int8 scores on; `--warp-int8-attn` still turns them on. **On the CPU, the 0.6B at levels 4 to 10 runs as level 3, and lemur reports warp_level 3:** levels 4 to 6 add gears only to a model's experts, and the 0.6B is dense, with none; levels 7 to 10 add TEAL, which is held because it makes some answers loop (`--warp-teal` turns it on). There is no separate verdict to give above level 3 on the CPU. **Level 2 passes it on the CPU (Core i9-13900F) at `21c09b8`: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.**
+run excluded, all runs listed. **The warp rows are beta.** **On the CPU, level 3 now holds its int8 attention scores in the prompt, so it runs level 2's arithmetic, and the sense rail passes it on a Core i9-13900F at `b407a98` with no loop excused: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.** Over 15 rounds on that machine its first token came in 0.285 s, against 0.336 s with the int8 scores on (paired, 0.830 of the time) and level 2's 0.284 s, and it decoded 65.7 tok/s against 64.6 and level 2's 65.1: on the CPU, level 3 runs at level 2's speed. `--warp-int8-attn` turns the scores back on. The level 3 rows below are timed at `b407a98`, with the hold; STRICT, timed again in the same session as a drift control, moved 2.2% or less from its `f62fa45` row on every figure. **On the CPU, the 0.6B at levels 4 to 10 runs as level 3, and lemur reports warp_level 3:** levels 4 to 6 add gears only to a model's experts, and the 0.6B is dense, with none; levels 7 to 10 add TEAL, which is held because it makes some answers loop (`--warp-teal` turns it on). There is no separate verdict to give above level 3 on the CPU. **Level 2 passes it on the CPU (Core i9-13900F) at `21c09b8`: agreement 99.44%, perplexity +0.405% ± 0.131%, exact 40/40, needles 10/10, 0 of 65 answers looping.**
 
 lemur was timed alone. The llama.cpp `aa16847` and OpenVINO 2026.5 (INT8) figures are the ones already
 on this board, not re-run. A ratio above 1 means lemur is faster.
@@ -691,20 +691,20 @@ on this board, not re-run. A ratio above 1 means lemur is faster.
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | 264 | STRICT | 71.2 | 73.0 · 71.2 · 68.6 | 1.13× | 1.02× | 1,927 | 2.87× | 1.34× | 137 ms | 141 · 137 · 137 | same text every run; repeats after the answer ends† |
 | 264 | level 1 | 67.6 | 71.7 · 64.0 · 67.6 | 1.07× | 0.96× | 1,941 | 2.89× | 1.35× | 136 ms | 133 · 136 · 138 | same text as STRICT; after the answer ends, a span repeats 6 or more times back to back† |
-| 264 | level 3 | 46.9 | 54.4 · 46.9 · 46.9 | 0.74× | 0.67× | 1,168 | 1.74× | 0.81× | 226 ms | 196 · 250 · 226 | differs from STRICT from byte 400 |
+| 264 | level 3 | 71.1 | 71.6 · 71.1 · 67.9 | 1.13× | 1.01× | 1,907 | 2.83× | 1.33× | 138 ms | 138 · 169 · 129 | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
 | 528 | STRICT | 64.7 | 65.8 · 64.7 · 60.3 | 1.15× | 0.97× | 1,802 | 3.17× | 1.06× | 293 ms | 293 · 283 · 305 | same text every run; repeats after the answer ends† |
 | 528 | level 1 | 66.0 | 67.9 · 66.0 · 61.8 | 1.17× | 0.99× | 1,948 | 3.42× | 1.15× | 271 ms | 262 · 271 · 371 | differs from STRICT from byte 404; after the answer ends, a span repeats 6 or more times back to back† |
-| 528 | level 3 | 44.2 | 51.7 · 43.9 · 44.2 | 0.78× | 0.67× | 1,062 | 1.87× | 0.63× | 497 ms | 451 · 559 · 497 | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
+| 528 | level 3 | 61.6 | 64.8 · 60.7 · 61.6 | 1.09× | 0.93× | 1,750 | 3.08× | 1.03× | 302 ms | 250 · 366 · 302 | differs from STRICT from byte 287; after the answer ends, a span repeats 6 or more times back to back† |
 
 The rivals: 264 tokens, llama.cpp decode 63 tok/s and prompt 672.6 tok/s, OpenVINO decode 70.1 tok/s and prompt 1436.3 tok/s; 528 tokens, llama.cpp decode 56.4 tok/s and prompt 568.9 tok/s, OpenVINO decode 66.4 tok/s and prompt 1696.2 tok/s.
 
-**On the CPU, STRICT beats llama.cpp: decode 1.13× and 1.15× and the prompt 2.87× and 3.17×, at 264 and 528 tokens. Against OpenVINO, STRICT's decode is within 3% (1.02× and 0.97×). Level 3 is slower than STRICT on this CPU: decode 46.9 and 44.2 tok/s against STRICT's 71.2 and 64.7; why is not yet known.**
+**On the CPU, STRICT beats llama.cpp: decode 1.13× and 1.15× and the prompt 2.87× and 3.17×, at 264 and 528 tokens. Against OpenVINO, STRICT's decode is within 3% (1.02× and 0.97×). With its int8 scores held, level 3 decodes at STRICT's pace on this CPU, not faster: against STRICT timed in the same session, 71.1 against 70.6 tok/s after 264 tokens, and after 528 its median is 6% under, 61.6 against 65.6, with its three runs spread from 60.7 to 64.8 tok/s.**
 
 Levels 6, 9 and 10 are not timed on the CPU, and that is a limit, not an omission: lemur caps the CPU at level 3, so asked for a higher level there it reports and runs level 3, and those rows would repeat the level 3 row.
 
 † Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
 
-From ready here is lemur's own clock, from READY to the first token, in whole milliseconds; at 136 ms and more, one millisecond is under 1% of it.
+From ready here is lemur's own clock, from READY to the first token, shown in whole milliseconds; at 136 ms and more, one millisecond is under 1% of it.
 
 ## Reading the prompt, and decode after it — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `ffd9621`, 2026-12-09
 
