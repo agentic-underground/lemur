@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Draw the README's scoreboard from one table of published medians, and write its alt text.
+
+    python3 bench/scoreboard_svg.py <scoreboard.svg> <README.md>
+
+writes the scoreboard and replaces its image's alt text in the README, so the picture and its
+description come from the same numbers. Every
+number is a median from docs/bench.md; change it there and here.
+
+A lemur bar is STRICT, lemur's default, unless it is named WARP: a WARP bar is an opt-in level in
+beta, drawn beside STRICT and never instead of it. Each row's verdict compares STRICT with the
+fastest rival.
+"""
+import sys
+from html import escape
+from pathlib import Path
+
+CARD = "RTX 3090"
+CPU = "Core i9-13900F, CPU only"
+
+# One row: (title, lemur commit line, higher_is_better, [(runtime, value, label)]).
+# runtime is lemur, warp, llama, vllm or ov. label is drawn after the number; "" for none.
+DECODE = [
+    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur f62fa45", True,
+     [("lemur", 593.1, "STRICT (default)"), ("warp", 605.9, "WARP L9 (beta, opt-in)"),
+      ("llama", 427.4, ""), ("vllm", 386.6, "")]),
+    (f"Qwen3-0.6B · {CPU} · after 264 tokens", "lemur f62fa45", True,
+     [("lemur", 71.2, "STRICT (default)"), ("warp", 67.6, "WARP L1 (beta, opt-in)"),
+      ("llama", 63.0, ""), ("ov", 70.1, "")]),
+    (f"Qwen3-30B-A3B · {CARD} · after 240 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
+     [("lemur", 43.4, "STRICT (default)"), ("warp", 153.2, "WARP L9 (beta, opt-in)"), ("llama", 29.8, "")]),
+    (f"Qwen3-30B-A3B · {CARD} · after 1,008 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
+     [("lemur", 34.2, "STRICT (default)"), ("warp", 132.7, "WARP L9 (beta, opt-in)"), ("llama", 29.6, "")]),
+    (f"Qwen3-30B-A3B · {CARD} · after 3,840 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
+     [("lemur", 31.9, "STRICT (default)"), ("warp", 123.3, "WARP L9 (beta, opt-in)"), ("llama", 29.4, "")]),
+    (f"Qwen3-30B-A3B · {CARD} · after 1,008 tokens", "lemur d74cdae · own placement (--fit), 23 GB on the card", True,
+     [("lemur", 76.5, "STRICT (default)"), ("llama", 29.5, "")]),
+    ("Qwen3-30B-A3B (31 GB) · RTX 3060 12 GB", "lemur 3e9d9f6", True,
+     [("lemur", 50.9, "STRICT (default)"), ("llama", 26.7, "")]),
+]
+PROMPT = [
+    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 3cc6c36", True,
+     [("lemur", 42074, ""), ("llama", 20314, ""), ("vllm", 32493, "")]),
+    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 3cc6c36", True,
+     [("lemur", 50029, ""), ("llama", 23446, ""), ("vllm", 50766, "")]),
+    (f"Qwen3-0.6B · {CPU} · 264 tokens", "lemur 2dde7b5", True,
+     [("lemur", 1811, ""), ("llama", 851, ""), ("ov", 1517, "")]),
+    (f"Qwen3-0.6B · {CPU} · 528 tokens", "lemur 2dde7b5", True,
+     [("lemur", 1523, ""), ("llama", 812, ""), ("ov", 1685, "")]),
+]
+FIRST = [
+    ("from launch · 240-token prompt", "lemur d74cdae", False, [("lemur", 3.32, ""), ("llama", 3.82, "")]),
+    ("from launch · 3,840-token prompt", "lemur d74cdae", False, [("lemur", 8.27, ""), ("llama", 10.25, "")]),
+    ("from a ready model · 240-token prompt", "lemur d74cdae", False, [("lemur", 2.75, ""), ("llama", 1.55, "")]),
+    ("from a ready model · 1,008-token prompt", "lemur d74cdae", False, [("lemur", 4.34, ""), ("llama", 2.96, "")]),
+    ("from a ready model · 3,840-token prompt", "lemur d74cdae", False, [("lemur", 7.69, ""), ("llama", 8.01, "")]),
+]
+SECTIONS = [
+    ("Writing the answer — tokens per second, higher is better", DECODE, "tps"),
+    ("Reading the prompt — tokens per second, higher is better", PROMPT, "int"),
+    (f"Qwen3-30B-A3B · {CARD} · seconds to the first token, lower is better", FIRST, "s"),
+]
+NAME = {"lemur": "lemur", "warp": "lemur WARP", "llama": "llama.cpp", "vllm": "vLLM", "ov": "OpenVINO GenAI"}
+LEGEND = [("r-lemur", "lemur STRICT (default)"), ("r-warp", "lemur WARP (beta, opt-in)"), ("r-llama", "llama.cpp"),
+          ("r-vllm", "vLLM"), ("r-ov", "OpenVINO GenAI")]
+
+STYLE = """<style>
+text{font-family:Inter,'Segoe UI',Helvetica,Arial,sans-serif;font-variant-numeric:tabular-nums}
+.t{font-size:12px;fill:#e6ebf5}.tm{font-size:11px;fill:#9aa6c4}
+.th{font-size:15px;font-weight:700;fill:#e6ebf5}.tt{font-size:20px;font-weight:700;fill:#e6ebf5}
+.tn{font-size:11px;fill:#e6ebf5;font-family:ui-monospace,Menlo,Consolas,monospace}
+.tw{font-size:12px;font-weight:700;fill:#2bb59a}.tl{font-size:12px;font-weight:700;fill:#e8a33f}
+.grid{stroke:#2a3763;stroke-width:1}
+.r-lemur{fill:#4c9bf0}.r-warp{fill:#a58cf0}.r-llama{fill:#e8803f}.r-vllm{fill:#d9a520}.r-ov{fill:#d9678f}
+</style>"""
+
+X0, BX, BW, RX = 0.0, 400.0, 360.0, 1100.0
+
+
+def num(v, kind):
+    if kind == "s":
+        return f"{v:.2f} s"
+    if kind == "int":
+        return f"{v:,.0f}"
+    return f"{v:.1f}"
+
+
+def ratio(a, b):
+    r = max(a, b) / min(a, b)
+    return f"{r:.3f}" if f"{r:.2f}" in ("1.00", "1.01") else f"{r:.2f}"
+
+
+def verdict(bars, higher):
+    """STRICT against the fastest rival: (text, lemur ahead)."""
+    lemur = next(v for k, v, _ in bars if k == "lemur")
+    rivals = [(v, k) for k, v, _ in bars if k not in ("lemur", "warp")]
+    best = max(rivals) if higher else min(rivals)
+    ahead = lemur > best[0] if higher else lemur < best[0]
+    r = ratio(lemur, best[0])
+    return (f"lemur {r}× ahead" if ahead else f"lemur behind by {r}×"), ahead, best
+
+
+def t(x, y, s, cls, anchor="start"):
+    return f'<text x="{x:.1f}" y="{y:.1f}" class="{cls}" text-anchor="{anchor}">{escape(s)}</text>'
+
+
+def draw():
+    out = [t(X0, 22, "lemur against the field — every figure a committed median", "tt"),
+           t(X0, 44, "Same model at 8 bits, greedy decoding. Bars are scaled within each benchmark. STRICT is lemur's "
+                     "default; a WARP bar is an opt-in level in beta. The commit beside each row is the lemur build; "
+                     "docs/bench.md has every run.", "tm")]
+    x = X0
+    for cls, label in LEGEND:
+        out.append(f'<rect x="{x:.1f}" y="58.0" width="12.0" height="12.0" rx="2" class="{cls}"/>')
+        out.append(t(x + 18, 68, label, "tm"))
+        x += 30 + 6.2 * len(label)
+    y = 110.0
+    for header, rows, kind in SECTIONS:
+        out.append(t(X0, y, header, "th"))
+        T = y + 29
+        for title, commit, higher, bars in rows:
+            if bars[0][0] != "lemur":
+                sys.exit(f"ABORT: {title}: STRICT must be the first bar")
+            top = max(v for _, v, _ in bars)
+            out.append(t(X0, T, title, "t"))
+            out.append(t(X0, T + 15, commit, "tm"))
+            by = T - 13
+            for k, v, label in bars:
+                w = BW * v / top
+                cls = {"lemur": "r-lemur", "warp": "r-warp", "llama": "r-llama", "vllm": "r-vllm", "ov": "r-ov"}[k]
+                out.append(f'<rect x="{BX:.1f}" y="{by:.1f}" width="{w:.1f}" height="13.0" rx="2" class="{cls}">'
+                           f'<title>{escape(NAME[k])} {escape(num(v, kind))}{" · " + escape(label) if label else ""}</title></rect>')
+                out.append(t(BX + w + 8, by + 11, num(v, kind) + (f" · {label}" if label else ""), "tn"))
+                by += 17
+            v, ahead, _ = verdict(bars, higher)
+            out.append(t(RX, T, v, "tw" if ahead else "tl", "end"))
+            grid = T + 20 + 17 * (len(bars) - 1)
+            out.append(f'<line x1="{X0:.1f}" y1="{grid:.1f}" x2="{RX:.1f}" y2="{grid:.1f}" class="grid"/>')
+            T = grid + 27
+        y = grid + 42
+    H = grid + 68
+    return out, H
+
+
+def alt():
+    d = []
+    for title, commit, _, bars in DECODE:
+        parts = [f"{'lemur' if k in ('lemur', 'warp') else NAME[k]}{' ' + label if label else ''} {num(v, 'tps')}"
+                 for k, v, label in bars]
+        d.append(f"{title.replace(' · ', ', ')}, {commit.split(' · ', 1)[1] if ' · ' in commit else commit}: "
+                 + ", ".join(parts))
+    p = []
+    for title, _, higher, bars in PROMPT:
+        v, ahead, best = verdict(bars, higher)
+        p.append(f"{title.replace(' · ', ', ')}: {v}" + ("" if ahead else f" to {NAME[best[1]]}"))
+    f = []
+    for title, _, higher, bars in FIRST:
+        v, ahead, _ = verdict(bars, higher)
+        f.append(f"{title}: {v.replace('lemur ', 'lemur is ', 1) if ahead else v}")
+    return ("lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmark medians. STRICT is lemur's "
+            "default; a WARP bar is an opt-in level in beta. Writing the answer, tokens per second: "
+            + "; ".join(d) + ". Reading the prompt: " + "; ".join(p) + ". Seconds to the 30B's first token: "
+            + "; ".join(f) + ".")
+
+
+def main():
+    svg_out, readme = Path(sys.argv[1]), Path(sys.argv[2])
+    body, H = draw()
+    a = alt()
+    head = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-20 -20 1140 {H:.0f}" width="1140" height="{H:.0f}" '
+            f'role="img" aria-label="{escape(a)}">{STYLE}'
+            f'<rect x="-20" y="-20" width="1140" height="{H:.0f}" rx="10" fill="#0d1530"/>')
+    svg_out.write_text(head + "".join(body) + "</svg>")
+    rt = readme.read_text()
+    start_tag = '<img src="docs/scoreboard.svg" alt="'
+    if rt.count(start_tag) != 1:
+        sys.exit("ABORT: the README's scoreboard image is not there once")
+    i = rt.index(start_tag) + len(start_tag)
+    j = rt.index('"', i)
+    readme.write_text(rt[:i] + escape(a, quote=False).replace('"', "&quot;") + rt[j:])
+    print(f"scoreboard.svg: {sum(len(r) for _, r, _ in SECTIONS)} rows, height {H:.0f}; README alt text written")
+
+
+if __name__ == "__main__":
+    main()
