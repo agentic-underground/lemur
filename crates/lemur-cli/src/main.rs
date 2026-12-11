@@ -35,7 +35,7 @@ impl WarpSpeed {
 }
 
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
-use lemur::{warp_held, warp_is_built, WarpHeld, WarpProj, HELD_GEARS, WARP_BUILT, WARP_HELD};
+use lemur::{warp_is_built, ExpertsQ4h, WarpHeld, WarpProj, HELD_GEARS, WARP_BUILT, WARP_HELD};
 
 /// Whether a held gear is asked for: its flag, or its environment twin (`HELD_GEARS`) at 1.
 fn gear_on(flag: bool, section: &str, env: &impl Fn(&str) -> Option<String>) -> bool {
@@ -58,6 +58,11 @@ fn warp_proj(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> WarpProj {
 /// Whether level 7 and up take TEAL's thresholds: --warp-teal, or its environment twin.
 fn warp_teal(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
     gear_on(a.warp_teal, lemur::teal::SECTION, &env)
+}
+
+/// Whether level 10 takes a MoE model's rotated 4-bit experts: --warp-q4h-experts, or its twin.
+fn warp_q4h_experts(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
+    gear_on(a.warp_q4h_experts, lemur::q4h::EXPERT_SECTION, &env)
 }
 
 /// Whether a run drafts tokens and verifies them in one pass: with --speculate or --draft-model, and
@@ -326,6 +331,11 @@ struct RunArgs {
     /// (act.teal), which make some answers loop and are off by default. LEMUR_WARP_TEAL=1 is the same.
     #[arg(long = "warp-teal")]
     warp_teal: bool,
+    /// From --warp-speed=10: a MoE model's experts take the sidecar's rotated 4-bit gate and up rows
+    /// (expert.q4h), not yet checked for looping answers and off by default. LEMUR_WARP_Q4H_EXPERTS=1
+    /// is the same.
+    #[arg(long = "warp-q4h-experts")]
+    warp_q4h_experts: bool,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -1015,10 +1025,12 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             Err(e) => eprintln!("lemur: --warp-speed={level}: no 4-bit experts: {e}"),
         }
         // From level 10 each expert's gate and up are the sidecar's rotated 4-bit rows (G23).
+        model.set_warp_q4h_experts(warp_q4h_experts(a, |k| std::env::var(k).ok()));
         match model.warp_rotated_experts(level) {
             Ok(None) => {}
-            Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: the experts' gate and up stay as they were (no expert.q4h in a .warp sidecar: warp-pack writes one)"),
-            Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} expert matrices, every expert's gate and up, read the prompt and decode as rotated 4-bit rows; each down stays as it was"),
+            Ok(Some(ExpertsQ4h::Held)) => eprintln!("lemur: --warp-speed={level}: the experts stay as level 9's: their rotated 4-bit rows (expert.q4h), not yet checked for looping answers, are off unless --warp-q4h-experts"),
+            Ok(Some(ExpertsQ4h::Took(0))) => eprintln!("lemur: --warp-speed={level}: the experts' gate and up stay as they were (no expert.q4h in a .warp sidecar: warp-pack writes one)"),
+            Ok(Some(ExpertsQ4h::Took(n))) => eprintln!("lemur: --warp-speed={level}: {n} expert matrices, every expert's gate and up, read the prompt and decode as rotated 4-bit rows; each down stays as it was"),
             Err(e) => {
                 eprintln!("lemur: {e}");
                 return Err(ExitCode::from(EXIT_NO_VRAM));
@@ -1192,6 +1204,7 @@ fn serde_json_string(r: &lemur_trace::Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lemur::warp_held;
 
     fn run_args(args: &[&str]) -> RunArgs {
         let mut argv = vec!["lemur", "run", "--model", "m", "--prompt", "p"];
@@ -1295,6 +1308,16 @@ mod tests {
     }
 
     #[test]
+    fn level_10s_rotated_experts_are_off_unless_warp_q4h_experts_asks_by_flag_or_environment() {
+        let none = |_: &str| None;
+        assert!(!warp_q4h_experts(&run_args(&[]), none), "held by default: not yet checked for looping");
+        assert!(!warp_q4h_experts(&run_args(&["--warp-q4h"]), none), "--warp-q4h is the projections' gear, not the experts'");
+        assert!(warp_q4h_experts(&run_args(&["--warp-q4h-experts"]), none));
+        assert!(warp_q4h_experts(&run_args(&[]), |k: &str| (k == "LEMUR_WARP_Q4H_EXPERTS").then(|| "1".to_string())));
+        assert!(!warp_q4h_experts(&run_args(&[]), |_: &str| Some("0".to_string())), "only 1 turns the twin on");
+    }
+
+    #[test]
     fn level_7s_teal_thresholds_are_off_unless_warp_teal_asks_by_flag_or_environment() {
         let none = |_: &str| None;
         assert!(!warp_teal(&run_args(&[]), none), "TEAL is off by default: it makes some answers loop");
@@ -1309,7 +1332,7 @@ mod tests {
             Err(e) => e.to_string().split_whitespace().collect::<Vec<_>>().join(" "),
             Ok(_) => panic!("lemur run --help did not print help"),
         };
-        assert!(help.contains("Held gears, off at every level unless asked: proj.q4h (--warp-q4h: its 4-bit projections make some answers loop); act.teal (--warp-teal: its thresholds make some answers loop)."), "{help}");
+        assert!(help.contains("Held gears, off at every level unless asked: proj.q4h (--warp-q4h: its 4-bit projections make some answers loop); act.teal (--warp-teal: its thresholds make some answers loop); expert.q4h (--warp-q4h-experts: its rotated 4-bit experts are not yet checked for looping answers)."), "{help}");
         assert!(help.contains(&format!("Built so far: 1 to {WARP_BUILT}")), "{help}");
         assert!(!help.contains("held: 8"), "level 8 is not held: its looping gear is");
         assert!(!help.contains("LEMUR_WARP_HELD"), "the way past a held level is ours, not the help's");

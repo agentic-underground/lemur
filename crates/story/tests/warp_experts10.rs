@@ -1,4 +1,6 @@
-//! STORY — someone with the 30B on one card asks for `--warp-speed=10`: the run says how many
+//! STORY — someone with the 30B on one card asks for `--warp-speed=10`: the experts stay as level
+//! 9's, because their rotated 4-bit rows are not yet checked for looping answers, and the run says
+//! so, reports `warp_level=10` and writes text. With `--warp-q4h-experts` the run says how many
 //! expert matrices, every expert's gate and up, read the prompt and decode as the `.warp`
 //! sidecar's rotated 4-bit rows, reports `warp_level=10`, and writes text. A sidecar without the
 //! experts' rotated section says which section is missing and that `warp-pack` writes it.
@@ -25,16 +27,24 @@ fn a_person_runs_the_30b_at_level_10_and_every_experts_gate_and_up_are_rotated_4
         return println!("SKIPPED — no .warp sidecar beside {}: `lemur warp-pack --model {}` writes it", path.display(), path.display());
     }
     let m = path.to_str().unwrap();
-    // Level 10 is held for users; this story measures it, so it lets the held level run.
-    let out = Run::spawn(Command::new(lemur_bin()).env("LEMUR_WARP_HELD", "1").args(["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=10"])).wait();
+    let ask = ["run", "--model", m, "--raw", "--max-tokens", "16", "--prompt", "The lemur", "--warp-speed=10"];
+
+    // Asked for plainly, level 10 holds the experts' rotated rows and says so.
+    let out = Run::spawn(Command::new(lemur_bin()).args(ask)).wait();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    if err.contains("warp level 10 is not built yet") {
-        return println!("PENDING — warp level 10 is not built yet:\n{err}");
-    }
     assert!(out.status.success(), "lemur run --warp-speed=10 exited {:?}\n{err}", out.status);
     if err.contains("lemur: warp_level=0") {
         return println!("SKIPPED — warp did not take on this card (it needs mma over s8):\n{err}");
     }
+    assert!(err.contains("the experts stay as level 9's") && err.contains("off unless --warp-q4h-experts"), "plain level 10 says the experts' rotated rows are held:\n{err}");
+    assert!(!err.contains("expert matrices, every expert's gate and up"), "no rotated experts unless asked:\n{err}");
+    let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+    assert_eq!(levels, vec!["10"], "plain level 10 reports level 10:\n{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).trim().is_empty(), "plain level 10 wrote text:\n{err}");
+
+    let out = Run::spawn(Command::new(lemur_bin()).args(ask).arg("--warp-q4h-experts")).wait();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "lemur run --warp-speed=10 --warp-q4h-experts exited {:?}\n{err}", out.status);
     if err.contains("no expert.q4h in a .warp sidecar") {
         return println!("SKIPPED — the sidecar beside the model has no expert.q4h: `lemur warp-pack --model {m}` writes it");
     }

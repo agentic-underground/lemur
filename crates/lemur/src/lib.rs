@@ -62,6 +62,8 @@ pub struct Model {
     proj: WarpProj,
     /// Whether level 7 and up take the sidecar's TEAL thresholds (`set_warp_teal`): off.
     teal_on: bool,
+    /// Whether level 10 takes a MoE model's rotated 4-bit experts (`set_warp_q4h_experts`): off.
+    experts_q4h_on: bool,
     /// The card's experts run in 4 bits from the sidecar (`warp_experts`): warp level 5.
     q4: bool,
     /// MoE layers pruned by the sidecar's keep-lists (`warp_prune`, REAP): warp level 7.
@@ -148,11 +150,28 @@ pub struct HeldGear {
     pub env: &'static str,
 }
 
-/// The held gears: level 8's rotated 4-bit projections, and level 7's TEAL thresholds.
-pub const HELD_GEARS: [HeldGear; 2] = [
+/// The held gears: level 8's rotated 4-bit projections, level 7's TEAL thresholds, and level 10's
+/// rotated 4-bit experts on a MoE model.
+pub const HELD_GEARS: [HeldGear; 3] = [
     HeldGear { section: q4h::SECTION, why: "its 4-bit projections make some answers loop", flag: "--warp-q4h", env: "LEMUR_WARP_Q4H" },
     HeldGear { section: teal::SECTION, why: "its thresholds make some answers loop", flag: "--warp-teal", env: "LEMUR_WARP_TEAL" },
+    HeldGear { section: q4h::EXPERT_SECTION, why: "its rotated 4-bit experts are not yet checked for looping answers", flag: "--warp-q4h-experts", env: "LEMUR_WARP_Q4H_EXPERTS" },
 ];
+
+/// What level 10 did with a MoE model's rotated 4-bit experts (`Model::warp_rotated_experts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertsQ4h {
+    /// Held: not asked for (`set_warp_q4h_experts`), so the experts stay as level 9's.
+    Held,
+    /// Taken: how many matrices the sidecar's expert.q4h gave (0 with no such section).
+    Took(usize),
+}
+
+/// Whether level 10 takes a MoE model's rotated 4-bit experts (expert.q4h, `HELD_GEARS`): None where
+/// the gear does not apply (below level 10, a dense model, no card), else whether it is taken.
+fn experts_q4h_gear(level: u8, moe: bool, on_card: bool, asked: bool) -> Option<bool> {
+    (level >= 10 && moe && on_card).then_some(asked)
+}
 
 /// Whether warp level `level` is held, and why.
 pub fn warp_held(level: u8) -> Option<&'static WarpHeld> {
@@ -214,6 +233,7 @@ impl Model {
             routed: None,
             proj: WarpProj::default(),
             teal_on: false,
+            experts_q4h_on: false,
             q4: false,
             pruned: 0,
             teal: None,
@@ -494,6 +514,12 @@ impl Model {
         self.teal_on = on;
     }
 
+    /// Whether level 10 takes a MoE model's rotated 4-bit experts (`expert.q4h`), not yet checked for
+    /// looping answers: off unless this turns them on. Call before `warp_rotated_experts`.
+    pub fn set_warp_q4h_experts(&mut self, on: bool) {
+        self.experts_q4h_on = on;
+    }
+
     /// The opt-in warp speed at `level`, 1 to `WARP_BUILT`, which CHANGES THE TEXT (`gpu::Gpu::warp`):
     /// call after placing the model. True when it took: on the card, any model wholly in VRAM on a
     /// card with int8 tensor cores; with no card, where every layer runs on the CPU (`warp_level`).
@@ -565,14 +591,18 @@ impl Model {
     /// where the 4-bit gear streams the experts (`gpu::Gpu::experts_q4h`). How many matrices the
     /// section gives (0 with no such section); None below level 10, with no card, or no MoE layer on
     /// it.
-    pub fn warp_rotated_experts(&mut self, level: u8) -> Result<Option<usize>, String> {
-        if level < 10 || self.net.moe_layers().is_empty() || !self.gpu.as_ref().is_some_and(|g| g.n_layers() > 0) {
-            return Ok(None);
+    pub fn warp_rotated_experts(&mut self, level: u8) -> Result<Option<ExpertsQ4h>, String> {
+        let on_card = self.gpu.as_ref().is_some_and(|g| g.n_layers() > 0);
+        match experts_q4h_gear(level, !self.net.moe_layers().is_empty(), on_card, self.experts_q4h_on) {
+            None => return Ok(None),
+            Some(false) => return Ok(Some(ExpertsQ4h::Held)),
+            Some(true) => {}
         }
-        let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
-        let Some(src) = q4_stream::SidecarExpertsQ4H::new(side, &self.net)? else { return Ok(Some(0)) };
+        let Some(side) = self.warp_sidecar()? else { return Ok(Some(ExpertsQ4h::Took(0))) };
+        let Some(src) = q4_stream::SidecarExpertsQ4H::new(side, &self.net)? else { return Ok(Some(ExpertsQ4h::Took(0))) };
         let net = &self.net;
-        self.gpu.as_ref().map(|g| g.experts_q4h(net, std::sync::Arc::new(src))).transpose()
+        let took = self.gpu.as_ref().map(|g| g.experts_q4h(net, std::sync::Arc::new(src))).transpose()?;
+        Ok(took.map(ExpertsQ4h::Took))
     }
 
     /// Level 10's 4-bit decode body (G23, the 0.6B), after `warp` took on the card: `warp_rotated`'s
@@ -989,7 +1019,21 @@ mod tests {
         let flag = |s: &str| HELD_GEARS.iter().find(|g| g.section == s).map(|g| g.flag);
         assert_eq!(flag(teal::SECTION), Some("--warp-teal"));
         assert_eq!(flag(q4h::SECTION), Some("--warp-q4h"));
+        assert_eq!(flag(q4h::EXPERT_SECTION), Some("--warp-q4h-experts"));
         assert!(HELD_GEARS.iter().all(|g| g.why.contains("loop")), "each says why");
+    }
+
+    /// Level 10's rotated 4-bit experts (expert.q4h) have not been checked for looping on a MoE
+    /// model, so they are held: a level 10 MoE run on the card takes them only when asked, and below
+    /// level 10, on a dense model or with no card the gear does not apply at all.
+    #[test]
+    fn level_10s_rotated_experts_are_held_unless_asked() {
+        use super::experts_q4h_gear;
+        assert_eq!(experts_q4h_gear(10, true, true, false), Some(false), "held by default");
+        assert_eq!(experts_q4h_gear(10, true, true, true), Some(true), "taken when asked");
+        assert_eq!(experts_q4h_gear(9, true, true, true), None, "below level 10");
+        assert_eq!(experts_q4h_gear(10, false, true, true), None, "a dense model has no experts");
+        assert_eq!(experts_q4h_gear(10, true, false, true), None, "no card");
     }
 
     /// A near-tie reads as the gap between the top two log probabilities, wherever they sit and
