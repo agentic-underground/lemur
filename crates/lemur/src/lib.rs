@@ -62,6 +62,9 @@ pub struct Model {
     proj: WarpProj,
     /// Whether level 7 and up take the sidecar's TEAL thresholds (`set_warp_teal`): off.
     teal_on: bool,
+    /// Whether `warp` will be asked for after placement (`plan_warp`), so the card compiles warp's
+    /// kernels once, at placement.
+    warp_planned: bool,
     /// Whether level 10 takes a MoE model's rotated 4-bit experts (`set_warp_q4h_experts`): off.
     experts_q4h_on: bool,
     /// The card's experts run in 4 bits from the sidecar (`warp_experts`): warp level 5.
@@ -233,6 +236,7 @@ impl Model {
             routed: None,
             proj: WarpProj::default(),
             teal_on: false,
+            warp_planned: false,
             experts_q4h_on: false,
             q4: false,
             pruned: 0,
@@ -299,7 +303,7 @@ impl Model {
             self.vram_layers = 0;
             return Ok(0);
         }
-        let g = gpu::Gpu::place(&self.map, &self.net, n, head)?;
+        let g = gpu::Gpu::place_with(&self.map, &self.net, n, head, self.warp_planned)?;
         let b = g.placed_bytes;
         self.gpu = Some(g);
         self.vram_layers = n;
@@ -510,6 +514,13 @@ impl Model {
 
     /// Whether level 7 and up take the `.warp` sidecar's TEAL thresholds (`act.teal`), which make
     /// some answers loop: off unless this turns them on. Call before `warp_prune`.
+    /// Say, before `place_in_vram`, that `warp` follows: the card then compiles warp's kernels at
+    /// placement instead of compiling the strict ones and then warp's (seconds each where there is no
+    /// CUDA cache). `warp` puts the strict ones back if it does not take.
+    pub fn plan_warp(&mut self, planned: bool) {
+        self.warp_planned = planned;
+    }
+
     pub fn set_warp_teal(&mut self, on: bool) {
         self.teal_on = on;
     }

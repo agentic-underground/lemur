@@ -37,6 +37,12 @@ impl WarpSpeed {
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
 use lemur::{warp_is_built, ExpertsQ4h, WarpHeld, WarpProj, HELD_GEARS, WARP_BUILT, WARP_HELD};
 
+/// The run's timing line: ready to first token in seconds to the microsecond, since a small
+/// model's first token comes a few milliseconds after READY, and the decode rate.
+fn timing_line(first: std::time::Duration, decode: &str) -> String {
+    format!("lemur: timing — ready → first token {:.6} s, decode {decode}", first.as_secs_f64())
+}
+
 /// Whether a held gear is asked for: its flag, or its environment twin (`HELD_GEARS`) at 1.
 fn gear_on(flag: bool, section: &str, env: &impl Fn(&str) -> Option<String>) -> bool {
     let twin = HELD_GEARS.iter().find(|g| g.section == section).map(|g| g.env);
@@ -822,7 +828,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
             Some(l) if n > 1 && l > f => format!("{:.1} tok/s over {} tokens", (n - 1) as f64 / (l - f).as_secs_f64(), n - 1),
             _ => "— (one token)".into(),
         };
-        eprintln!("lemur: timing — ready → first token {:.3} s, decode {decode}", (f - ready).as_secs_f64());
+        eprintln!("{}", timing_line(f - ready, &decode));
     }
     expert_report(&model);
     match r {
@@ -935,6 +941,8 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             }
         }
     }
+    // Warp's kernels compiled once, at placement, where warp is asked for.
+    model.plan_warp(a.warp_speed.is_some());
     if let Err(e) = model.place_in_vram(place.vram, a.vram_head) {
         eprintln!("lemur: {e}");
         return Err(ExitCode::from(EXIT_NO_VRAM));
@@ -1305,6 +1313,12 @@ mod tests {
         let line = held_line_in(WarpSpeed(8), &HELD_8).expect("level 8 says it is held");
         assert!(line.contains("warp level 8 is held") && line.contains("checked") && line.contains("LEMUR_WARP_HELD=1"), "{line}");
         assert_eq!(held_line_in(WarpSpeed(7), &HELD_8), None, "a level not held says nothing");
+    }
+
+    #[test]
+    fn the_timing_line_gives_ready_to_first_token_to_the_microsecond() {
+        let line = timing_line(std::time::Duration::from_micros(5_347), "— (one token)");
+        assert_eq!(line, "lemur: timing — ready → first token 0.005347 s, decode — (one token)");
     }
 
     #[test]

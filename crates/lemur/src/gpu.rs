@@ -3794,6 +3794,9 @@ pub struct Gpu {
     clip: Vec<[Option<f32>; 2]>,
     /// `q4h_a16`: the rotated 4-bit projections multiply every chunk one f32 column at a time.
     q4h_a16: bool,
+    /// Whether `f` holds warp's kernels (`FAST_MATH`): placed so when warp was planned
+    /// (`place_with`), or since `warp` took. A card without warp in force holds the strict ones.
+    fast_math: bool,
 }
 
 /// The rope kernel's YaRN arguments (frequency scale, ramp low, ramp high, mscale): all 0 when the
@@ -3829,14 +3832,20 @@ impl Gpu {
     /// over s8.
     pub fn warp(&mut self, level: u8) -> Result<bool, String> {
         if !crate::warp_is_built(level) {
+            self.strict_kernels()?;
             return Err(crate::not_built(level));
         }
         if self.f.fast_rows.is_none() || self.f.mma.is_none() || !self.can_prefill() {
+            self.strict_kernels()?;
             return Ok(false);
         }
         self.warp = level;
-        // G20: every level rounds the norm, swiglu and attention with the card's intrinsics.
-        self.f = load_kernels(self.stream.context(), true)?;
+        // G20: every level rounds the norm, swiglu and attention with the card's intrinsics, which a
+        // card placed for warp (`place_with`) compiled already.
+        if !self.fast_math {
+            self.f = load_kernels(self.stream.context(), true)?;
+            self.fast_math = true;
+        }
         let rows_f = self.f.fast_rows.as_ref().expect("checked above");
         for l in &mut self.layers {
             let mut ms = vec![&mut l.q, &mut l.k, &mut l.v, &mut l.o];
@@ -3994,6 +4003,15 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("q4h_mma_gemm")).map(|_| ())
     }
 
+    /// The strict kernels back in `f`, where a card placed for warp (`place_with`) is left without it.
+    fn strict_kernels(&mut self) -> Result<(), String> {
+        if self.fast_math && self.warp == 0 {
+            self.f = load_kernels(self.stream.context(), false)?;
+            self.fast_math = false;
+        }
+        Ok(())
+    }
+
     /// Whether warp's per-row copies are on (`warp`).
     fn fast(&self) -> bool {
         self.layers.first().is_some_and(|l| l.q.fast.is_some())
@@ -4091,6 +4109,17 @@ impl Gpu {
     /// Open device 0 and copy the first `n` layers to VRAM, and the output norm and head when `head`
     /// is asked for or `n` is every layer.
     pub fn place(file: &[u8], net: &Qwen3, n: usize, head: bool) -> Result<Gpu, String> {
+        Self::place_with(file, net, n, head, false)
+    }
+
+    /// `place`, compiling warp's kernels (`FAST_MATH`) instead of the strict ones where `warp` is
+    /// planned, so `warp` need not compile them again: each compile and its first load cost seconds
+    /// on a machine with no CUDA cache. `warp` puts the strict kernels back if it does not take.
+    pub fn place_with(file: &[u8], net: &Qwen3, n: usize, head: bool, warp: bool) -> Result<Gpu, String> {
+        Self::place_at(file, net, n, head, warp)
+    }
+
+    fn place_at(file: &[u8], net: &Qwen3, n: usize, head: bool, fast_math: bool) -> Result<Gpu, String> {
         let cfg = net.cfg.clone();
         if cfg.head_dim > 256 || cfg.head_dim % 32 != 0 {
             return Err(format!("GPU: head_dim {} is not supported (a multiple of 32, at most 256)", cfg.head_dim));
@@ -4101,7 +4130,7 @@ impl Gpu {
         let ctx = Self::open_card().map_err(e("cannot open device 0"))?;
         // A graph cannot be captured on the legacy default stream.
         let stream = ctx.new_stream().map_err(e("create stream"))?;
-        let f = load_kernels(&ctx, false)?;
+        let f = load_kernels(&ctx, fast_math)?;
         let mut placed = 0u64;
         let mut mat = |m: Mat| -> Result<DevMat, String> {
             placed += m.bytes() as u64;
@@ -4161,7 +4190,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false })
+        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math })
     }
 
     /// The 4-bit gear of warp level 5 (G05), which CHANGES THE TEXT: from now on every expert of the
@@ -6908,6 +6937,34 @@ mod tests {
                 assert!(err <= 2e-6 * mag, "{rows} x {cols}, row {r}: the card gives {}, the host {want} (sum of |terms| {mag})", got[r]);
             }
         }
+    }
+
+    /// A card placed for warp compiles warp's kernels once, at placement; a warp that is refused puts
+    /// the strict ones back, so a run without warp never rounds with warp's intrinsics.
+    #[test]
+    fn a_card_placed_for_warp_holds_its_kernels_and_a_refused_warp_puts_the_strict_ones_back() {
+        let _card = super::card_alone();
+        let mut seed = 0x0023_4ada_0f45_7001u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false], 1, 256, 384);
+        let place = |warp: bool| super::Gpu::place_with(&file, &net, net.cfg.n_layer, true, warp);
+        let Ok(strict) = place(false) else { return println!("SKIPPED — no GPU to place the model on") };
+        if !strict.has_int8_mma() {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        assert!(!strict.fast_math, "a card placed without warp holds the strict kernels");
+        let mut planned = place(true).unwrap();
+        assert!(planned.fast_math, "a card placed for warp holds warp's kernels from the start");
+        assert!(planned.warp(1).unwrap(), "warp takes");
+        assert!(planned.fast_math && planned.warp_level() == 1, "and keeps them");
+        let mut refused = place(true).unwrap();
+        assert!(refused.warp(crate::WARP_BUILT + 1).is_err(), "a level past the built ones is refused");
+        assert!(!refused.fast_math, "a refused warp puts the strict kernels back");
     }
 
     /// Level 10 with the 4-bit projections off (the default: proj.q4h is a held gear) still runs its
