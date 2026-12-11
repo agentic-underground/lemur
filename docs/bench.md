@@ -650,6 +650,34 @@ Decode of the rivals: 264 tokens, llama.cpp 442.9 tok/s and vLLM 391.4 tok/s; 52
 † Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
 
 **From ready here is lemur's own clock, and it prints whole milliseconds.** These first tokens come 5 to 12 ms after ready, so one millisecond is 8 to 20% of the figure. The prompt rates it implies are not ranked against vLLM's or llama.cpp's here. Peak VRAM was not sampled: lemur ran in a container.
+## WARP_SPEED on Qwen3-0.6B on the CPU, beta — lemur at `f62fa45`, 2026-12-11
+
+The same model and prompt as the card section above, in a container on the server's CPU only, with
+the model's `.warp` and placement files beside it. Each run generates 256 tokens with the end of
+text ignored, and the needle was found in every run. Medians of 3, one process per run, a warm-up
+run excluded, all runs listed. **The warp rows are beta.**
+
+lemur was timed alone. The llama.cpp `aa16847` and OpenVINO 2026.5 (INT8) figures are the ones already
+on this board, not re-run. A ratio above 1 means lemur is faster.
+
+| prompt tokens | lemur | decode tok/s | runs | × llama.cpp | × OpenVINO | prompt tok/s | × llama.cpp | × OpenVINO | from ready | runs | text |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 264 | STRICT | 71.2 | 73.0 · 71.2 · 68.6 | 1.13× | 1.02× | 1,927 | 2.87× | 1.34× | 137 ms | 141 · 137 · 137 | same text every run; repeats after the answer ends† |
+| 264 | level 1 | 67.6 | 71.7 · 64.0 · 67.6 | 1.07× | 0.96× | 1,941 | 2.89× | 1.35× | 136 ms | 133 · 136 · 138 | same text as STRICT; after the answer ends, a span repeats 6 or more times back to back† |
+| 264 | level 3 | 46.9 | 54.4 · 46.9 · 46.9 | 0.74× | 0.67× | 1,168 | 1.74× | 0.81× | 226 ms | 196 · 250 · 226 | differs from STRICT from byte 400 |
+| 528 | STRICT | 64.7 | 65.8 · 64.7 · 60.3 | 1.15× | 0.97× | 1,802 | 3.17× | 1.06× | 293 ms | 293 · 283 · 305 | same text every run; repeats after the answer ends† |
+| 528 | level 1 | 66.0 | 67.9 · 66.0 · 61.8 | 1.17× | 0.99× | 1,948 | 3.42× | 1.15× | 271 ms | 262 · 271 · 371 | differs from STRICT from byte 404; after the answer ends, a span repeats 6 or more times back to back† |
+| 528 | level 3 | 44.2 | 51.7 · 43.9 · 44.2 | 0.78× | 0.67× | 1,062 | 1.87× | 0.63× | 497 ms | 451 · 559 · 497 | differs from STRICT from byte 167; after the answer ends, a span repeats 6 or more times back to back† |
+
+The rivals: 264 tokens, llama.cpp decode 63 tok/s and prompt 672.6 tok/s, OpenVINO decode 70.1 tok/s and prompt 1436.3 tok/s; 528 tokens, llama.cpp decode 56.4 tok/s and prompt 568.9 tok/s, OpenVINO decode 66.4 tok/s and prompt 1696.2 tok/s.
+
+**On the CPU, STRICT beats llama.cpp: decode 1.13× and 1.15× and the prompt 2.87× and 3.17×, at 264 and 528 tokens. Against OpenVINO, STRICT's decode is within 3% (1.02× and 0.97×). Level 3 is slower than STRICT on this CPU: decode 46.9 and 44.2 tok/s against STRICT's 71.2 and 64.7; why is not yet known.**
+
+Levels 6, 9 and 10 are not timed on the CPU, and that is a limit, not an omission: lemur caps the CPU at level 3, so asked for a higher level there it reports and runs level 3, and those rows would repeat the level 3 row.
+
+† Every run answers and ends its answer. The board times 256 generated tokens, so generation is forced on past that end (`--ignore-eos`), STRICT included, and the repetition is in that tail, not in the answer. Decode counts those tokens, as it does for every runtime on this board.
+
+From ready here is lemur's own clock, from READY to the first token, in whole milliseconds; at 136 ms and more, one millisecond is under 1% of it.
 ## Reading the prompt, and decode after it — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `ffd9621`, 2026-12-09
 
 Every race above times decode after a short prompt. This one also times how fast each runtime

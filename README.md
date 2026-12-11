@@ -29,8 +29,10 @@ It is small enough to read. And every speed claim below is a committed measureme
 </p>
 
 **Where lemur leads.** Writing the answer on a graphics card: 1.40× llama.cpp and 1.54× vLLM on the small model. On the 30B model, 2.6× llama.cpp on a 24 GB card and 1.9× on a 12 GB one. Reading a 264-token prompt, on the card and on the CPU. With WARP_SPEED on, in beta, the 30B decodes 4.06× llama.cpp at level 6 and 5.14× at level 9 after a 240-token prompt on a 24 GB card, and from ready it is ahead after 1008 and 3840 tokens at every level timed but level 10 with its 4-bit experts on: 1.01× and 1.42× at STRICT, 1.63× and 2.88× at level 6, on lemur's own clock. With those experts held, as they now are by default, level 10 times the same as level 9. The sense rail has not yet judged any level on the 30B.
+On Qwen3-0.6B, in the same beta, lemur decodes 1.41× llama.cpp and 1.60× vLLM on the card at STRICT after a 264-token prompt, and the warp levels add at most 2.2% there; on the CPU, STRICT decodes 1.13× llama.cpp, reads the prompt 2.87× its pace, and is within 3% of OpenVINO's decode.
 
 **Where lemur is behind.** OpenVINO GenAI decodes 1.05× faster on the CPU and reads a 528-token prompt 1.11× faster. vLLM reads a 528-token prompt 1.015× faster on the card. And from a model that is already loaded, llama.cpp's server reaches the 30B's first token sooner at 240 and 1,008 tokens. In the beta warp rows it is still sooner at 240 tokens at every level timed: lemur is 0.66× its pace at STRICT and 0.96× at level 9.
+On Qwen3-0.6B on the CPU, in the beta, level 3 decodes slower than STRICT: 46.9 against 71.2 tok/s after 264 tokens and 44.2 against 64.7 tok/s after 528 tokens. Why is not yet known.
 
 Those rows are the work list. [bench](docs/bench.md) has every run behind every bar, with its commit, hardware and date.
 
