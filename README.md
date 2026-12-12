@@ -67,7 +67,7 @@ Qwen3-30B-A3B has 6,144 experts. A token uses 8 per layer. They do not all fit o
 
 Each expert is repacked on every core, into memory the card reads directly. The next repack starts while the last copy is still on the wire.
 
-Experts that only a few tokens want never make the trip. On a short prompt they run on the CPU, bit for bit as the card would. The whole answer arrives 6–11% sooner and the card holds 3.6–5.5 GB less.
+Experts that only a few tokens want never make the trip. On a short prompt they run on the CPU, bit for bit as the card would. The whole answer arrives 4–12% sooner and the card holds 3.6–5.5 GB less.
 
 The card does not wait for the copies either. It runs each expert while the next ones are still crossing, through a ring of page-locked buffers on a copy stream of their own. The 30B's first token comes sooner once the model is loaded, with the text unchanged: 0 of 29 test prompts differ.
 

@@ -1009,10 +1009,28 @@ every run of a prompt generated the same text.
 | colours, 6 tokens | 4 | 1.40 → 1.38 s (0.98×) | 32nd: 2.23 → 2.20 s (0.99×) | 8,335 both |
 | 42 sentences, 949 tokens | 4 | 4.47 → 4.51 s (1.01×) | 32nd: 4.90 → 4.94 s (1.01×) | 23,311 both |
 
-**On a short prompt the whole answer arrives 6–11% sooner, and the card's peak memory falls by
-3.6–5.5 GB.** A six-token prompt keeps the old path, because every expert it chooses is chosen by
-a large share of it. A 949-token prompt is past the gate and runs as before; it read 1.01× in three
-separate runs.
+**Re-timed 2026-12-12**, with the same driver, prompts, pair counts and builds, rebuilt from those
+commits, under an exclusive hold on the card; every run of a prompt again wrote the same text:
+
+| prompt | pairs | first token (medians) | last token (medians) | peak card memory |
+|---|---|---|---|---|
+| 2 sentences | 4 | 0.90× (2.49 → 2.24 s) | 32nd: 0.96× | 17,327 → 13,679 MiB |
+| 11 sentences, 236 tokens | 6 | 0.86× (3.48 → 3.00 s) | 32nd: 0.88× | 21,775 → 16,239 MiB |
+| 11 sentences, 128 tokens out | 4 | 0.88× | 128th: 0.93× | 21,775 → 16,271 MiB |
+| 11 sentences, counts file | 4 | 0.91× | 32nd: 0.94× | 22,287 → 17,775 MiB |
+| held-out code review | 4 | 0.88× | 32nd: 0.90× | 23,375 → 19,791 MiB |
+| colours, 6 tokens | 4 | 1.01× | 32nd: 1.04× | 8,335 both |
+| 42 sentences, 949 tokens | 4 | 1.05× | 32nd: 1.01× | 23,311 → 23,279 MiB |
+
+The 2-sentence row's first run of `fe0c759` loaded cold (3.38 s); it is kept, and the medians of
+four carry it.
+
+**On a short prompt the whole answer arrives 4–12% sooner, and the card's peak memory falls by
+3.6–5.5 GB.** The 2026-12-10 runs read 6–11%; the re-timing does not hold that range, and the
+memory figure holds exactly. A six-token prompt keeps the old path, because every expert it chooses
+is chosen by a large share of it. A 949-token prompt is past the gate and runs as before, neutral to
+slightly slower: 1.01× in three separate runs on 2026-12-10, and 1.05× to the first token in the
+re-timing.
 
 ```sh
 lemur run --model qwen3-30b-a3b --raw --ignore-eos --max-tokens 32 --experts-file none \
@@ -1043,8 +1061,19 @@ listed. All 12 runs generated the same text.
 | 42 sentences | `5c49cfd` | 5.10 s | 5.12 · 5.10 · 5.09 | 0.55 s | ~420,000 |
 | 42 sentences | `cf84cb2` | **4.82 s** | 4.71 · 4.82 · 4.84 | 0.55 s | ~543,000 |
 
-**The first token comes 0.56 s sooner on the 236-token prompt (0.86×) and 0.28 s sooner on the
-42-sentence one (0.94×), and every pair was faster.** Load does not change. The helper maps every
+**Re-timed 2026-12-12**, with the same driver, prompts, pair counts and builds, rebuilt from those
+commits, under an exclusive hold on the card:
+
+| prompt | pairs | first token, `5c49cfd` → `cf84cb2` (medians of 3) | sooner |
+|---|---|---|---|
+| 11 sentences, 236 tokens | 3 | 3.82 → **3.51 s** | 0.31 s (0.92×) |
+| 42 sentences | 3 | 5.04 → **4.66 s** | 0.38 s (0.92×) |
+
+The 236-token prompt's first run of `5c49cfd` loaded cold (2.84 s); it is kept, and the medians
+carry it.
+
+**The first token comes 0.3–0.4 s sooner (8%).** The 2026-12-10 runs read 0.56 s on the 236-token
+prompt; the re-timing does not hold it. Load does not change. The helper maps every
 expert of the card's layers, including those the prompt never chooses, so the process takes more
 faults in all; they are taken on the helper's thread instead.
 
