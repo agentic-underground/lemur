@@ -4,7 +4,7 @@ On this model, level 2 runs level 1's arithmetic. From lemur `4bc2834`, the expe
 
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `8a49baa47ded…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 
-**10 of 25 prompts so far: tiny and short. Medium, long and very long are still to come.** This page is rebuilt as each tier lands.
+**15 of 25 prompts so far: tiny, short and medium. Long and very long are still to come.** This page is rebuilt as each tier lands.
 
 ## The science — level 2 (`int8-cpu`)
 
@@ -76,14 +76,14 @@ lemur's banner from build 17a398e names only the gears that run; these examples 
 
 | measure | value |
 |---|---|
-| examples | 10, 0 refused |
-| teacher-forced top-1 agreement | 98.9% of 1,240 tokens |
-| KL(STRICT‖level) a token, nats | mean 0.0058 · median 0.0000 · p95 0.0268 |
-| free-running text identical to STRICT's | 4 of 10 |
-| first fork, where they fork | median token 31 · earliest 4 · latest 129 |
-| token-edit similarity to STRICT | mean 0.808 |
-| length against STRICT | mean 0.95× |
-| ended on EOS | 7 of 10 (STRICT: 7 of 10) |
+| examples | 15, 0 refused |
+| teacher-forced top-1 agreement | 98.5% of 1,898 tokens |
+| KL(STRICT‖level) a token, nats | mean 0.0081 · median 0.0000 · p95 0.0333 |
+| free-running text identical to STRICT's | 5 of 15 |
+| first fork, where they fork | median token 31 · earliest 0 · latest 129 |
+| token-edit similarity to STRICT | mean 0.806 |
+| length against STRICT | mean 0.96× |
+| ended on EOS | 11 of 15 (STRICT: 11 of 15) |
 
 A fork at token *k* means the first *k* tokens of the two free-running texts were the same.
 
@@ -329,12 +329,411 @@ Question: explain the main point of the passage to a twelve-year-old, in one par
 
 </details>
 
+<details><summary><b>medium · fact</b> — identical to STRICT · mean KL 0.008 nats · EOS · CC BY-SA 4.0</summary>
+
+**Source:** Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Victoria_(Australia)&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · licence CC BY-SA 4.0
+
+This prompt, and the answers derived from it, are under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); the text is Wikipedia's, via SQuAD v2.
+
+**Prompt** (1,133 tokens, the chat template included): the first and last 225 words.
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was
+
+[…]
+
+is Australia&#x27;s second-largest city. Geographically the smallest state on the Australian mainland, Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: What kind of economy does Victoria have?
+
+/no_think</pre>
+
+<details><summary>the full prompt</summary>
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was a riot at Buckland Valley near Bright in 1857. Conditions on the gold fields were cramped and unsanitary; an outbreak of typhoid at Buckland Valley in 1854 killed over 1,000 miners.
+
+In November 2006, the Victorian Legislative Council elections were held under a new multi-member proportional representation system. The State of Victoria was divided into eight electorates with each electorate represented by five representatives elected by Single Transferable Vote. The total number of upper house members was reduced from 44 to 40 and their term of office is now the same as the lower house members—four years. Elections for the Victorian Parliament are now fixed and occur in November every four years. Prior to the 2006 election, the Legislative Council consisted of 44 members elected to eight-year terms from 22 two-member electorates.
+
+The centre-left Australian Labor Party (ALP), the centre-right Liberal Party of Australia, the rural-based National Party of Australia, and the environmentalist Australian Greens are Victoria&#x27;s main political parties. Traditionally, Labor is strongest in Melbourne&#x27;s working class western and northern suburbs, and the regional cities of Ballarat, Bendigo and Geelong. The Liberals&#x27; main support lies in Melbourne&#x27;s more affluent eastern and outer suburbs, and some rural and regional centres. The Nationals are strongest in Victoria&#x27;s North Western and Eastern rural regional areas. The Greens, who won their first lower house seats in 2014, are strongest in inner Melbourne.
+
+About 61.1% of Victorians describe themselves as Christian. Roman Catholics form the single largest religious group in the state with 26.7% of the Victorian population, followed by Anglicans and members of the Uniting Church. Buddhism is the state&#x27;s largest non-Christian religion, with 168,637 members as of the most recent census. Victoria is also home of 152,775 Muslims and 45,150 Jews. Hinduism is the fastest growing religion. Around 20% of Victorians claim no religion. Amongst those who declare a religious affiliation, church attendance is low.
+
+Victoria (abbreviated as Vic) is a state in the south-east of Australia. Victoria is Australia&#x27;s most densely populated state and its second-most populous state overall. Most of its population is concentrated in the area surrounding Port Phillip Bay, which includes the metropolitan area of its capital and largest city, Melbourne, which is Australia&#x27;s second-largest city. Geographically the smallest state on the Australian mainland, Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: What kind of economy does Victoria have?
+
+/no_think</pre>
+
+</details>
+
+
+<table><tr><th>STRICT (ended on EOS)</th><th>level 2 (ended on EOS)</th></tr>
+<tr><td>Victoria has a highly diversified economy. The service sectors, including financial and property services, health, education, wholesale, retail, and hospitality, along with manufacturing, constitute the majority of employment.</td><td>Victoria has a highly diversified economy. The service sectors, including financial and property services, health, education, wholesale, retail, and hospitality, along with manufacturing, constitute the majority of employment.</td></tr></table>
+
+
+<img src="WARP_2/medium-fact.svg" alt="Token-level comparison of level 2 against STRICT for the medium fact prompt">
+
+
+</details>
+
+<details><summary><b>medium · arith</b> — first fork at token 40 · mean KL 0.024 nats · EOS · CC BY-SA 4.0</summary>
+
+**Source:** Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Victoria_(Australia)&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · licence CC BY-SA 4.0
+
+This prompt, and the answers derived from it, are under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); the text is Wikipedia's, via SQuAD v2.
+
+**Prompt** (1,147 tokens, the chat template included): the first and last 225 words.
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was
+
+[…]
+
+Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: using only the years the passage mentions, how many years separate the earliest from the latest? Show the subtraction.
+
+/no_think</pre>
+
+<details><summary>the full prompt</summary>
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was a riot at Buckland Valley near Bright in 1857. Conditions on the gold fields were cramped and unsanitary; an outbreak of typhoid at Buckland Valley in 1854 killed over 1,000 miners.
+
+In November 2006, the Victorian Legislative Council elections were held under a new multi-member proportional representation system. The State of Victoria was divided into eight electorates with each electorate represented by five representatives elected by Single Transferable Vote. The total number of upper house members was reduced from 44 to 40 and their term of office is now the same as the lower house members—four years. Elections for the Victorian Parliament are now fixed and occur in November every four years. Prior to the 2006 election, the Legislative Council consisted of 44 members elected to eight-year terms from 22 two-member electorates.
+
+The centre-left Australian Labor Party (ALP), the centre-right Liberal Party of Australia, the rural-based National Party of Australia, and the environmentalist Australian Greens are Victoria&#x27;s main political parties. Traditionally, Labor is strongest in Melbourne&#x27;s working class western and northern suburbs, and the regional cities of Ballarat, Bendigo and Geelong. The Liberals&#x27; main support lies in Melbourne&#x27;s more affluent eastern and outer suburbs, and some rural and regional centres. The Nationals are strongest in Victoria&#x27;s North Western and Eastern rural regional areas. The Greens, who won their first lower house seats in 2014, are strongest in inner Melbourne.
+
+About 61.1% of Victorians describe themselves as Christian. Roman Catholics form the single largest religious group in the state with 26.7% of the Victorian population, followed by Anglicans and members of the Uniting Church. Buddhism is the state&#x27;s largest non-Christian religion, with 168,637 members as of the most recent census. Victoria is also home of 152,775 Muslims and 45,150 Jews. Hinduism is the fastest growing religion. Around 20% of Victorians claim no religion. Amongst those who declare a religious affiliation, church attendance is low.
+
+Victoria (abbreviated as Vic) is a state in the south-east of Australia. Victoria is Australia&#x27;s most densely populated state and its second-most populous state overall. Most of its population is concentrated in the area surrounding Port Phillip Bay, which includes the metropolitan area of its capital and largest city, Melbourne, which is Australia&#x27;s second-largest city. Geographically the smallest state on the Australian mainland, Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: using only the years the passage mentions, how many years separate the earliest from the latest? Show the subtraction.
+
+/no_think</pre>
+
+</details>
+
+
+<table><tr><th>STRICT (ended on EOS)</th><th>level 2 (ended on EOS)</th></tr>
+<tr><td>The earliest year mentioned in the passage is **1803**, and the latest year mentioned is **2006**.<br><br>To find the number of years that separate the earliest from the <del>latest, we perform the subtraction:</del><br><br>**2006 - 1803 = 203**<br><br>So, **203 years** separate the earliest from the latest.</td><td>The earliest year mentioned in the passage is **1803**, and the latest year mentioned is **2006**.<br><br>To find the number of years that separate the earliest from the <ins>latest:</ins><br><br>**2006 - 1803 = 203**<br><br>So, **203 years** separate the earliest from the latest.</td></tr></table>
+
+
+<img src="WARP_2/medium-arith.svg" alt="Token-level comparison of level 2 against STRICT for the medium arith prompt">
+
+
+</details>
+
+<details><summary><b>medium · code</b> — first fork at token 0 · mean KL 0.004 nats · ran to the limit</summary>
+
+**Source:** lemur public repo, github.com/agentic-underground/lemur@2a8cb088ea40ead926672bc3228f425d8f0c2afd, qwen3.rs · licence MIT OR Apache-2.0 · [crates/lemur/src/qwen3.rs at `2a8cb088ea40`](https://github.com/agentic-underground/lemur/blob/2a8cb088ea40ead926672bc3228f425d8f0c2afd/crates/lemur/src/qwen3.rs)
+
+**Prompt** (1,028 tokens, the chat template included): the first and last 225 words.
+
+<pre>Here is Rust code from the open-source lemur LLM runtime (github.com/agentic-underground/lemur@2a8cb088ea40ead926672bc3228f425d8f0c2afd, file qwen3.rs). Write an equivalent Python function for the first function shown, with a docstring and one example call, and say in one sentence what it is for.
+
+```rust
+/// Softmax over every expert&#x27;s score, keep the `k` best, renormalise their weights to sum to one.
+pub fn route(score: &amp;mut [f32], k: usize) -&gt; Vec&lt;(usize, f32)&gt; {
+    softmax(score);
+    let mut idx: Vec&lt;usize&gt; = (0..score.len()).collect();
+    idx.sort_by(|&amp;a, &amp;b| score[b].total_cmp(&amp;score[a]).then(a.cmp(&amp;b)));
+    idx.truncate(k);
+    let sum: f32 = idx.iter().map(|&amp;e| score[e]).sum();
+    idx.into_iter().map(|e| (e, score[e] / sum)).collect()
+}
+
+/// Tail-expert rerouting, warp&#x27;s G08: a chunk&#x27;s least-chosen experts vanish, neither copied nor
+/// computed. `routes` are the chunk&#x27;s rows as [`route`] gave them and `probs` each row&#x27;s softmax over
+/// its `ne` experts, as `route` leaves its scores. Experts go fewest rows first (then lowest index)
+/// for as long as the gates of the pairs dropped stay within `budget` times the rows (each row&#x27;s
+/// gates sum to one, so that is the budget&#x27;s share of the chunk&#x27;s gate mass); an expert with any
+/// gate over `keep_gate` is never dropped. Each row that lost a choice takes, in its place, its
+/// highest-probability expert among those the chunk still uses and the row does not, and its gates
+/// are renormalised as `route` does it. Returns the experts that vanished, in the order dropped.
+pub fn reroute_tail(routes: &amp;mut [Vec&lt;(usize, f32)&gt;], probs: &amp;[f32], ne: usize, budget: f32, keep_gate: f32) -&gt; Vec&lt;usize&gt; {
+    let mut rows_of = vec![0usize; ne];
+    let mut mass_of = vec![0.0f32; ne];
+    let mut strong = vec![false; ne];
+    for &amp;(ex, w) in routes.iter().flatten() {
+        rows_of[ex] += 1;
+        mass_of[ex] += w;
+        strong[ex] |= w &gt; keep_gate;
+    }
+    let mut order: Vec&lt;usize&gt; = (0..ne).filter(|&amp;ex| rows_of[ex] &gt; 0 &amp;&amp; !strong[ex]).collect();
+    order.sort_by_key(|&amp;ex| (rows_of[ex], ex));
+    let (limit, mut spent) = (budget * routes.len() as f32, 0.0f32);
+    let mut gone = Vec::new();
+    for ex in order {
+        if spent + mass_of[ex] &gt; limit {
+            break;
+        }
+        spent += mass_of[ex];
+        gone.push(ex);
+    }
+    if gone.is_empty() {
+        return gone;
+    }
+    let mut kept = rows_of.iter().map(|&amp;n| n &gt; 0).collect::&lt;Vec&lt;bool&gt;&gt;();
+    for &amp;ex in &amp;gone {
+        kept[ex] = false;
+    }
+    for (r, row) in routes.iter_mut().enumerate() {
+        if row.iter().all(|&amp;(ex, _)| kept[ex]) {
+            continue;
+        }
+        let p = &amp;probs[r * ne..(r + 1) * ne];
+        let mut set: Vec&lt;usize&gt; = row.iter().map(|&amp;(ex, _)| ex).filter(|&amp;ex| kept[ex]).collect();
+        let lost = row.len() - set.len();
+        let mut spare: Vec&lt;usize&gt; = (0..ne).filter(|&amp;ex| kept[ex] &amp;&amp; !set.contains(&amp;ex)).collect();
+        spare.sort_by(|&amp;a, &amp;b| p[b].total_cmp(&amp;p[a]).then(a.cmp(&amp;b)));
+        set.extend(spare.into_iter().take(lost));
+        set.sort_by(|&amp;a, &amp;b| p[b].total_cmp(&amp;p[a]).then(a.cmp(&amp;b)));
+        let sum: f32 = set.iter().map(|&amp;ex| p[ex]).sum();
+        *row = set.into_iter().map(|ex| (ex, p[ex] / sum)).collect();
+    }
+    gone
+}
+```
+
+/no_think
+
+[…]
+
+</pre>
+
+<details><summary>the full prompt</summary>
+
+<pre>Here is Rust code from the open-source lemur LLM runtime (github.com/agentic-underground/lemur@2a8cb088ea40ead926672bc3228f425d8f0c2afd, file qwen3.rs). Write an equivalent Python function for the first function shown, with a docstring and one example call, and say in one sentence what it is for.
+
+```rust
+/// Softmax over every expert&#x27;s score, keep the `k` best, renormalise their weights to sum to one.
+pub fn route(score: &amp;mut [f32], k: usize) -&gt; Vec&lt;(usize, f32)&gt; {
+    softmax(score);
+    let mut idx: Vec&lt;usize&gt; = (0..score.len()).collect();
+    idx.sort_by(|&amp;a, &amp;b| score[b].total_cmp(&amp;score[a]).then(a.cmp(&amp;b)));
+    idx.truncate(k);
+    let sum: f32 = idx.iter().map(|&amp;e| score[e]).sum();
+    idx.into_iter().map(|e| (e, score[e] / sum)).collect()
+}
+
+/// Tail-expert rerouting, warp&#x27;s G08: a chunk&#x27;s least-chosen experts vanish, neither copied nor
+/// computed. `routes` are the chunk&#x27;s rows as [`route`] gave them and `probs` each row&#x27;s softmax over
+/// its `ne` experts, as `route` leaves its scores. Experts go fewest rows first (then lowest index)
+/// for as long as the gates of the pairs dropped stay within `budget` times the rows (each row&#x27;s
+/// gates sum to one, so that is the budget&#x27;s share of the chunk&#x27;s gate mass); an expert with any
+/// gate over `keep_gate` is never dropped. Each row that lost a choice takes, in its place, its
+/// highest-probability expert among those the chunk still uses and the row does not, and its gates
+/// are renormalised as `route` does it. Returns the experts that vanished, in the order dropped.
+pub fn reroute_tail(routes: &amp;mut [Vec&lt;(usize, f32)&gt;], probs: &amp;[f32], ne: usize, budget: f32, keep_gate: f32) -&gt; Vec&lt;usize&gt; {
+    let mut rows_of = vec![0usize; ne];
+    let mut mass_of = vec![0.0f32; ne];
+    let mut strong = vec![false; ne];
+    for &amp;(ex, w) in routes.iter().flatten() {
+        rows_of[ex] += 1;
+        mass_of[ex] += w;
+        strong[ex] |= w &gt; keep_gate;
+    }
+    let mut order: Vec&lt;usize&gt; = (0..ne).filter(|&amp;ex| rows_of[ex] &gt; 0 &amp;&amp; !strong[ex]).collect();
+    order.sort_by_key(|&amp;ex| (rows_of[ex], ex));
+    let (limit, mut spent) = (budget * routes.len() as f32, 0.0f32);
+    let mut gone = Vec::new();
+    for ex in order {
+        if spent + mass_of[ex] &gt; limit {
+            break;
+        }
+        spent += mass_of[ex];
+        gone.push(ex);
+    }
+    if gone.is_empty() {
+        return gone;
+    }
+    let mut kept = rows_of.iter().map(|&amp;n| n &gt; 0).collect::&lt;Vec&lt;bool&gt;&gt;();
+    for &amp;ex in &amp;gone {
+        kept[ex] = false;
+    }
+    for (r, row) in routes.iter_mut().enumerate() {
+        if row.iter().all(|&amp;(ex, _)| kept[ex]) {
+            continue;
+        }
+        let p = &amp;probs[r * ne..(r + 1) * ne];
+        let mut set: Vec&lt;usize&gt; = row.iter().map(|&amp;(ex, _)| ex).filter(|&amp;ex| kept[ex]).collect();
+        let lost = row.len() - set.len();
+        let mut spare: Vec&lt;usize&gt; = (0..ne).filter(|&amp;ex| kept[ex] &amp;&amp; !set.contains(&amp;ex)).collect();
+        spare.sort_by(|&amp;a, &amp;b| p[b].total_cmp(&amp;p[a]).then(a.cmp(&amp;b)));
+        set.extend(spare.into_iter().take(lost));
+        set.sort_by(|&amp;a, &amp;b| p[b].total_cmp(&amp;p[a]).then(a.cmp(&amp;b)));
+        let sum: f32 = set.iter().map(|&amp;ex| p[ex]).sum();
+        *row = set.into_iter().map(|ex| (ex, p[ex] / sum)).collect();
+    }
+    gone
+}
+```
+
+/no_think</pre>
+
+</details>
+
+
+<table><tr><th>STRICT (ended on the limit)</th><th>level 2 (ended on the limit)</th></tr>
+<tr><td><del>Here is an equivalent</del> Python <del>function</del> <del>for</del> the <del>first</del> <del>Rust</del> <del>function `route`, along with a docstring and an example call. This function performs a **top-k softmax routing**, which is commonly used in Mixture of Experts (MoE) architectures to select</del> the <del>top `k`</del> experts based on their scores,<del> renormalizing their weights to sum to 1.<br><br>```python<br>from typing import List, Tuple<br>import numpy as np<br><br>def route(score: List[float], k: int) -&gt; List[Tuple[int, float]]:</del><br>    <del>&quot;&quot;&quot;<br>    Perform softmax over the expert scores, select the top-k experts, </del>and <del>renormalize</del> their weights to sum to 1.<br><br>    Args:<br>        score: A list of floating-point <del>scores</del> <del>for</del> <del>each</del> <del>expert.</del><br>        k: The number of top experts to select.<br><br>    Returns:<br>        A list of tuples, <del>where </del>each <del>tuple contains</del> the expert<del> index</del> and its <del>renormalized</del> weight.<br><br>    Example:<br>        &gt;&gt;&gt; route([1.0, 2.0, 3.0], 2)<br>        [(2, 0.2689414213562777), (1, 0.7310585786437223)]</td><td><ins>###</ins> Python <ins>Equivalent</ins> <ins>of `route` Function<br><br>```python<br>def route(score: list[float], k: int) -&gt; list[tuple[int, float]]:<br>    &quot;&quot;&quot;<br>    Applies softmax to</ins> the <ins>input</ins> <ins>scores,</ins> <ins>selects</ins> the <ins>top-k</ins> experts based on their scores,<br>    and <ins>renormalizes</ins> their weights to sum to 1.<br><br>    Args:<br>        score: A list of floating-point <ins>numbers</ins> <ins>representing</ins> <ins>expert</ins> <ins>scores.</ins><br>        k: The number of top experts to select.<br><br>    Returns:<br>        A list of tuples, each <ins>containing</ins> the <ins>index of an </ins>expert and its <ins>normalized</ins> weight.<br><br>    Example:<br>        &gt;&gt;&gt; route([1.0, 2.0, 3.0], 2)<br>        [(2, 0.2689414213562777), (1, 0.7310585786437223)]<ins><br>    &quot;&quot;&quot;<br>    import math<br><br>    # Apply softmax<br>    exp_scores = [math.exp(s) for s in score]<br>    sum_exp = sum(exp_scores)<br>    softmax_scores = [s / sum_exp for s in exp_scores]<br><br>    # Get indices sorted by score (descending), then by index<br>    indices = sorted(range(len(softmax_scores)), key</ins></td></tr></table>
+
+
+<img src="WARP_2/medium-code.svg" alt="Token-level comparison of level 2 against STRICT for the medium code prompt">
+
+
+</details>
+
+<details><summary><b>medium · json</b> — first fork at token 115 · mean KL 0.013 nats · EOS · CC BY-SA 4.0</summary>
+
+**Source:** Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Victoria_(Australia)&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · licence CC BY-SA 4.0
+
+This prompt, and the answers derived from it, are under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); the text is Wikipedia's, via SQuAD v2.
+
+**Prompt** (1,157 tokens, the chat template included): the first and last 225 words.
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was
+
+[…]
+
+Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: list every person, place and year the passage names, as a JSON object with the keys &quot;people&quot;, &quot;places&quot; and &quot;years&quot;, each an array.
+
+/no_think</pre>
+
+<details><summary>the full prompt</summary>
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was a riot at Buckland Valley near Bright in 1857. Conditions on the gold fields were cramped and unsanitary; an outbreak of typhoid at Buckland Valley in 1854 killed over 1,000 miners.
+
+In November 2006, the Victorian Legislative Council elections were held under a new multi-member proportional representation system. The State of Victoria was divided into eight electorates with each electorate represented by five representatives elected by Single Transferable Vote. The total number of upper house members was reduced from 44 to 40 and their term of office is now the same as the lower house members—four years. Elections for the Victorian Parliament are now fixed and occur in November every four years. Prior to the 2006 election, the Legislative Council consisted of 44 members elected to eight-year terms from 22 two-member electorates.
+
+The centre-left Australian Labor Party (ALP), the centre-right Liberal Party of Australia, the rural-based National Party of Australia, and the environmentalist Australian Greens are Victoria&#x27;s main political parties. Traditionally, Labor is strongest in Melbourne&#x27;s working class western and northern suburbs, and the regional cities of Ballarat, Bendigo and Geelong. The Liberals&#x27; main support lies in Melbourne&#x27;s more affluent eastern and outer suburbs, and some rural and regional centres. The Nationals are strongest in Victoria&#x27;s North Western and Eastern rural regional areas. The Greens, who won their first lower house seats in 2014, are strongest in inner Melbourne.
+
+About 61.1% of Victorians describe themselves as Christian. Roman Catholics form the single largest religious group in the state with 26.7% of the Victorian population, followed by Anglicans and members of the Uniting Church. Buddhism is the state&#x27;s largest non-Christian religion, with 168,637 members as of the most recent census. Victoria is also home of 152,775 Muslims and 45,150 Jews. Hinduism is the fastest growing religion. Around 20% of Victorians claim no religion. Amongst those who declare a religious affiliation, church attendance is low.
+
+Victoria (abbreviated as Vic) is a state in the south-east of Australia. Victoria is Australia&#x27;s most densely populated state and its second-most populous state overall. Most of its population is concentrated in the area surrounding Port Phillip Bay, which includes the metropolitan area of its capital and largest city, Melbourne, which is Australia&#x27;s second-largest city. Geographically the smallest state on the Australian mainland, Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: list every person, place and year the passage names, as a JSON object with the keys &quot;people&quot;, &quot;places&quot; and &quot;years&quot;, each an array.
+
+/no_think</pre>
+
+</details>
+
+
+<table><tr><th>STRICT (ended on EOS)</th><th>level 2 (ended on EOS)</th></tr>
+<tr><td>{<br>  &quot;people&quot;: [],<br>  &quot;places&quot;: [<br>    &quot;Victoria&quot;,<br>    &quot;Melbourne&quot;,<br>    &quot;Bendigo&quot;,<br>    &quot;Lambing Flat&quot;,<br>    &quot;New South Wales&quot;,<br>    &quot;Buckland Valley&quot;,<br>    &quot;Bright&quot;,<br>    &quot;Port Phillip Bay&quot;,<br>    &quot;Tasmania&quot;,<br>    &quot;South Australia&quot;,<br>    &quot;New South Wales&quot;,<br>    &quot;Tasman Sea&quot;,<br>    &quot;Koori&quot;,<br>    &quot;Sullivan Bay&quot;,<br>    &quot;Port Phillip District&quot;,<br>    &quot;Melbourne Cricket Ground&quot;,<br>    &quot;Australian Football League&quot;,<br>    &quot;University of <del>Melbourne&quot;,<br>    &quot;Canberra&quot;</del><br>  ],<br>  &quot;years&quot;: [<br>    &quot;1853&quot;,<br>    &quot;1854&quot;,<br>    &quot;1857&quot;,<br>    &quot;1956&quot;,<br>    &quot;2006&quot;,<br>    &quot;1901&quot;,<br>    &quot;1927&quot;<br>  ]<br>}</td><td>{<br>  &quot;people&quot;: [],<br>  &quot;places&quot;: [<br>    &quot;Victoria&quot;,<br>    &quot;Melbourne&quot;,<br>    &quot;Bendigo&quot;,<br>    &quot;Lambing Flat&quot;,<br>    &quot;New South Wales&quot;,<br>    &quot;Buckland Valley&quot;,<br>    &quot;Bright&quot;,<br>    &quot;Port Phillip Bay&quot;,<br>    &quot;Tasmania&quot;,<br>    &quot;South Australia&quot;,<br>    &quot;New South Wales&quot;,<br>    &quot;Tasman Sea&quot;,<br>    &quot;Koori&quot;,<br>    &quot;Sullivan Bay&quot;,<br>    &quot;Port Phillip District&quot;,<br>    &quot;Melbourne Cricket Ground&quot;,<br>    &quot;Australian Football League&quot;,<br>    &quot;University of <ins>Melbourne&quot;</ins><br>  ],<br>  &quot;years&quot;: [<br>    &quot;1853&quot;,<br>    &quot;1854&quot;,<br>    &quot;1857&quot;,<br>    &quot;1956&quot;,<br>    &quot;2006&quot;,<br>    <ins>&quot;2014&quot;,<br>    </ins>&quot;1901&quot;,<br>    &quot;1927&quot;<br>  ]<br>}</td></tr></table>
+
+
+<img src="WARP_2/medium-json.svg" alt="Token-level comparison of level 2 against STRICT for the medium json prompt">
+
+
+</details>
+
+<details><summary><b>medium · explain</b> — first fork at token 29 · mean KL 0.024 nats · EOS · CC BY-SA 4.0</summary>
+
+**Source:** Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Victoria_(Australia)&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · licence CC BY-SA 4.0
+
+This prompt, and the answers derived from it, are under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); the text is Wikipedia's, via SQuAD v2.
+
+**Prompt** (1,142 tokens, the chat template included): the first and last 225 words.
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was
+
+[…]
+
+smallest state on the Australian mainland, Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: explain the main point of the passage to a twelve-year-old, in one paragraph.
+
+/no_think</pre>
+
+<details><summary>the full prompt</summary>
+
+<pre>Read the passage, then answer.
+
+Passage (Victoria_(Australia), from Wikipedia):
+The economy of Victoria is highly diversified: service sectors including financial and property services, health, education, wholesale, retail, hospitality and manufacturing constitute the majority of employment. Victoria&#x27;s total gross state product (GSP) is ranked second in Australia, although Victoria is ranked fourth in terms of GSP per capita because of its limited mining activity. Culturally, Melbourne is home to a number of museums, art galleries and theatres and is also described as the &quot;sporting capital of Australia&quot;. The Melbourne Cricket Ground is the largest stadium in Australia, and the host of the 1956 Summer Olympics and the 2006 Commonwealth Games. The ground is also considered the &quot;spiritual home&quot; of Australian cricket and Australian rules football, and hosts the grand final of the Australian Football League (AFL) each year, usually drawing crowds of over 95,000 people. Victoria includes eight public universities, with the oldest, the University of Melbourne, having been founded in 1853.
+
+Immigrants arrived from all over the world to search for gold, especially from Ireland and China. Many Chinese miners worked in Victoria, and their legacy is particularly strong in Bendigo and its environs. Although there was some racism directed at them, there was not the level of anti-Chinese violence that was seen at the Lambing Flat riots in New South Wales. However, there was a riot at Buckland Valley near Bright in 1857. Conditions on the gold fields were cramped and unsanitary; an outbreak of typhoid at Buckland Valley in 1854 killed over 1,000 miners.
+
+In November 2006, the Victorian Legislative Council elections were held under a new multi-member proportional representation system. The State of Victoria was divided into eight electorates with each electorate represented by five representatives elected by Single Transferable Vote. The total number of upper house members was reduced from 44 to 40 and their term of office is now the same as the lower house members—four years. Elections for the Victorian Parliament are now fixed and occur in November every four years. Prior to the 2006 election, the Legislative Council consisted of 44 members elected to eight-year terms from 22 two-member electorates.
+
+The centre-left Australian Labor Party (ALP), the centre-right Liberal Party of Australia, the rural-based National Party of Australia, and the environmentalist Australian Greens are Victoria&#x27;s main political parties. Traditionally, Labor is strongest in Melbourne&#x27;s working class western and northern suburbs, and the regional cities of Ballarat, Bendigo and Geelong. The Liberals&#x27; main support lies in Melbourne&#x27;s more affluent eastern and outer suburbs, and some rural and regional centres. The Nationals are strongest in Victoria&#x27;s North Western and Eastern rural regional areas. The Greens, who won their first lower house seats in 2014, are strongest in inner Melbourne.
+
+About 61.1% of Victorians describe themselves as Christian. Roman Catholics form the single largest religious group in the state with 26.7% of the Victorian population, followed by Anglicans and members of the Uniting Church. Buddhism is the state&#x27;s largest non-Christian religion, with 168,637 members as of the most recent census. Victoria is also home of 152,775 Muslims and 45,150 Jews. Hinduism is the fastest growing religion. Around 20% of Victorians claim no religion. Amongst those who declare a religious affiliation, church attendance is low.
+
+Victoria (abbreviated as Vic) is a state in the south-east of Australia. Victoria is Australia&#x27;s most densely populated state and its second-most populous state overall. Most of its population is concentrated in the area surrounding Port Phillip Bay, which includes the metropolitan area of its capital and largest city, Melbourne, which is Australia&#x27;s second-largest city. Geographically the smallest state on the Australian mainland, Victoria is bordered by Bass Strait and Tasmania to the south,[note 1] New South Wales to the north, the Tasman Sea to the east, and South Australia to the west.
+
+Prior to European settlement, the area now constituting Victoria was inhabited by a large number of Aboriginal peoples, collectively known as the Koori. With Great Britain having claimed the entire Australian continent east of the 135th meridian east in 1788, Victoria was included in the wider colony of New South Wales. The first settlement in the area occurred in 1803 at Sullivan Bay, and much of what is now Victoria was included in the Port Phillip District in 1836, an administrative division of New South Wales. Victoria was officially created a separate colony in 1851, and achieved self-government in 1855. The Victorian gold rush in the 1850s and 1860s significantly increased both the population and wealth of the colony, and by the Federation of Australia in 1901, Melbourne had become the largest city and leading financial centre in Australasia. Melbourne also served as capital of Australia until the construction of Canberra in 1927, with the Federal Parliament meeting in Melbourne&#x27;s Parliament House and all principal offices of the federal government being based in Melbourne.
+
+Question: explain the main point of the passage to a twelve-year-old, in one paragraph.
+
+/no_think</pre>
+
+</details>
+
+
+<table><tr><th>STRICT (ended on EOS)</th><th>level 2 (ended on EOS)</th></tr>
+<tr><td>The passage is about Victoria, a state in Australia. It talks about how Victoria has a strong and varied economy with lots of jobs in areas like health,<del> education,</del> and manufacturing. It also mentions that Melbourne, the capital city, is famous for sports, museums, and <del>theaters.</del> The passage covers history, like the gold rush and the people who came to live there, and it explains the <del>political system</del> and the <del>different religions and cultures found in Victoria today.</del> Overall, it gives a big picture of what makes Victoria special and how it has grown over time.</td><td>The passage is about Victoria, a state in Australia. It talks about how Victoria has a strong and varied economy with lots of jobs in areas like <ins>shopping, </ins>health, and manufacturing. It also mentions that Melbourne, the capital city, is famous for sports, museums, and <ins>big events like the Olympics.</ins> The passage covers history, like the gold rush and the people who came to live there, and it explains the <ins>politics</ins> and <ins>religions of </ins>the <ins>state.</ins> Overall, it gives a big picture of what makes Victoria special and how it has grown over time.</td></tr></table>
+
+
+<img src="WARP_2/medium-explain.svg" alt="Token-level comparison of level 2 against STRICT for the medium explain prompt">
+
+
+</details>
+
 
 ## Still to come
 
 These prompts are in the set but not yet captured at this level:
 
-- medium: `medium-fact`, `medium-arith`, `medium-json`, `medium-explain`, `medium-code`
 - long: `long-needle`, `long-summarise`, `long-answer`, `long-records`, `long-review`
 - very long: `very_long-needle`, `very_long-summarise`, `very_long-answer`, `very_long-records`, `very_long-review`
 

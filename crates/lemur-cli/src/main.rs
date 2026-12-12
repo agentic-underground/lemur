@@ -1424,6 +1424,11 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     if let Some((ran, held)) = model.warp_ran() {
         eprintln!("lemur: warp level {} runs level {ran}'s arithmetic: {} held", model.warp_level(), held.join(", "));
     }
+    // A MoE card asked for a level whose gears are absent here: the level asked for keeps its name in
+    // the line saying warp is on, so this says which level ran (none held: the gears are not here).
+    if let Some((asked, ran)) = a.warp_speed.as_ref().and_then(|w| Some((w.0, model.warp_absent(w.0)?))) {
+        eprintln!("lemur: warp level {asked} runs level {ran}'s arithmetic: no gear above level {ran} runs here");
+    }
     // Packed while loading, before READY: a prompt read on the CPU is timed without the packing.
     model.pack_for_cpu();
     Ok(model)

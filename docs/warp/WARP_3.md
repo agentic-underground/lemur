@@ -1,4 +1,4 @@
-# WARP level 3 (`int8-attn`) — passes its sense rail at build `0afac1b`
+# WARP level 3 (`int8-attn`) — is withdrawn at build `4bc2834`
 
 On the 30B, level 3 adds nothing to level 2: its gear, int8 attention over the prompt, is switched on only where it was measured to win, and that was on the 0.6B. From lemur `4bc2834`, level 2 in turn runs level 1's arithmetic on this model, so level 3 does too: the experts the processor runs beside the card while it reads the prompt take level 1's int8 blocks, and lemur prints `warp_level=1` when asked for level 3. The examples below were captured at `ea8b244`, before that change, when lemur ran and reported level 2; they are level 2's. A re-capture follows.
 
@@ -58,13 +58,11 @@ These bars are level 3's own, from one timing hold on lemur `4bc2834` (built as 
 
 ## Sense rail
 
-`AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.50%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`
+`WITHDRAWN: level 3 has no current verdict. Its 0afac1b PASS no longer describes it: from lemur 4bc2834 level 3 runs level 1's arithmetic on the 30B, and level 1's verdict on 4bc2834 awaits n04's 512-token rerun`
 
-The rail ran at lemur `0afac1b`, not at the build these examples were captured with.
+The verdict was withdrawn at lemur `4bc2834`, not at the build these examples were captured with.
 
-The rail's placement: --vram 48 --vram-experts 21, TUNE's sidecar.
-
-The rail ran on a different sidecar (sha256 `78dba981162a…`), not the one these examples use.
+It replaces an earlier verdict, at build `0afac1b`: `AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.50%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`
 
 ## What it switches on
 

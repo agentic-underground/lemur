@@ -126,9 +126,16 @@ fn a_30b_on_a_card_at_level_2_scores_a_text_to_level_1s_bits_and_says_1() {
     assert_eq!(two.1, vec![1], "level 2 on the 30B runs level 1, and says so");
     assert_eq!(three.0, one.0, "level 3 scores to level 1's bits on the 30B");
     assert_eq!(three.1, vec![1], "level 3 on the 30B runs level 1, and says so");
-    // And the line saying warp is on names no int8 attention, which no 30B prompt runs.
-    let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--vram-experts", "0", "--experts-file", "none", "--warp-speed=3"])).wait();
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    let on = err.lines().find(|l| l.starts_with("lemur: --warp-speed is on, level 3")).unwrap_or_else(|| panic!("no line saying warp is on:\n{err}"));
-    assert!(!on.contains("int8 attention") && !on.contains("attends in int8"), "the 30B's level 3 names int8 attention it does not run:\n{on}");
+    // And the line saying warp is on names no int8 attention, which no 30B prompt runs; levels 2 and 3
+    // keep their names there, and a line beside it says level 1's arithmetic ran (no gear of either
+    // runs on the 30B: not a held gear, so it names none held).
+    for level in [2, 3] {
+        let warp = format!("--warp-speed={level}");
+        let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--vram-experts", "0", "--experts-file", "none", warp.as_str()])).wait();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let on = err.lines().find(|l| l.starts_with(&format!("lemur: --warp-speed is on, level {level}"))).unwrap_or_else(|| panic!("no line saying warp is on:\n{err}"));
+        assert!(!on.contains("int8 attention") && !on.contains("attends in int8"), "the 30B's level {level} names int8 attention it does not run:\n{on}");
+        let ran = format!("lemur: warp level {level} runs level 1's arithmetic: no gear above level 1 runs here");
+        assert!(err.lines().any(|l| l == ran), "the 30B's level {level} says level 1's arithmetic ran:\n{err}");
+    }
 }

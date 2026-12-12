@@ -977,6 +977,16 @@ impl Model {
         })
     }
 
+    /// Where a MoE model on a card was asked for a level none of whose gears above the level in force
+    /// run here (the 30B at 2 or 3: no card gear of either, and its CPU experts take level 1's), the
+    /// level whose arithmetic ran, which `warp_level` reports. None where the level asked for runs,
+    /// where a held gear keeps the asked level's name (`warp_ran`), and for a dense model or the CPU.
+    pub fn warp_absent(&self, asked: u8) -> Option<u8> {
+        let card_moe = self.gpu.is_some() && self.net.layers.iter().any(|l| matches!(l.ffn, qwen3::Ffn::Moe(_)));
+        let said = self.warp_level();
+        (card_moe && said > 0 && said < asked && self.warp_ran().is_none()).then_some(said)
+    }
+
     /// The held gears in force: the card's (`hold`) and, where every layer runs on the CPU, the
     /// CPU's at the level it took (`cpu_held`).
     fn all_held(&self) -> Vec<(u8, &'static str)> {
