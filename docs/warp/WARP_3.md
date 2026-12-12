@@ -1,4 +1,4 @@
-# WARP level 3 (`int8-attn`) — is withdrawn at build `4bc2834`
+# WARP level 3 (`int8-attn`) — runs level 1's arithmetic, whose sense rail fails at build `4bc2834`; it is not offered as a working level
 
 On the 30B, level 3 adds nothing to level 2: its gear, int8 attention over the prompt, is switched on only where it was measured to win, and that was on the 0.6B. From lemur `4bc2834`, level 2 in turn runs level 1's arithmetic on this model, so level 3 does too: the experts the processor runs beside the card while it reads the prompt take level 1's int8 blocks, and lemur prints `warp_level=1` when asked for level 3. The examples below were captured at `ea8b244`, before that change, when lemur ran and reported level 2; they are level 2's. A re-capture follows.
 
@@ -58,9 +58,13 @@ These bars are level 3's own, from one timing hold on lemur `4bc2834` (built as 
 
 ## Sense rail
 
-`WITHDRAWN: level 3 has no current verdict. Its 0afac1b PASS no longer describes it: from lemur 4bc2834 level 3 runs level 1's arithmetic on the 30B, and level 1's verdict on 4bc2834 awaits n04's 512-token rerun`
+`AGREE 99.09% (teacher-forced) · PPL -0.883% ± 0.224% SE over 17841 tokens, judged at 1.645 SE: -0.513% (bar +0.75%) · EXACT 40 of 40 (lost 0; STRICT right on 40) · needles 10 of 10 · DEGENERATE 2 of 65 · FAIL (failed: degenerate)`
 
-The verdict was withdrawn at lemur `4bc2834`, not at the build these examples were captured with.
+The rail ran at lemur `4bc2834`, not at the build these examples were captured with.
+
+The line above is level 1's rail verdict at lemur 4bc2834, quoted here because from that build level 3 runs level 1's arithmetic on the 30B (lemur prints warp_level=1); level 3 has no rail of its own at that build. Of its 2 counted degenerates, race prompt_of(20) is excused by hand, as at 99b0737: a correct, fluent answer listing 20 days, forking at token 24, whose repeated 4-gram ' the lemur reads' (x4) is the prompt's own phrase; the 4-gram rule is unchanged. So 1 counts, and the level fails on it: n04, which in a 512-token rerun runs to the limit with a 4-gram repeated 19 times where STRICT ends at token 246 (both answer BADGER-5530, right).
+
+The rail's placement: lemur's own placement, --experts-file none ("fitted 48 of 48 layers + 21 GiB experts … — no placement file" on 245 calls, and + 20 GiB on the 4 with 6,075 to 7,576 positions of context; no placement file on 249 of 249); the level reads its prompt at lemur's default chunk, STRICT at --prompt-chunk 16.
 
 It replaces an earlier verdict, at build `0afac1b`: `AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.50%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`
 
