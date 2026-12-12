@@ -10,7 +10,9 @@ Level 1 lets the graphics card multiply in whole numbers. Every matrix the card 
 the prompt is rounded to 8-bit integers, one scale per weight row and one per token, and summed
 exactly in 32-bit integers; attention on the 30B moves to the card's half-precision multiplier; and
 a handful of quick functions replace exact ones where the difference is in the last digit. The
-weights were already 8-bit (Q8_0), so the new loss is the rounding of the *activations*. Expect most
+weights were already 8-bit (Q8_0), but level 1 re-rounds each weight row to a single scale and each
+token's activations to a single scale. Measured on the first layer, the activations carry about
+seven-eighths of the added error and the weight re-rounding about an eighth. Expect most
 short answers to be word for word the same as STRICT, and long ones to part company late.
 
 **G06 · int8 prompt matrices on the card** — *data-lossy*
