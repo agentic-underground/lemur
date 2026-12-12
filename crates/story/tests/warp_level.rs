@@ -64,7 +64,7 @@ fn a_script_reads_the_warp_level_a_run_engaged_from_one_field() {
 /// beside the card take level 2's rows (`quant::matmul_expert`, G04) where the CPU has AVX-VNNI: the
 /// run says 2, not 1, because its text is not level 1's. Level 3 adds nothing a card run of the 30B
 /// takes (its int8 attention is the 0.6B's on these cards, and the CPU runs no attention here), so it
-/// runs, and says, level 2's. With no expert budget every expert runs on the CPU.
+/// runs, and says, level 2's. With an expert budget of 0 every expert runs on the CPU.
 #[test]
 fn a_30b_on_a_card_says_level_2_where_the_cpu_runs_its_experts_in_level_2s_rows() {
     const MOE_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
@@ -77,7 +77,7 @@ fn a_30b_on_a_card_says_level_2_where_the_cpu_runs_its_experts_in_level_2s_rows(
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi");
     }
     let m = path.to_str().unwrap();
-    let run = |level: &str| levels(&["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--experts-file", "none", level]);
+    let run = |level: &str| levels(&["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--vram-experts", "0", "--experts-file", "none", level]);
     if run("--warp-speed=1") == vec![0] {
         return println!("SKIPPED — warp did not take on this card (it needs mma over s8)");
     }
@@ -87,7 +87,7 @@ fn a_30b_on_a_card_says_level_2_where_the_cpu_runs_its_experts_in_level_2s_rows(
     assert_eq!(run("--warp-speed=2"), vec![two], "level 2 with the experts on the CPU, which has AVX-VNNI: {vnni}");
     assert_eq!(run("--warp-speed=3"), vec![two], "level 3 runs level 2's on the 30B");
     // And the line saying warp is on names no int8 attention, which no 30B prompt runs.
-    let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--experts-file", "none", "--warp-speed=3"])).wait();
+    let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--vram-experts", "0", "--experts-file", "none", "--warp-speed=3"])).wait();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     let on = err.lines().find(|l| l.starts_with("lemur: --warp-speed is on, level 3")).unwrap_or_else(|| panic!("no line saying warp is on:\n{err}"));
     assert!(!on.contains("int8 attention") && !on.contains("attends in int8"), "the 30B's level 3 names int8 attention it does not run:\n{on}");

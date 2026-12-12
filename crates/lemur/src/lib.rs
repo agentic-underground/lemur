@@ -20,6 +20,7 @@ pub mod q4_body;
 pub mod q4_stream;
 pub mod quant;
 pub mod qwen3;
+pub mod slice8;
 pub mod threads;
 pub mod tokenizer;
 pub mod warp_pack;

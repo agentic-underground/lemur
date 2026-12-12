@@ -176,6 +176,18 @@ pub fn fit_to_card(free_mib: f64, d: &Demand, positions: usize) -> Placement {
     Placement { vram, ssd: 0, experts_gib, threads: 0 }
 }
 
+/// The expert budget, in whole GiB, a placement of `vram` layers leaves room for on a card with
+/// `free_mib` free, beside those layers, the head and the KV cache for `positions`
+/// ([`card_need_mib`]) and the fit's margin, never more than the experts' own size. 0 for a dense
+/// model, or where not every layer is on the card, as [`fit_to_card`] places them.
+pub fn expert_room_gib(free_mib: f64, d: &Demand, vram: usize, positions: usize) -> u32 {
+    if d.experts_mib <= 0.0 || vram < d.layer_mib.len() {
+        return 0;
+    }
+    let room = free_mib - card_need_mib(d, vram, 0.0, positions) - FIT_MARGIN_MIB;
+    ((room / 1024.0).floor().max(0.0) as u32).min((d.experts_mib / 1024.0).ceil() as u32)
+}
+
 /// What a placement of `vram` layers asks of its card for `positions` of context, in MiB: the card's
 /// overhead, the prompt and decode buffers, those layers with their share of the KV cache (the cache
 /// is reserved, at once, only for the layers on the card), the head when every layer is there, and
@@ -990,6 +1002,26 @@ mod tests {
         assert_eq!(fit_to_card(2000.0, &long, 100), at(6, 0));
         // No room for one layer: the CPU.
         assert_eq!(fit_to_card(500.0, &dense, 100), at(0, 0));
+    }
+
+    #[test]
+    fn a_placement_with_every_layer_on_the_card_gives_its_experts_the_room_left_after_the_kv_cache() {
+        // The 30B's shape: 48 layers whose card part is ~2.5 GiB, ~29 GiB of experts, an f16 cache.
+        let d = Demand { layer_mib: vec![52.0; 48], head_mib: 300.0, experts_mib: 29.0 * 1024.0, kv_mib_per_position: kv_mib_per_position(48, 4, 128, 2), prompt_mib: 40.0, decode_mib: 10.0 };
+        let free = 23_800.0;
+        for positions in [1_300usize, 65_600, 122_880] {
+            let g = expert_room_gib(free, &d, 48, positions);
+            let need = |gib: u32| card_need_mib(&d, 48, f64::from(gib) * 1024.0, positions) + FIT_MARGIN_MIB;
+            assert!(g > 0 && need(g) <= free, "{g} GiB at {positions} needs {} of {free}", need(g));
+            assert!(need(g + 1) > free, "{} GiB also fit at {positions}", g + 1);
+        }
+        // The room shrinks as the context grows, and is never more than the experts themselves.
+        assert!(expert_room_gib(free, &d, 48, 122_880) < expert_room_gib(free, &d, 48, 1_300));
+        assert_eq!(expert_room_gib(80_000.0, &d, 48, 1_300), 29);
+        // Not every layer on the card, a dense model, or no room: none.
+        assert_eq!(expert_room_gib(free, &d, 40, 1_300), 0);
+        assert_eq!(expert_room_gib(free, &Demand { experts_mib: 0.0, layer_mib: d.layer_mib.clone(), ..d }, 48, 1_300), 0);
+        assert_eq!(expert_room_gib(3_000.0, &d, 48, 1_300), 0);
     }
 
     #[test]

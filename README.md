@@ -190,9 +190,10 @@ lemur run  --model qwen3-0.6b --prompt "Explain how a CPU cache works."
 Run a model bigger than your card:
 
 ```sh
-lemur run --model qwen3-30b-a3b --vram 48 --vram-experts 8 \
-    --prompt-file question.txt
+lemur run --model qwen3-30b-a3b --vram 48 --prompt-file question.txt
 ```
+
+lemur fits as many experts on the card as it holds beside the layers and the KV cache, and prints how many; `--vram-experts GIB` asks for another budget.
 
 Go faster, and accept different wording:
 

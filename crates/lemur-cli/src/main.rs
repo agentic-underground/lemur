@@ -348,7 +348,8 @@ struct RunArgs {
     #[arg(long, value_name = "N")]
     vram: Option<usize>,
     /// With a MoE model in VRAM, copy experts to VRAM as tokens first choose them, up to this many GiB.
-    /// Default: the placement file's budget, when the placement comes from one; else 0.
+    /// Default: the placement file's budget, when the placement comes from one; with --vram putting
+    /// every layer on the card, the whole GiB the card has left beside them and the KV cache; else 0.
     #[arg(long, value_name = "GIB")]
     vram_experts: Option<f64>,
     /// Put the output norm and head in VRAM as well, whatever --vram is (every layer implies it).
@@ -768,7 +769,30 @@ fn prepare(args: &mut RunArgs, answer: impl FnOnce(&lemur::Model) -> Option<usiz
             return Err(ExitCode::from(EXIT_TOO_LONG));
         }
     }
+    let place = match opened.as_ref().filter(|_| args.vram.is_some() && args.vram_experts.is_none()) {
+        Some(m) => room_for_experts(args, m, place),
+        None => place,
+    };
     Ok((place, from, opened))
+}
+
+/// `place` with its expert budget fitted to the card's free VRAM ([`tune::expert_room_gib`]), and one
+/// line saying how much: for `--vram N` with no `--vram-experts`. Unchanged with no card or no room.
+/// More experts than the room the run leaves would be safe (the cache stops copying when the card
+/// runs out), but the budget the line names is the one the card holds.
+fn room_for_experts(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> tune::Placement {
+    let Some((device, free_mib)) = tune::card_free_mib() else { return place };
+    let prompt = prompt_ids(m, a).len();
+    let positions = a.ctx.unwrap_or(prompt + a.max_tokens);
+    let gib = tune::expert_room_gib(free_mib, &demand(m, prompt, positions, a.kv_f32), place.vram, positions);
+    if gib == 0 {
+        return place;
+    }
+    eprintln!(
+        "lemur: --vram-experts {gib}: the GiB of experts that fit beside {} layers and {positions} positions of KV cache in the {free_mib:.0} MiB free on card {device}; --vram-experts N asks for another budget",
+        place.vram
+    );
+    tune::Placement { experts_gib: gib, ..place }
 }
 
 /// The placement a run takes when it would put layers or experts on a card and `visible` says none
