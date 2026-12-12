@@ -21,6 +21,7 @@ pub mod q4_stream;
 pub mod quant;
 pub mod qwen3;
 pub mod slice8;
+pub mod dhalf;
 pub mod threads;
 pub mod tokenizer;
 pub mod warp_pack;
@@ -290,15 +291,10 @@ fn cpu_level(asked: u8, g: CpuGears) -> u8 {
 }
 
 /// The level whose matmul the experts the CPU runs beside a card take, the CPU's level being `cpu`
-/// (`quant::matmul_expert`): level 2's rows (G04) from 2 where `tile` (`Model::expert_tile`), else
-/// level 1's int8 blocks from 1; none at 0. Nothing above 2 changes an expert's matmul.
-fn expert_cpu_level(cpu: u8, tile: bool) -> u8 {
-    match cpu {
-        0 => 0,
-        1 => 1,
-        _ if tile => 2,
-        _ => 1,
-    }
+/// (`quant::matmul_expert`): level 1's int8 blocks from 1, none at 0. No level above 1 changes an
+/// expert's matmul: level 2's rows re-rounded the whole expert on every call (runs/gearbox/DECISIONS.md).
+fn expert_cpu_level(cpu: u8) -> u8 {
+    cpu.min(1)
 }
 
 /// The CPU's held gears at `asked` (`HELD_GEARS`' sense: present, off unless a flag asks).
@@ -1034,7 +1030,7 @@ impl Model {
         // The experts' rotated 4-bit gate and up (`warp_rotated_experts`, taken) is level 10.
         let experts = if self.experts_q4h_took { 10 } else { 0 };
         // The experts the CPU runs beside the card take `quant::matmul_expert` at the CPU's level.
-        let beside = if self.cpu_runs_card_experts() { expert_cpu_level(qwen3::cpu_warp_level(), self.expert_tile()) } else { 0 };
+        let beside = if self.cpu_runs_card_experts() { expert_cpu_level(qwen3::cpu_warp_level()) } else { 0 };
         card.max(cpu).max(routed).max(q4).max(pruned).max(experts).max(beside)
     }
 
@@ -1044,13 +1040,6 @@ impl Model {
         let card_moe = self.gpu.as_ref().is_some_and(|g| g.n_layers() > 0)
             && self.net.layers.iter().take(self.vram_layers).any(|l| matches!(l.ffn, qwen3::Ffn::Moe(_)));
         card_moe && (self.expert_budget == 0 || self.expert_budget < self.expert_total)
-    }
-
-    /// Whether level 2's row tile (`quant::matmul_rowtok`) runs on an expert here: AVX-VNNI, and
-    /// every expert matrix's columns (the model's width for gate and up, the expert's for down) in 32s.
-    fn expert_tile(&self) -> bool {
-        let ff = self.net.moe_layers().first().map_or(0, |m| m.expert(0)[0].rows);
-        quant::Packed8::available() && self.net.cfg.d_model % 32 == 0 && ff % 32 == 0
     }
 
     /// Read the prompt `n` tokens at a time (at least 1), on the CPU or wholly in VRAM, as told: the

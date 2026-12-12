@@ -56,7 +56,7 @@ zero degenerate outputs.
 
 ![WARP level 4 against STRICT and the rivals](WARP_4-speed.svg)
 
-The late first token comes from level 2's arithmetic in the experts the processor runs beside the card during the prompt. Measured at level 2, medians of 3: with only that switched off, the first token returns to STRICT's, 2.23 s at 240 tokens and 2.73 s at 1,064, while decode reads 39.3 against 37.5 tok/s at 240 and 32.5 against 33.2 at 1,064. From level 5 on no prompt expert runs on the processor, and the first token is faster than STRICT's. A fix is queued.
+The late first token comes from level 2's arithmetic in the experts the processor runs beside the card during the prompt. Measured at level 2, medians of 3: with only that switched off, the first token returns to STRICT's, 2.23 s at 240 tokens and 2.73 s at 1,064, while decode reads 39.3 against 37.5 tok/s at 240 and 32.5 against 33.2 at 1,064. From level 5 on no prompt expert runs on the processor, and the first token is faster than STRICT's. From lemur `4bc2834` those experts take level 1's int8 blocks at every level; level 4 is not yet timed with that change.
 
 ## Sense rail
 

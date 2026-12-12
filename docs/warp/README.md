@@ -4,7 +4,7 @@ One page per WARP_SPEED level for Qwen3-30B-A3B on an RTX 3090: how far each lev
 
 | level | sense rail | prompts in | top-1 agreement | identical to STRICT | page |
 |---|---|---|---|---|---|
-| 1 `int8` | fails its sense rail at build `25c758d` | 10 of 25: tiny, short | 99.4% | 6 of 10 | [WARP_1](WARP_1.md) |
+| 1 `int8` | fails its sense rail at build `25c758d` | 15 of 25: tiny, short, medium | 98.7% | 7 of 15 | [WARP_1](WARP_1.md) |
 | 2 `int8-cpu` | fails its sense rail at this build | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_2](WARP_2.md) |
 | 3 `int8-attn` | passes its sense rail at build `0afac1b` | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_3](WARP_3.md) |
 | 4 `route6` | fails its sense rail at build `58a8fc9` | 10 of 25: tiny, short | 97.1% | 1 of 10 | [WARP_4](WARP_4.md) |
@@ -20,6 +20,7 @@ One page per WARP_SPEED level for Qwen3-30B-A3B on an RTX 3090: how far each lev
 Every prompt is named in its example, with its source and licence. The prompts are unmodified; the answers are lemur's own.
 
 - Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Southern_California&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · **CC BY-SA 4.0**
+- Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Victoria_(Australia)&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · **CC BY-SA 4.0**
 - written for this page · **CC0**
 - lemur public repo, github.com/agentic-underground/lemur@2a8cb088ea40ead926672bc3228f425d8f0c2afd, qwen3.rs · **MIT OR Apache-2.0** · [crates/lemur/src/qwen3.rs at `2a8cb088ea40`](https://github.com/agentic-underground/lemur/blob/2a8cb088ea40ead926672bc3228f425d8f0c2afd/crates/lemur/src/qwen3.rs)
 

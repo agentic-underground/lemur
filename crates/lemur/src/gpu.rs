@@ -1824,6 +1824,37 @@ __device__ __forceinline__ void q8_mma_tile(const unsigned char* w, const signed
 extern "C" __global__ void __launch_bounds__(128) q8_mma_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
     q8_mma_tile<false>(w, xq, xd, y, rows, cols, B, blockIdx.y * 64, blockIdx.x * 64);
 }
+// STRICT's sliced activations (slice8::slice), one thread a block of 32: token c's block k as one
+// scale and four balanced base-128 digits an entry, digit plane d written as token d * B + c of xq
+// ([4 B][cols]) with the scale times 2^(7 (3 - d)) in xd ([4 B][cols / 32]), so q8_mma_gemm over the
+// 4 B tokens sums each plane's blocks exactly.
+extern "C" __global__ void slice8_quant(const float* x, signed char* xq, float* xd, int B, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, nblk = cols / 32;
+    if (i >= B * nblk) return;
+    int c = i / nblk, k = i - c * nblk;
+    const float* v = x + (size_t)c * cols + k * 32;
+    float m = 0.0f;
+    for (int j = 0; j < 32; j++) m = fmaxf(m, fabsf(v[j]));
+    // The largest magnitude at 2^27 - 1 steps, the step taken in f64 and rounded once to f32.
+    float s = m == 0.0f ? 0.0f : (float)((double)m / 134217727.0);
+    for (int d = 0; d < 4; d++) xd[((size_t)d * B + c) * nblk + k] = s * (float)(1 << (7 * (3 - d)));
+    for (int j = 0; j < 32; j++) {
+        long long n = m == 0.0f ? 0 : llround((double)v[j] / (double)s);
+        // Least significant first, each digit balanced into [-64, 63]; the top one takes the rest.
+        for (int d = 3; d >= 1; d--) {
+            long long r = n & 127;
+            if (r >= 64) r -= 128;
+            xq[((size_t)d * B + c) * cols + k * 32 + j] = (signed char)r;
+            n = (n - r) >> 7;
+        }
+        xq[(size_t)c * cols + k * 32 + j] = (signed char)n;
+    }
+}
+// The four planes of q8_mma_gemm's y4 ([4][n]) added most significant first: slice8::gemm's order.
+extern "C" __global__ void slice8_sum(const float* y4, float* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = ((y4[i] + y4[n + i]) + y4[2 * (size_t)n + i]) + y4[3 * (size_t)n + i];
+}
 // q8_mma_gemm over a 4-bit matrix (split_q4_0's layout).
 extern "C" __global__ void __launch_bounds__(128) q4_mma_gemm(const unsigned char* w, const signed char* xq, const float* xd, float* y, int rows, int cols, int B) {
     q8_mma_tile<false, true>(w, xq, xd, y, rows, cols, B, blockIdx.y * 64, blockIdx.x * 64);
@@ -2192,6 +2223,14 @@ __device__ __forceinline__ unsigned h2(float lo, float hi) {
     asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
     return r;
 }
+// dhalf::split's low half of x as a float: x less x rounded to f16 (exact in f32), times 2^11.
+__device__ __forceinline__ float h_lo(float x) {
+    unsigned short h;
+    float hi;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(x));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(hi) : "h"(h));
+    return (x - hi) * 2048.0f;
+}
 __device__ __forceinline__ void mma16816(float* d, const unsigned* a, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -2383,7 +2422,10 @@ __device__ __forceinline__ unsigned pv_pack(float w0, float w1, float w2, float 
 }
 
 // RQ: att is not written; aq and ad get the bytes and scales quant_q8 would make of it.
-template <bool Q8, int IX, bool PV, bool RQ = false>
+// DH (BS-05): Q and P each as two f16 halves (dhalf::split), the low halves' products scaled by 2^-11
+// into the scores and into each key tile's P V, which starts from zero and is folded into o on the
+// CUDA cores, so no accumulator chains across tiles.
+template <bool Q8, int IX, bool PV, bool RQ = false, bool DH = false>
 __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const signed char* qq, const float* qd, const unsigned short* kc,
                                               const signed char* kq, const float* ksc, const unsigned short* vc,
                                               const signed char* vq, const float* vsc,
@@ -2408,7 +2450,7 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
     size_t ia = ((size_t)(ga / G) * nh + kvh * G + ga % G), ib = ((size_t)(gb / G) * nh + kvh * G + gb % G);
     const float* qa = ga < ng ? q + ia * hd : nullptr;
     const float* qb = gb < ng ? q + ib * hd : nullptr;
-    unsigned qf[8][4];
+    unsigned qf[8][4], ql[DH ? 8 : 1][4];
     int qi[4][4];
     float fa = 0.0f, fb = 0.0f;
     if (Q8) {
@@ -2435,6 +2477,12 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
             qf[ks][1] = h2(x1.x, x1.y);
             qf[ks][2] = h2(x2.x, x2.y);
             qf[ks][3] = h2(x3.x, x3.y);
+            if (DH) {
+                ql[ks][0] = h2(h_lo(x0.x), h_lo(x0.y));
+                ql[ks][1] = h2(h_lo(x1.x), h_lo(x1.y));
+                ql[ks][2] = h2(h_lo(x2.x), h_lo(x2.y));
+                ql[ks][3] = h2(h_lo(x3.x), h_lo(x3.y));
+            }
         }
     }
     float ma = -3.0e38f, mb = -3.0e38f, la = 0.0f, lb = 0.0f, o[16][4];
@@ -2497,6 +2545,14 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
 #pragma unroll
             for (int ks = 0; ks < 8; ks++)
                 mma16816(s[nt], qf[ks], *(const unsigned*)&kr[16 * ks], *(const unsigned*)&kr[16 * ks + 8]);
+            if (DH) {
+                float sl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++)
+                    mma16816(sl, ql[ks], *(const unsigned*)&kr[16 * ks], *(const unsigned*)&kr[16 * ks + 8]);
+#pragma unroll
+                for (int e = 0; e < 4; e++) s[nt][e] += sl[e] * (1.0f / 2048.0f);
+            }
         }
         float xa = ma, xb = mb;
         // Level 3's scores carry their scale already.
@@ -2560,6 +2616,47 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
                         : "r"(pa[kk][0]), "r"(pa[kk][1]), "r"(pa[kk][2]), "r"(pa[kk][3]), "r"(*(const int*)&vr[32 * kk]), "r"(*(const int*)&vr[32 * kk + 16]));
 #pragma unroll
                 for (int e = 0; e < 4; e++) o[j][e] += (float)ci[e] * (1.0f / 255.0f);
+            }
+            continue;
+        }
+        if (DH) {
+            // P's halves as A fragments, then each pair of dimension tiles summed over the key tile's
+            // four k-steps from zero, high and low apart, and folded into o.
+            unsigned ph[4][4], pl[4][4];
+#pragma unroll
+            for (int kk = 0; kk < 4; kk++) {
+                const float* a = s[2 * kk];
+                const float* b = s[2 * kk + 1];
+                ph[kk][0] = h2(a[0], a[1]);
+                ph[kk][1] = h2(a[2], a[3]);
+                ph[kk][2] = h2(b[0], b[1]);
+                ph[kk][3] = h2(b[2], b[3]);
+                pl[kk][0] = h2(h_lo(a[0]), h_lo(a[1]));
+                pl[kk][1] = h2(h_lo(a[2]), h_lo(a[3]));
+                pl[kk][2] = h2(h_lo(b[0]), h_lo(b[1]));
+                pl[kk][3] = h2(h_lo(b[2]), h_lo(b[3]));
+            }
+#pragma unroll
+            for (int j = 0; j < 16; j += 2) {
+                float th[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+                float tl[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+                for (int kk = 0; kk < 4; kk++) {
+                    const unsigned short* vr = &Vs[(kk * 16 + (lane & 15)) * AM_P + ((lane >> 4) << 3)];
+                    unsigned b0, b1, b2, b3;
+                    unsigned addr = (unsigned)__cvta_generic_to_shared(vr + 8 * j);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                    mma16816(th[0], ph[kk], b0, b1);
+                    mma16816(th[1], ph[kk], b2, b3);
+                    mma16816(tl[0], pl[kk], b0, b1);
+                    mma16816(tl[1], pl[kk], b2, b3);
+                }
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    o[j][e] += th[0][e] + tl[0][e] * (1.0f / 2048.0f);
+                    o[j + 1][e] += th[1][e] + tl[1][e] * (1.0f / 2048.0f);
+                }
             }
             continue;
         }
@@ -2649,6 +2746,12 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
 extern "C" __global__ void __launch_bounds__(128) attn_mma_h(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                              int nh, int nkv, const int* posp, float scale, int B) {
     attn_mma_body<false, 0, false>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
+}
+// BS-05, STRICT's prefill attention on the tensor cores: Q and P each as two f16 halves
+// (dhalf::split), every key tile's products folded into the row's f32 sums.
+extern "C" __global__ void __launch_bounds__(128) attn_mma_hh(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                              int nh, int nkv, const int* posp, float scale, int B) {
+    attn_mma_body<false, 0, false, false, true>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
 }
 extern "C" __global__ void __launch_bounds__(128) attn_mma_hq(signed char* aq, float* ad, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                               int nh, int nkv, const int* posp, float scale, int B) {
@@ -6798,8 +6901,7 @@ impl Gpu {
     /// the CPU. Their outputs on the card, one block of rows an expert, and where each expert's
     /// block starts; None when `cpu` marks none of `by`'s experts. Its card work is on stream `s`,
     /// and only `s` is waited for. Under --warp gate, up and down take `quant::matmul_expert` at
-    /// `qwen3::cpu_warp_level`: int8 blocks at level 1, int8 rows from level 2 (G04), NOT the
-    /// card's bits.
+    /// `qwen3::cpu_warp_level`: int8 blocks from level 1 at every level, NOT the card's bits.
     #[allow(clippy::too_many_arguments)]
     fn cpu_experts(&self, s: &Arc<CudaStream>, by: &BTreeMap<usize, (Vec<i32>, Vec<f32>)>, cpu: &[bool], h: &CudaSlice<f32>, b: usize, m: &crate::qwen3::Moe, file: &[u8]) -> Result<Option<CpuExpertsOut>, String> {
         let experts: Vec<usize> = by.keys().copied().filter(|&ex| cpu[ex]).collect();
@@ -6831,8 +6933,8 @@ impl Gpu {
         // Every expert's gate and up in one parallel region rather than two regions an expert: each
         // matmul is the same call on the same rows, so the values are the same, only their order of
         // running changes.
-        // Strict: the card's order. --warp: int8 blocks at level 1, int8 rows from level 2 (G04),
-        // each falling back where the CPU lacks its instructions (`quant::matmul_expert`).
+        // Strict: the card's order. --warp: int8 blocks from level 1 at every level, falling back
+        // where the CPU lacks their instructions (`quant::matmul_expert`).
         let level = crate::qwen3::cpu_warp_level();
         let mm = |w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]| crate::quant::matmul_expert(level, w, rows, cols, x, n, y);
         let (gb, ub) = (blocks_of(&mut gv, ns.iter().map(|n| n * ff)), blocks_of(&mut uv, ns.iter().map(|n| n * ff)));
@@ -7957,6 +8059,96 @@ mod tests {
             }
         }
         assert_eq!(bad, 0, "{bad} of {} choices differ; first (row, rank, cpu expert, cpu weight, card expert, card weight): {first:?}", n * k);
+    }
+
+    /// BS-06 on the card: slice8_quant slices f32 tokens into `slice8::slice`'s digits and scales to the
+    /// bit, q8_mma_gemm takes each digit plane as a token, and slice8_sum adds the planes, so every
+    /// output is `slice8::gemm`'s to the bit. A ragged 96 x 256 over 70 tokens with massive
+    /// activations, and a 30B expert's gate, 768 x 2048 over 64.
+    #[test]
+    fn the_card_multiplies_q8_0_rows_by_sliced_f32_tokens_to_the_bit_of_the_cpu_reference() {
+        use crate::slice8::{gemm, slice, SLICES};
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over s8");
+        }
+        let stream = ctx.new_stream().unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let f = |n: &str| module.load_function(n).unwrap();
+        let (quant, mma, sum) = (f("slice8_quant"), f("q8_mma_gemm"), f("slice8_sum"));
+        let mut seed = 0x0b50_6ca2_d51c_e800u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (rows, cols, b) in [(96usize, 256usize, 70usize), (768, 2048, 64)] {
+            let nblk = cols / 32;
+            let q: Vec<i8> = (0..rows * cols).map(|_| (rnd() % 255) as i8).collect();
+            let dh: Vec<half::f16> = (0..rows * nblk).map(|_| half::f16::from_f32(0.001 + (rnd() % 1000) as f32 * 1e-5)).collect();
+            let mut x: Vec<f32> = (0..b * cols).map(|_| (rnd() % 20001) as f32 / 1000.0 - 10.0).collect();
+            for blk in (0..b * nblk).step_by(5) {
+                // One massive activation beside small ones, and one block of zeros.
+                for v in &mut x[blk * 32..blk * 32 + 32] {
+                    *v *= 1.0e-3;
+                }
+                x[blk * 32 + blk % 32] = 1.0e4;
+            }
+            x[32..64].fill(0.0);
+            let mut raw = Vec::new();
+            for r in 0..rows {
+                for k in 0..nblk {
+                    raw.extend(dh[r * nblk + k].to_le_bytes());
+                    raw.extend(q[r * cols + k * 32..r * cols + k * 32 + 32].iter().map(|&v| v as u8));
+                }
+            }
+            let dw: Vec<f32> = dh.iter().map(|h| h.to_f32()).collect();
+            let want = gemm(&q, &dw, &x, rows, cols, b);
+
+            let w = stream.clone_htod(&split_q8_0(&raw, cols)).unwrap();
+            let xs = stream.clone_htod(&x).unwrap();
+            let mut xq = stream.alloc_zeros::<u8>(SLICES * b * cols).unwrap();
+            let mut xd = stream.alloc_zeros::<f32>(SLICES * b * nblk).unwrap();
+            let mut y4 = stream.alloc_zeros::<f32>(SLICES * b * rows).unwrap();
+            let mut y = stream.alloc_zeros::<f32>(b * rows).unwrap();
+            let (bi, ci, ri) = (b as i32, cols as i32, rows as i32);
+            let cfg = LaunchConfig { grid_dim: (((b * nblk) as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut l = stream.launch_builder(&quant);
+            l.arg(&xs).arg(&mut xq).arg(&mut xd).arg(&bi).arg(&ci);
+            // SAFETY: xs holds b*cols floats; xq SLICES*b*cols bytes; xd SLICES*b*cols/32 floats.
+            unsafe { l.launch(cfg) }.unwrap();
+            let b4 = (SLICES * b) as i32;
+            let cfg = LaunchConfig { grid_dim: super::mma_grid((rows as u32).div_ceil(64), SLICES * b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            let mut l = stream.launch_builder(&mma);
+            l.arg(&w).arg(&xq).arg(&xd).arg(&mut y4).arg(&ri).arg(&ci).arg(&b4);
+            // SAFETY: w holds rows*cols/32 Q8_0 blocks; xq, xd SLICES*b tokens; y4 SLICES*b*rows floats.
+            unsafe { l.launch(cfg) }.unwrap();
+            let n = (b * rows) as i32;
+            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut l = stream.launch_builder(&sum);
+            l.arg(&y4).arg(&mut y).arg(&n);
+            // SAFETY: y4 holds SLICES*n floats; y n floats.
+            unsafe { l.launch(cfg) }.unwrap();
+            let (got_q, got_d, got_y) = (stream.clone_dtoh(&xq).unwrap(), stream.clone_dtoh(&xd).unwrap(), stream.clone_dtoh(&y).unwrap());
+            for blk in 0..b * nblk {
+                let (c, k) = (blk / nblk, blk % nblk);
+                let s = slice(x[blk * 32..blk * 32 + 32].try_into().unwrap());
+                for d in 0..SLICES {
+                    let t = d * b + c;
+                    let digits: Vec<i8> = got_q[t * cols + k * 32..][..32].iter().map(|&v| v as i8).collect();
+                    assert_eq!(digits, s.digits[d], "{rows}x{cols}: token {c} block {k} digit {d}");
+                    let sd = s.scale * crate::slice8::place(d);
+                    assert!(got_d[t * nblk + k].to_bits() == sd.to_bits(), "{rows}x{cols}: token {c} block {k} digit {d}'s scale {} on the card, {sd} by slice", got_d[t * nblk + k]);
+                }
+            }
+            let bad = got_y.iter().zip(&want).position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(bad.is_none(), "{rows}x{cols}: y[{}] = {} on the card, {} by slice8::gemm", bad.unwrap_or(0), got_y[bad.unwrap_or(0)], want[bad.unwrap_or(0)]);
+            assert!(want.iter().any(|&v| v != 0.0), "{rows}x{cols}: the reference wrote nothing");
+        }
     }
 
     #[test]
@@ -9905,6 +10097,139 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
         }
     }
 
+    /// BS-05: STRICT's prefill attention on the tensor cores (attn_mma_hh, Q and P as two f16 halves,
+    /// `dhalf::split`) is f32-faithful. Against an f64 attention over the same f16 K and V, its worst
+    /// output error, as a share of the output's sum of |p v| terms, is at most DH_MARGIN times
+    /// attn_flash_h's, the f32 kernel STRICT runs today. DH_MARGIN is 4: two halves carry 22 bits
+    /// against f32's 24. The 30B's heads, a short prompt, a chunk after 4k cached positions, and one
+    /// after 16k, where the tile-to-tile chain is longest.
+    #[test]
+    fn strict_tensor_core_attention_errs_no_more_than_four_times_the_f32_kernel_against_f64() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        const DH_MARGIN: f64 = 4.0;
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over f16 to f32 here");
+        }
+        let flash = flash_module(&ctx).load_function("attn_flash_h").unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let mma_m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let dh = mma_m.load_function("attn_mma_hh").unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let hd = 128usize;
+        for (n, &(nh, nkv, p0, b)) in [(32usize, 4usize, 0usize, 300usize), (32, 4, 4097, 77), (32, 4, 16_383, 32)].iter().enumerate() {
+            let (q, kc, vc) = flash_inputs(0xb505_0000_0000_0001 + n as u64, nh, nkv, p0, b);
+            let kh: Vec<half::f16> = kc.iter().map(|&v| half::f16::from_f32(v)).collect();
+            let vh: Vec<half::f16> = vc.iter().map(|&v| half::f16::from_f32(v)).collect();
+            let run = |f: &cudarc::driver::CudaFunction, threads: u32| -> Vec<f32> {
+                let qs = stream.clone_htod(&q).unwrap();
+                let k16 = stream.clone_htod(&kh.iter().map(|h| h.to_bits()).collect::<Vec<u16>>()).unwrap();
+                let v16 = stream.clone_htod(&vh.iter().map(|h| h.to_bits()).collect::<Vec<u16>>()).unwrap();
+                let pos = stream.clone_htod(&[p0 as i32]).unwrap();
+                let mut att = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+                let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, (b * nh / nkv).div_ceil(64) as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                let mut l = stream.launch_builder(f);
+                l.arg(&mut att).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
+                // SAFETY: q and att hold b*nh*hd floats; the caches (p0 + b)*nkv*hd halves; hd == 128.
+                unsafe { l.launch(cfg) }.unwrap();
+                stream.clone_dtoh(&att).unwrap()
+            };
+            let (f32_att, dh_att) = (run(&flash, 256), run(&dh, 128));
+            // The f64 attention over the same halves: each row at position p0 + row sees 0..=p0 + row.
+            let (g, kvd, scale) = (nh / nkv, nkv * hd, 1.0 / (hd as f64).sqrt());
+            let (mut worst_f32, mut worst_dh, mut at) = (0f64, 0f64, (0, 0));
+            for row in 0..b {
+                for h in 0..nh {
+                    let kvh = h / g;
+                    let qv = &q[(row * nh + h) * hd..][..hd];
+                    let n_pos = p0 + row + 1;
+                    let s: Vec<f64> = (0..n_pos).map(|t| (0..hd).map(|d| qv[d] as f64 * kh[t * kvd + kvh * hd + d].to_f64()).sum::<f64>() * scale).collect();
+                    let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                    let p: Vec<f64> = s.iter().map(|&x| (x - m).exp()).collect();
+                    let l: f64 = p.iter().sum();
+                    for d in 0..hd {
+                        let (mut o, mut mag) = (0f64, 0f64);
+                        for t in 0..n_pos {
+                            let v = vh[t * kvd + kvh * hd + d].to_f64();
+                            o += p[t] * v;
+                            mag += (p[t] * v).abs();
+                        }
+                        let (o, mag) = (o / l, mag / l);
+                        let i = (row * nh + h) * hd + d;
+                        worst_f32 = worst_f32.max((f32_att[i] as f64 - o).abs() / mag);
+                        let e = (dh_att[i] as f64 - o).abs() / mag;
+                        if e > worst_dh {
+                            worst_dh = e;
+                            at = (row, h);
+                        }
+                    }
+                }
+            }
+            println!("p0 {p0} b {b}: worst error as a share of sum |p v|: attn_flash_h {worst_f32:.3e}, attn_mma_hh {worst_dh:.3e} ({:.2}x)", worst_dh / worst_f32);
+            assert!(worst_f32 > 0.0 && worst_dh <= DH_MARGIN * worst_f32,
+                    "p0 {p0} b {b}: attn_mma_hh errs {worst_dh:.3e} (row {} head {}), past {DH_MARGIN} x attn_flash_h's {worst_f32:.3e}", at.0, at.1);
+        }
+    }
+
+    /// BS-05's falsifier: one 1024-row chunk of the 30B's prompt attending after 16k, 65k and 121,700
+    /// cached positions, on attn_flash_h (STRICT today), attn_mma_hh (BS-05) and attn_mma_h (plain
+    /// f16, the tensor cores' ceiling), in ms and TFLOP/s (4 * 128 flops a head a key).
+    /// just remote quiet gpu-test dhalf_attention_bench
+    #[test]
+    #[ignore]
+    fn dhalf_attention_bench() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let flash = flash_module(&ctx).load_function("attn_flash_h").unwrap();
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let mma_m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let (hh, h) = (mma_m.load_function("attn_mma_hh").unwrap(), mma_m.load_function("attn_mma_h").unwrap());
+        for (name, f) in [("attn_mma_hh", &hh), ("attn_mma_h", &h)] {
+            println!("dhalf_bench {name}: {} registers, {} B spilled a thread", f.num_regs().unwrap(), f.local_size_bytes().unwrap());
+        }
+        let stream = ctx.new_stream().unwrap();
+        let (nh, nkv, hd, b) = (32usize, 4usize, 128usize, 1024usize);
+        for p0 in [16_384usize, 64_512, 120_676] {
+            let (q, kc, vc) = flash_inputs(11, nh, nkv, p0, b);
+            let bits = |c: &[f32]| -> Vec<u16> { c.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect() };
+            let qs = stream.clone_htod(&q).unwrap();
+            let k16 = stream.clone_htod(&bits(&kc)).unwrap();
+            let v16 = stream.clone_htod(&bits(&vc)).unwrap();
+            drop((kc, vc));
+            let pos = stream.clone_htod(&[p0 as i32]).unwrap();
+            let mut att = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+            let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
+            let flops = 4.0 * hd as f64 * nh as f64 * (0..b).map(|i| (p0 + i + 1) as f64).sum::<f64>();
+            let mut line = format!("dhalf_bench p0 {p0} b {b}:");
+            let mut first = 0f64;
+            for (name, f, threads) in [("attn_flash_h", &flash, 256u32), ("attn_mma_hh", &hh, 128), ("attn_mma_h", &h, 128)] {
+                let cfg = LaunchConfig { grid_dim: (nkv as u32, (b * nh / nkv).div_ceil(64) as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                let go = |att: &mut cudarc::driver::CudaSlice<f32>| {
+                    let mut l = stream.launch_builder(f);
+                    l.arg(att).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
+                    // SAFETY: q and att hold b*nh*hd floats; the caches (p0 + b)*nkv*hd halves; hd == 128.
+                    unsafe { l.launch(cfg) }.unwrap();
+                };
+                go(&mut att);
+                stream.synchronize().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..3 {
+                    go(&mut att);
+                }
+                stream.synchronize().unwrap();
+                let secs = t.elapsed().as_secs_f64() / 3.0;
+                if first == 0.0 {
+                    first = secs;
+                }
+                line += &format!(" {name} {:.1} ms {:.1} TFLOP/s ({:.2}x)", secs * 1e3, flops / secs / 1e12, first / secs);
+            }
+            println!("{line}");
+        }
+    }
+
     /// How long one 1024-row chunk of the 30B attends after 15k and 64k cached positions, main's
     /// kernel against this one.  just remote quiet gpu-test flash_bench
     #[test]
@@ -10225,6 +10550,77 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
                 println!("decode_attn_bench n {n} {who}: partial {:.3} ms ({:.0} GB/s) · combine {:.3} ms · both {:.3} ms · 48 layers {:.1} ms",
                          tp * 1e3, bytes / tp / 1e9, tc * 1e3, both * 1e3, both * 48e3);
             }
+        }
+    }
+
+    /// BS-12's first step (INV-25): what a STRICT verify of k rows costs in attention on one layer of
+    /// the 30B at 121,716 positions, against one decode step. A verify attends in attn_rows_h, one
+    /// block per (KV head, run of 64, group of ROWS_QN = 16 query vectors); the 30B's 8 heads a KV
+    /// head make a group 2 rows, so the cache is read ceil(k / 2) times. Prints ms and the bytes
+    /// each launch would read at once a group. Falsifier: k = 4 over 1.6x the decode step.
+    /// just remote quiet gpu-test verify_attn_bench
+    #[test]
+    #[ignore]
+    fn verify_attn_bench() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let f = |s: &str| module.load_function(s).unwrap();
+        let (partial, rows, combine) = (f("attn_partial_h"), f("attn_rows_h"), f("attn_combine"));
+        let stream = ctx.new_stream().unwrap();
+        let time = |reps: usize, f: &dyn Fn()| -> f64 {
+            f();
+            stream.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t.elapsed().as_secs_f64() / reps as f64
+        };
+        let (nh, nkv, hd, n) = (32usize, 4usize, 128usize, 121_716usize);
+        let kv_bytes = (2 * n * nkv * hd * 2) as f64;
+        // One decode step at position n - 1, as STRICT decodes.
+        let (q, kc, vc) = flash_inputs(7, nh, nkv, n - 1, 1);
+        let d = decode_in(&stream, &q, &kc, &vc, n, true);
+        let dpart = stream.alloc_zeros::<f32>(nh * super::att_runs(n) * 130).unwrap();
+        let datt = stream.alloc_zeros::<f32>(nh * hd).unwrap();
+        let step = time(10, &|| { decode_partial(&stream, &partial, &d, &dpart); decode_combine(&stream, &combine, &d, &dpart, &datt); });
+        println!("verify_attn_bench n {n}: decode step {:.3} ms ({:.0} GB/s of the {:.0} MB cache)", step * 1e3, kv_bytes / step / 1e9, kv_bytes / 1e6);
+        drop(d);
+        for k in [1usize, 2, 4, 8] {
+            // A verify of k rows ending at position n - 1: rows at p0 .. p0 + k, p0 = n - k.
+            let p0 = n - k;
+            let (q, kc, vc) = flash_inputs(7, nh, nkv, p0, k);
+            let bits = |c: &[f32]| -> Vec<u16> { c.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect() };
+            let qs = stream.clone_htod(&q).unwrap();
+            let k16 = stream.clone_htod(&bits(&kc)).unwrap();
+            let v16 = stream.clone_htod(&bits(&vc)).unwrap();
+            drop((kc, vc));
+            let pos = stream.clone_htod(&[p0 as i32]).unwrap();
+            let runs = super::att_runs(n);
+            let part = stream.alloc_zeros::<f32>(k * nh * runs * 130).unwrap();
+            let att = stream.alloc_zeros::<f32>(k * nh * hd).unwrap();
+            let (nhi, nkvi, hdi, runsi, scale) = (nh as i32, nkv as i32, hd as i32, runs as i32, 1.0f32 / (hd as f32).sqrt());
+            let (z0, nb, r, pz) = (0i32, k as i32, super::ATT_RUN_LONG as i32, 0i32);
+            let groups = (k * nh / nkv).div_ceil(super::ROWS_QN) as u32;
+            let ys = n.div_ceil(super::ATT_RUN_LONG) as u32;
+            let go = || {
+                let mut l = stream.launch_builder(&rows);
+                l.arg(&part).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&hdi).arg(&pos).arg(&scale).arg(&runsi);
+                l.arg(&z0).arg(&nb).arg(&r).arg(&pz);
+                // SAFETY: the caches hold n positions; part k*nh*runs runs of hd + 2 and ys <= runs;
+                // q k*nh*hd floats; hd == 128.
+                unsafe { l.launch(LaunchConfig { grid_dim: (nkv as u32, ys, groups), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                let mut l = stream.launch_builder(&combine);
+                l.arg(&att).arg(&part).arg(&hdi).arg(&runsi).arg(&pos).arg(&0i32);
+                // SAFETY: part holds k*nh*runs runs, each up to its row's position written; att k*nh*hd.
+                unsafe { l.launch(LaunchConfig { grid_dim: (nh as u32, k as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            };
+            let t = time(10, &go);
+            println!("verify_attn_bench n {n} k {k}: {:.3} ms = {:.2}x the decode step, {:.3} ms a row; {groups} groups, the cache read {groups} times",
+                     t * 1e3, t / step, t * 1e3 / k as f64);
         }
     }
 
@@ -10903,6 +11299,89 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         }
         for (k, (w, want)) in sent.iter().enumerate() {
             assert!(stream.clone_dtoh(w).unwrap() == *want, "copy {k} reached the card changed");
+        }
+    }
+
+    /// BS-06's falsifier, timed: STRICT's f32 GEMM (q8_0_gemm) against the sliced product
+    /// (slice8_quant, q8_mma_gemm over four planes a token, slice8_sum) at the 30B's prompt matrices,
+    /// over $SLICE_B tokens (default 64,512,1008).  cargo test -p lemur --release --lib sliced_gemm_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn sliced_gemm_bench() {
+        use crate::slice8::SLICES;
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_alone();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let mma_m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap();
+        let f32_m = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let (gemm, quant, mma, sum) = (f32_m.load_function("q8_0_gemm").unwrap(), mma_m.load_function("slice8_quant").unwrap(), mma_m.load_function("q8_mma_gemm").unwrap(), mma_m.load_function("slice8_sum").unwrap());
+        let stream = ctx.new_stream().unwrap();
+        let bs: Vec<usize> = std::env::var("SLICE_B").unwrap_or("64,512,1008".into()).split(',').map(|v| v.parse().unwrap()).collect();
+        let mut seed = 0x0b50_6be7_c400_0001u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // q, k (and v), o; an expert's gate (and up), down.
+        let shapes = [("q", 4096usize, 2048usize), ("k", 512, 2048), ("o", 2048, 4096), ("gate", 768, 2048), ("down", 2048, 768)];
+        for &b in &bs {
+            let (mut tf, mut ts) = (0.0f64, 0.0f64);
+            for &(name, rows, cols) in &shapes {
+                let nblk = cols / 32;
+                let mut raw = Vec::with_capacity(rows * nblk * 34);
+                for _ in 0..rows * nblk {
+                    raw.extend(half::f16::from_f32(((rnd() % 1000) as f32 + 1.0) * 1e-5).to_le_bytes());
+                    raw.extend((0..32).map(|_| (rnd() % 255) as u8));
+                }
+                let x: Vec<f32> = (0..b * cols).map(|_| (rnd() % 20001) as f32 / 1000.0 - 10.0).collect();
+                let (w, xs) = (stream.clone_htod(&split_q8_0(&raw, cols)).unwrap(), stream.clone_htod(&x).unwrap());
+                let mut y = stream.alloc_zeros::<f32>(b * rows).unwrap();
+                let mut xq = stream.alloc_zeros::<u8>(SLICES * b * cols).unwrap();
+                let mut xd = stream.alloc_zeros::<f32>(SLICES * b * nblk).unwrap();
+                let mut y4 = stream.alloc_zeros::<f32>(SLICES * b * rows).unwrap();
+                let (ri, ci, bi, b4, n) = (rows as i32, cols as i32, b as i32, (SLICES * b) as i32, (b * rows) as i32);
+                let time = |go: &mut dyn FnMut()| -> f64 {
+                    go();
+                    stream.synchronize().unwrap();
+                    let t = std::time::Instant::now();
+                    for _ in 0..30 {
+                        go();
+                    }
+                    stream.synchronize().unwrap();
+                    t.elapsed().as_secs_f64() / 30.0
+                };
+                let f = time(&mut || {
+                    let cfg = LaunchConfig { grid_dim: ((rows as u32).div_ceil(64), (b as u32).div_ceil(64), 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    let mut l = stream.launch_builder(&gemm);
+                    l.arg(&w).arg(&xs).arg(&mut y).arg(&ri).arg(&ci).arg(&bi);
+                    // SAFETY: w holds rows*cols/32 Q8_0 blocks; xs b*cols floats; y b*rows.
+                    unsafe { l.launch(cfg) }.unwrap();
+                });
+                let s = time(&mut || {
+                    let cfg = LaunchConfig { grid_dim: (((b * nblk) as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    let mut l = stream.launch_builder(&quant);
+                    l.arg(&xs).arg(&mut xq).arg(&mut xd).arg(&bi).arg(&ci);
+                    // SAFETY: xs b*cols floats; xq SLICES*b*cols bytes; xd SLICES*b*nblk floats.
+                    unsafe { l.launch(cfg) }.unwrap();
+                    let cfg = LaunchConfig { grid_dim: super::mma_grid((rows as u32).div_ceil(64), SLICES * b), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    let mut l = stream.launch_builder(&mma);
+                    l.arg(&w).arg(&xq).arg(&xd).arg(&mut y4).arg(&ri).arg(&ci).arg(&b4);
+                    // SAFETY: w as above; xq, xd SLICES*b tokens; y4 SLICES*b*rows floats.
+                    unsafe { l.launch(cfg) }.unwrap();
+                    let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                    let mut l = stream.launch_builder(&sum);
+                    l.arg(&y4).arg(&mut y).arg(&n);
+                    // SAFETY: y4 SLICES*n floats; y n floats.
+                    unsafe { l.launch(cfg) }.unwrap();
+                });
+                tf += f;
+                ts += s;
+                println!("b {b} {name} {rows}x{cols}: f32 {:.1} us, sliced {:.1} us, {:.2}x", f * 1e6, s * 1e6, f / s);
+            }
+            println!("b {b} all five: f32 {:.1} us, sliced {:.1} us, {:.2}x", tf * 1e6, ts * 1e6, tf / ts);
         }
     }
 

@@ -120,7 +120,7 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 
 `--warp-speed` trades exact wording for speed. Levels run from 1 to 10. Each level is the one below plus a few more shortcuts.
 
-**Levels 1 to 6 ship.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. Drafting is off by default, so a plain run decodes one token at a time again; `--speculate` (prompt lookup) or `--draft-model` drafts, and the large model verifies every draft, so the text is the same.
+**Levels 1 to 6 ship.** Level 1 rounds the numbers flowing through the model to 8 bits, so the card can use its fastest multiplier. Level 2 does the same for the CPU's matrix rows. On Qwen3-30B-A3B on a card, levels 2 and 3 run level 1's arithmetic: the experts the CPU runs beside the card while it reads the prompt take level 1's int8 blocks at every level, and lemur reports level 1. Level 2's first token comes 2.23 s after ready on a 240-token prompt and 2.61 s on a 1,064-token one, against 7.99 and 10.78 s before this release, and its text matches level 1's on both. Drafting is off by default, so a plain run decodes one token at a time again; `--speculate` (prompt lookup) or `--draft-model` drafts, and the large model verifies every draft, so the text is the same.
 
 - At level 1, on Qwen3-0.6B it reads prompts 1.07× and 1.09× faster, fastest of every runtime raced. It changed the text on 7 of 29 test prompts.
 - On Qwen3-30B-A3B it reached the first token 1.24× sooner on a 1,064-token prompt. Three answers came out byte for byte the same.

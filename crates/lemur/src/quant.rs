@@ -944,12 +944,12 @@ pub fn dequant(dtype: DType, row: &[u8], out: &mut [f32]) {
 }
 
 /// The matmul an expert the CPU runs takes at --warp's CPU level `level`: 0 (STRICT) the card's
-/// order; 1 `matmul_q8_warp`; 2 and up `matmul_rowtok`. Each level falls back to the one below where
-/// the CPU lacks its instructions, and level 0 is always there.
+/// order; 1 and up `matmul_q8_warp`, falling back to the card's order where the CPU lacks its
+/// instructions. Not `matmul_rowtok` at any level: it re-rounds the whole expert (`RowQ8x8::of`) on
+/// every call, about 1.8 ms a 768 x 2048 gate on the server's pool whatever the rows, where level 1's
+/// takes 0.05-0.28 ms, and it held level 2's first token on the 30B at 7.92 s for 240 prompt tokens
+/// against 2.23 s with these experts in the card's order (runs/gearbox/DECISIONS.md).
 pub fn matmul_expert(level: u8, w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) {
-    if level >= 2 && matmul_rowtok(w, rows, cols, x, n, y).is_some() {
-        return;
-    }
     if level >= 1 && matmul_q8_warp(w, rows, cols, x, n, y).is_some() {
         return;
     }
@@ -962,7 +962,9 @@ pub fn matmul_expert(level: u8, w: &[u8], rows: usize, cols: usize, x: &[f32], n
 /// turned into f32 once and scaled by the two scales: G10's tile, the weights rounded once a call as
 /// they stream past. Rows past the last whole eight take the same arithmetic one at a time, so every
 /// output has the same bits whichever group holds its row. NOT the file's numbers, so only --warp
-/// level 2 may call it. `None` where the CPU has no AVX-VNNI or `cols` is not a multiple of 32.
+/// level 2 may call it, and since `matmul_expert` left it nothing does: it is kept for G10's price
+/// and for a pack-once tile that would not repack a call. `None` where the CPU has no AVX-VNNI or
+/// `cols` is not a multiple of 32.
 pub fn matmul_rowtok(w: &[u8], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32]) -> Option<()> {
     use rayon::prelude::*;
     if !Packed8::available() || cols % 32 != 0 {
@@ -1435,7 +1437,7 @@ mod tests {
         }
     }
 
-    /// G04: `matmul_rowtok`, the CPU experts' level-2 matmul, is for every row and column the row's
+    /// G04: `matmul_rowtok`, once the CPU experts' level-2 matmul, is for every row and column the row's
     /// exact integer dot with the column, scaled once by the row's scale times the column's: the
     /// same reference as the tile's, bit for bit, including rows past the last whole eight and a
     /// column count that is not a multiple of eight, laid out as `matmul_card_order`'s y.
@@ -1460,11 +1462,11 @@ mod tests {
         assert_eq!(matmul_rowtok(&w[..cols / 32 * 34], 1, cols - 16, &x, 1, &mut y), None, "a width off 32 is refused");
     }
 
-    /// G04's gear: `matmul_expert` at level 0 is the card's order, at level 1 `matmul_q8_warp`, and
-    /// from level 2 `matmul_rowtok`, bit for bit each, so a CPU expert takes the int8 rows only when
-    /// --warp-speed asks for level 2.
+    /// `matmul_expert` at level 0 is the card's order, and from level 1 `matmul_q8_warp` at every
+    /// level, bit for bit each: level 2's rows (`matmul_rowtok`) re-round the whole expert on every
+    /// call, so no level sends an expert to them, though the case tells them from level 1's.
     #[test]
-    fn matmul_expert_takes_the_card_order_then_q8_then_the_row_tile_by_level() {
+    fn matmul_expert_takes_the_card_order_then_q8_at_every_level() {
         let (rows, cols, n) = (16usize, 256usize, 3usize);
         let (w, x) = card_order_case(rows, cols, n, 0xa54f_f53a_5f1d_36f1);
         let run = |f: &dyn Fn(&mut [f32])| {
@@ -1480,12 +1482,14 @@ mod tests {
             assert_eq!(run(&|y| matmul_expert(1, &w, rows, cols, &x, n, y)), q8, "level 1");
         }
         if !Packed8::available() {
-            return println!("SKIPPED level 2: no AVX-VNNI");
+            return println!("SKIPPED levels 2 and up: no AVX-VNNI");
         }
+        let one = run(&|y| matmul_expert(1, &w, rows, cols, &x, n, y));
         let rt = run(&|y| matmul_rowtok(&w, rows, cols, &x, n, y).unwrap());
-        assert_ne!(rt, run(&|y| matmul_expert(1, &w, rows, cols, &x, n, y)), "the case tells the row tile from level 1");
-        assert_eq!(run(&|y| matmul_expert(2, &w, rows, cols, &x, n, y)), rt, "level 2");
-        assert_eq!(run(&|y| matmul_expert(3, &w, rows, cols, &x, n, y)), rt, "level 3 keeps level 2's");
+        assert_ne!(rt, one, "the case tells the row tile from level 1");
+        for level in 2..=10 {
+            assert_eq!(run(&|y| matmul_expert(level, &w, rows, cols, &x, n, y)), one, "level {level} takes level 1's");
+        }
     }
 
     /// G10's falsifier (docs/WARP_GEARBOX.md §6): the int32-over-K tile against today's prompt tile

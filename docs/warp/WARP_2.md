@@ -1,5 +1,7 @@
 # WARP level 2 (`int8-cpu`) — fails its sense rail at this build; it is not offered as a working level
 
+On this model, level 2 runs level 1's arithmetic. From lemur `4bc2834`, the experts the processor runs beside the card while it reads the prompt take level 1's int8 blocks at every level, and lemur prints `warp_level=1` when asked for level 2. The examples below were captured at `ea8b244`, before that change; a re-capture follows.
+
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `8a49baa47ded…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 
 **10 of 25 prompts so far: tiny and short. Medium, long and very long are still to come.** This page is rebuilt as each tier lands.
@@ -50,7 +52,7 @@ zero degenerate outputs. [gearbox · level 2][level]
 
 ![WARP level 2 against STRICT and the rivals](WARP_2-speed.svg)
 
-The late first token comes from level 2's arithmetic in the experts the processor runs beside the card during the prompt. Measured at level 2, medians of 3: with only that switched off, the first token returns to STRICT's, 2.23 s at 240 tokens and 2.73 s at 1,064, while decode reads 39.3 against 37.5 tok/s at 240 and 32.5 against 33.2 at 1,064. From level 5 on no prompt expert runs on the processor, and the first token is faster than STRICT's. A fix is queued.
+These bars come from one timing hold on lemur `4bc2834` (built as `a11def8`), not the build the examples were captured with: STRICT and level 2 alternating, three quiet rounds, medians of 3, on the examples' sidecar. Level 2's first token is 2.233 s after ready at 240 prompt tokens and 2.610 s at 1,064, where the same base without the change took 7.991 and 10.781 s; level 1's, in the same hold, is 2.203 and 2.584 s. In that hold, level 2's text hashes to level 1's at both lengths.
 
 ## Sense rail
 
