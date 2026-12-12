@@ -49,7 +49,7 @@ Those rows are the work list. [bench](docs/bench.md) has every run behind every 
 
 - **Runs models bigger than your card.** Layers, the output head and the hottest experts go in VRAM. The rest stays in RAM, or on the SSD. You choose, or lemur measures and chooses.
 - **STRICT by default.** Every optimisation in the default mode leaves the text identical. Not close. Identical.
-- **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 to 10 run with the two gears that make some answers loop held off unless you ask for them. More speed, slightly different wording, and a rail that checks each level before it ships.
+- **WARP_SPEED when you want it.** One opt-in switch, ten levels: levels 1 to 6 ship, and 7 to 10 run with the two gears that make some answers loop held off unless you ask for them. More speed, slightly different wording, and a rail that checks each level before it ships. [What each level does to an answer](docs/warp/README.md) shows the wording change prompt by prompt and token by token on the 30B, against STRICT.
 - **It shows its working.** `--trace` reports speed, VRAM, RAM residency and SSD reads, taken from the driver and the kernel rather than from lemur's own bookkeeping.
 - **It tunes itself.** `lemur tune` times real placements on your machine and keeps the best.
 - **It scores text.** `lemur score` gives the log-probability of any text, token by token, and how far the model's first choice leads its second at each position.
@@ -228,7 +228,7 @@ In lemur's own test, that refusal took 0.16 s, before anything loaded, and the l
 
 ## Go deeper
 
-[placement](docs/placement.md) · [trace](docs/trace.md) · [tune](docs/tune.md) · [bench](docs/bench.md) · [models](docs/models.md) · [status](docs/status.md) · [part B](docs/WARP_PART_B.md)
+[placement](docs/placement.md) · [trace](docs/trace.md) · [tune](docs/tune.md) · [bench](docs/bench.md) · [models](docs/models.md) · [status](docs/status.md) · [part B](docs/WARP_PART_B.md) · [warp examples](docs/warp/README.md)
 
 ## Acknowledgements
 

@@ -1,0 +1,17 @@
+# What each warp level does to an answer
+
+One page per WARP_SPEED level for Qwen3-30B-A3B on an RTX 3090: how far each level's answers move from STRICT, prompt by prompt and token by token, beside what the level buys in speed. WARP_SPEED is opt-in and in beta; STRICT is lemur's default.
+
+| level | sense rail | prompts in | top-1 agreement | identical to STRICT | page |
+|---|---|---|---|---|---|
+| 1 `int8` | fails its sense rail at build `25c758d` | 10 of 25: tiny, short | 99.4% | 6 of 10 | [WARP_1](WARP_1.md) |
+
+## Sources and licences
+
+Every prompt is named in its example, with its source and licence. The prompts are unmodified; the answers are lemur's own.
+
+- Wikipedia, via SQuAD v2, CC BY-SA 4.0; article &quot;Southern_California&quot;; rajpurkar/squad_v2@3ffb306f725f7d2ce8394bc1873b24868140c412 · **CC BY-SA 4.0**
+- written for this page · **CC0**
+- lemur public repo, github.com/agentic-underground/lemur@2a8cb088ea40ead926672bc3228f425d8f0c2afd, qwen3.rs · **MIT OR Apache-2.0** · [crates/lemur/src/qwen3.rs at `2a8cb088ea40`](https://github.com/agentic-underground/lemur/blob/2a8cb088ea40ead926672bc3228f425d8f0c2afd/crates/lemur/src/qwen3.rs)
+
+Pages carrying a Wikipedia prompt are, for those examples, under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
