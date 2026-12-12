@@ -4,8 +4,8 @@
     python3 bench/scoreboard_svg.py <scoreboard.svg> <README.md>
 
 writes the scoreboard and replaces its image's alt text in the README, so the picture and its
-description come from the same numbers. Every
-number is a median from docs/bench.md; change it there and here.
+description come from the same numbers. Every number is from docs/bench.md, a median unless its
+row says one run; change it there and here.
 
 A lemur bar is STRICT, lemur's default, unless it is named WARP: a WARP bar is an opt-in level in
 beta, drawn beside STRICT and never instead of it. Each row's verdict compares STRICT with the
@@ -18,32 +18,37 @@ from pathlib import Path
 CARD = "RTX 3090"
 CPU = "Core i9-13900F, CPU only"
 
+# The 30B's fastest timed warp level fails the sense rail; its bar says so wherever it is drawn.
+L9 = "WARP L9 (beta, opt-in) · fails sense rail"
+
 # One row: (title, lemur commit line, higher_is_better, [(runtime, value, label)]).
 # runtime is lemur, warp, llama, vllm or ov. label is drawn after the number; "" for none.
 DECODE = [
-    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur 6eaf6ea", True,
-     [("lemur", 591.4, "STRICT (default)"), ("warp", 603.8, "WARP L1 (beta, opt-in)"),
+    (f"Qwen3-0.6B · {CARD} · after a 528-token prompt", "lemur 0afac1b · WARP L1 at 6eaf6ea", True,
+     [("lemur", 592.0, "STRICT (default)"), ("warp", 603.8, "WARP L1 (beta, opt-in)"),
       ("llama", 427.4, ""), ("vllm", 386.6, "")]),
     (f"Qwen3-0.6B · {CPU} · after 264 tokens", "lemur f62fa45", True,
      [("lemur", 71.2, "STRICT (default)"), ("warp", 67.6, "WARP L1 (beta, opt-in)"),
       ("llama", 63.0, ""), ("ov", 70.1, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 240 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
-     [("lemur", 43.4, "STRICT (default)"), ("warp", 153.2, "WARP L9 (beta, opt-in)"), ("llama", 29.8, "")]),
+     [("lemur", 43.4, "STRICT (default)"), ("warp", 153.2, L9), ("llama", 29.8, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 1,008 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
-     [("lemur", 34.2, "STRICT (default)"), ("warp", 132.7, "WARP L9 (beta, opt-in)"), ("llama", 29.6, "")]),
+     [("lemur", 34.2, "STRICT (default)"), ("warp", 132.7, L9), ("llama", 29.6, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 3,840 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
-     [("lemur", 31.9, "STRICT (default)"), ("warp", 123.3, "WARP L9 (beta, opt-in)"), ("llama", 29.4, "")]),
+     [("lemur", 31.9, "STRICT (default)"), ("warp", 123.3, L9), ("llama", 29.4, "")]),
+    (f"Qwen3-30B-A3B · {CARD} · after 121,700 tokens", "lemur a9fb321 · one run, about 10 GB of experts fitted beside the cache", True,
+     [("lemur", 10.3, "STRICT (default)"), ("warp", 10.2, "WARP L1 (beta, opt-in)"), ("llama", 19.5, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 1,008 tokens", "lemur d74cdae · own placement (--fit), 23 GB on the card", True,
      [("lemur", 76.5, "STRICT (default)"), ("llama", 29.5, "")]),
     ("Qwen3-30B-A3B (31 GB) · RTX 3060 12 GB", "lemur 3e9d9f6", True,
      [("lemur", 50.9, "STRICT (default)"), ("llama", 26.7, "")]),
 ]
 PROMPT = [
-    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 6eaf6ea", True,
-     [("lemur", 40659, "STRICT (default)"), ("warp", 47009, "WARP L1 (beta, opt-in)"), ("llama", 20264, ""),
+    (f"Qwen3-0.6B · {CARD} · 264-token prompt", "lemur 0afac1b · WARP L1 at 6eaf6ea", True,
+     [("lemur", 40534, "STRICT (default)"), ("warp", 47009, "WARP L1 (beta, opt-in)"), ("llama", 20264, ""),
       ("vllm", 32825, "")]),
-    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 6eaf6ea", True,
-     [("lemur", 48503, "STRICT (default)"), ("warp", 60998, "WARP L1 (beta, opt-in)"), ("llama", 23925, ""),
+    (f"Qwen3-0.6B · {CARD} · 528-token prompt", "lemur 0afac1b · WARP L1 at 6eaf6ea", True,
+     [("lemur", 48650, "STRICT (default)"), ("warp", 60998, "WARP L1 (beta, opt-in)"), ("llama", 23925, ""),
       ("vllm", 51231, "")]),
     (f"Qwen3-0.6B · {CPU} · 264 tokens", "lemur 2dde7b5", True,
      [("lemur", 1811, ""), ("llama", 851, ""), ("ov", 1517, "")]),
@@ -57,10 +62,19 @@ FIRST = [
     ("from a ready model · 1,008-token prompt", "lemur d74cdae", False, [("lemur", 4.34, ""), ("llama", 2.96, "")]),
     ("from a ready model · 3,840-token prompt", "lemur d74cdae", False, [("lemur", 7.69, ""), ("llama", 8.01, "")]),
 ]
+# lemur's long-document times are its first token plus 15 tokens at its decode rate; llama.cpp's is
+# its own timing of the whole 16-token answer. One run each.
+LONG = [
+    ("65,486-token document", "lemur a9fb321 · one run each · lemur: first token + 15 at its decode rate", False,
+     [("lemur", 168.2, "STRICT (default)"), ("warp", 53.6, "WARP L1 (beta, opt-in)"), ("llama", 130.8, "")]),
+    ("121,700-token document", "lemur a9fb321 · one run each · lemur: first token + 15 at its decode rate", False,
+     [("lemur", 504.1, "STRICT (default)"), ("warp", 137.1, "WARP L1 (beta, opt-in)"), ("llama", 271.2, "")]),
+]
 SECTIONS = [
     ("Writing the answer — tokens per second, higher is better", DECODE, "tps"),
     ("Reading the prompt — tokens per second, higher is better", PROMPT, "int"),
     (f"Qwen3-30B-A3B · {CARD} · seconds to the first token, lower is better", FIRST, "s"),
+    (f"Long documents · Qwen3-30B-A3B · {CARD} · seconds until 16 tokens are done, lower is better", LONG, "s1"),
 ]
 NAME = {"lemur": "lemur", "warp": "lemur WARP", "llama": "llama.cpp", "vllm": "vLLM", "ov": "OpenVINO GenAI"}
 LEGEND = [("r-lemur", "lemur STRICT (default)"), ("r-warp", "lemur WARP (beta, opt-in)"), ("r-llama", "llama.cpp"),
@@ -82,6 +96,8 @@ X0, BX, BW, RX = 0.0, 400.0, 360.0, 1100.0
 def num(v, kind):
     if kind == "s":
         return f"{v:.2f} s"
+    if kind == "s1":
+        return f"{v:.1f} s"
     if kind == "int":
         return f"{v:,.0f}"
     return f"{v:.1f}"
@@ -111,7 +127,7 @@ def t(x, y, s, cls, anchor="start"):
 
 
 def draw():
-    out = [t(X0, 22, "lemur against the field — every figure a committed median", "tt"),
+    out = [t(X0, 22, "lemur against the field — every figure from a committed benchmark", "tt"),
            t(X0, 44, "Same model at 8 bits, greedy decoding. Bars are scaled within each benchmark. STRICT is lemur's "
                      "default; a WARP bar is an opt-in level in beta. The commit beside each row is the lemur build; "
                      "docs/bench.md has every run.", "tm")]
@@ -163,10 +179,17 @@ def alt():
     for title, _, higher, bars in FIRST:
         v, ahead, _ = verdict(bars, higher)
         f.append(f"{title}: {v.replace('lemur ', 'lemur is ', 1) if ahead else v}")
-    return ("lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmark medians. STRICT is lemur's "
+    g = []
+    for title, _, higher, bars in LONG:
+        parts = [f"{'lemur' if k in ('lemur', 'warp') else NAME[k]}{' ' + label if label else ''} {num(v, 's1')}"
+                 for k, v, label in bars]
+        v, ahead, _ = verdict(bars, higher)
+        g.append(f"{title}: " + ", ".join(parts) + f" ({v.replace('lemur ', 'lemur STRICT ', 1)})")
+    return ("lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmarks. STRICT is lemur's "
             "default; a WARP bar is an opt-in level in beta. Writing the answer, tokens per second: "
             + "; ".join(d) + ". Reading the prompt: " + "; ".join(p) + ". Seconds to the 30B's first token: "
-            + "; ".join(f) + ".")
+            + "; ".join(f) + ". Long documents on the 30B, seconds until 16 tokens are done, one run each: "
+            + "; ".join(g) + ".")
 
 
 def main():
