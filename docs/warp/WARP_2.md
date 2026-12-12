@@ -1,4 +1,4 @@
-# WARP level 2 (`int8-cpu`) — passes its sense rail at build `0afac1b`
+# WARP level 2 (`int8-cpu`) — fails its sense rail at this build; it is not offered as a working level
 
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `8a49baa47ded…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 
@@ -54,13 +54,11 @@ The late first token comes from level 2's arithmetic in the experts the processo
 
 ## Sense rail
 
-`AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.00%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`
+`AGREE 99.25% (teacher-forced) · PPL -1.041% ± 0.211% SE over 17841 tokens, judged at 1.645 SE: -0.695% (bar +1.00%) · EXACT 40 of 40 (lost 0; STRICT right on 40) · needles 10 of 10 · DEGENERATE 1 of 65 · FAIL (failed: degenerate)`
 
-The rail ran at lemur `0afac1b`, not at the build these examples were captured with.
+The rail's placement: lemur's own placement, --experts-file none ("fitted 48 of 48 layers + 20 GiB experts to 24310 MiB free on card 1 — no placement file", from the n04 rerun on the same binary); the level reads its prompt at lemur's default chunk, STRICT at --prompt-chunk 16.
 
-The rail's placement: --vram 48 --vram-experts 21, TUNE's sidecar.
-
-The rail ran on a different sidecar (sha256 `78dba981162a…`), not the one these examples use.
+It replaces an earlier verdict, at build `0afac1b`: `AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.00%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`
 
 ## What it switches on
 
