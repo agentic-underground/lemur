@@ -1203,6 +1203,7 @@ extern "C" __global__ void attn_rows_h(float* part, const float* q, const unsign
     attn_rows_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S, z0, B, R, pz);
 }
 
+#define ATT_COMBINE_TILE 1024
 // One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
 // part holds S runs per head; those covering the position, at its run length, were written.
 // blockIdx.y is row zb + blockIdx.y of a chunk, its runs the blockIdx.y-th nh * S of part.
@@ -1213,14 +1214,32 @@ extern "C" __global__ void attn_combine(float* out, const float* part, int hd, i
     const float* p = part + (size_t)h * S * (hd + 2);
     int n = *posp + zb + blockIdx.y + 1, R = att_run(n);
     int used = (n + R - 1) / R;
+    // M: the largest run max, by a tree (fmaxf takes the same value in any order). Then, a tile of
+    // runs at a time, every run's c at once into shared; num and den still add the runs in order.
+    __shared__ float red[256];
+    __shared__ float cs[ATT_COMBINE_TILE];
     float M = -3.0e38f;
-    for (int s = 0; s < used; s++) M = fmaxf(M, p[s * (hd + 2)]);
+    for (int s = d; s < used; s += blockDim.x) M = fmaxf(M, p[s * (hd + 2)]);
+    red[d] = M;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (d < o && d + o < blockDim.x) red[d] = fmaxf(red[d], red[d + o]);
+        __syncthreads();
+    }
+    M = red[0];
     float num = 0.0f, den = 0.0f;
-    for (int s = 0; s < used; s++) {
-        const float* ps = p + s * (hd + 2);
-        float c = LX_EXP(ps[0] - M);
-        num += c * ps[2 + d];
-        den += c * ps[1];
+    for (int s0 = 0; s0 < used; s0 += ATT_COMBINE_TILE) {
+        int T = min(used - s0, ATT_COMBINE_TILE);
+        __syncthreads();
+        for (int i = d; i < T; i += blockDim.x) cs[i] = LX_EXP(p[(s0 + i) * (hd + 2)] - M);
+        __syncthreads();
+#pragma unroll 8
+        for (int i = 0; i < T; i++) {
+            const float* ps = p + (s0 + i) * (hd + 2);
+            float c = cs[i];
+            num += c * ps[2 + d];
+            den += c * ps[1];
+        }
     }
     out[h * hd + d] = num / den;
 }
@@ -3485,7 +3504,12 @@ pub trait Q4hSource: Send + Sync {
 /// expert of each placed layer has been chosen, at `layer * experts + expert`.
 #[derive(Default)]
 struct ExpertCache {
+    /// What the card may hold: [`expert_limit`] of `asked` and `q4_total`.
     budget: u64,
+    /// The VRAM the run asked for its experts ([`Gpu::cache_experts`]); 0 when none was asked.
+    asked: u64,
+    /// Every 4-bit expert's bytes with the 4-bit gear ([`Gpu::experts_q4`]); 0 without it.
+    q4_total: u64,
     held: u64,
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
     /// This run's choices of each expert; what earlier runs chose is `carried`.
@@ -3718,6 +3742,25 @@ const COPY_PRICE: u32 = 11;
 const FILL_PRICE: u32 = 32;
 
 impl ExpertCache {
+    /// The VRAM the run asked its experts to stay within (`--vram-experts`, or the placement's).
+    fn ask(&mut self, bytes: u64) {
+        self.asked = bytes;
+        self.limit();
+    }
+
+    /// The 4-bit gear's experts take `total` bytes, every one of them.
+    fn take_q4_total(&mut self, total: u64) {
+        self.q4_total = total;
+        self.limit();
+    }
+
+    /// The budget is what was asked, never more than the 4-bit gear's experts can fill; with no
+    /// budget asked the 4-bit gear holds them all. In whichever order the two were set.
+    fn limit(&mut self) {
+        self.budget = expert_limit(self.asked, self.q4_total);
+        self.stats.asked_bytes = self.budget;
+    }
+
     /// Take the counts earlier runs left: kept to be saved, and never consulted by this run.
     fn carry(&mut self, prior: Vec<u32>) {
         self.carried = prior;
@@ -3729,6 +3772,15 @@ impl ExpertCache {
             return self.uses.clone();
         }
         self.uses.iter().zip(&self.carried).map(|(a, b)| a.saturating_add(*b)).collect()
+    }
+}
+
+/// The VRAM the experts may hold: `asked` (0 = none asked), never more than `q4_total`, every 4-bit
+/// expert's bytes (0 = no 4-bit gear). The card's cache and the model's prompt plan both take it.
+pub fn expert_limit(asked: u64, q4_total: u64) -> u64 {
+    match (asked, q4_total) {
+        (0, t) | (t, 0) => t,
+        (a, t) => a.min(t),
     }
 }
 
@@ -4799,9 +4851,10 @@ impl Gpu {
 
     /// The 4-bit gear of warp level 5 (G05), which CHANGES THE TEXT: from now on every expert of the
     /// card's MoE layers comes from `src` as Q4_0, streamed to the card the first time it is chosen
-    /// and kept there, and multiplied by the 4-bit kernels. The budget becomes the records' total,
-    /// so the experts of a 30B (16.3 GB) fit one 24 GB card; on a card with less room the copies
-    /// stop where it fills and the misses after run as before. Ok(bytes of 4-bit experts), or Err
+    /// and kept there, and multiplied by the 4-bit kernels. The budget stays what the run asked
+    /// ([`Gpu::cache_experts`]), capped at the records' total, which it is with none asked, so the
+    /// experts of a 30B (16.3 GB) fit one 24 GB card; once it is full the copies stop and the misses
+    /// after run as before. Ok(bytes of 4-bit experts), or Err
     /// before anything changes when `src` lacks an expert or holds one of the wrong size.
     pub fn experts_q4(&self, net: &Qwen3, src: Arc<dyn Q4Source>) -> Result<u64, String> {
         let mut total = 0u64;
@@ -4823,8 +4876,7 @@ impl Gpu {
             return Err("the 4-bit gear must be set before any expert is on the card".into());
         }
         cache.q4 = Some(src);
-        cache.budget = total;
-        cache.stats.asked_bytes = total;
+        cache.take_q4_total(total);
         Ok(total)
     }
 
@@ -4865,8 +4917,7 @@ impl Gpu {
     /// earlier runs left, is carried to be saved with this run's and steers nothing.
     pub fn cache_experts(&self, bytes: u64, prior: Option<Vec<u32>>) -> Result<(), String> {
         let mut cache = self.cache.lock().unwrap();
-        cache.budget = bytes;
-        cache.stats.asked_bytes = bytes;
+        cache.ask(bytes);
         let Some(prior) = prior else { return Ok(()) };
         if prior.len() != cache.uses.len() {
             return Err(format!("the expert use counts hold {} experts; this placement has {}", prior.len(), cache.uses.len()));
@@ -9676,6 +9727,283 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
         }
     }
 
+    /// attn_partial_t and attn_combine as main 17da01a has them, renamed: the bits every faster decode
+    /// attention must keep.
+    const ATTN_DECODE_MAIN: &str = r#"
+template <typename C>
+__device__ __forceinline__ void attn_partial_main_t(float* part, const float* q, const C* kc, const C* vc,
+                                               int nh, int nkv, int hd, const int* posp, float scale, int S) {
+    __shared__ float qs[8 * 256];
+    __shared__ float sc[8][ATT_RUN_LONG];
+    __shared__ float ml[8][2];
+    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = *posp + blockIdx.z + 1;
+    q += (size_t)blockIdx.z * nh * hd;
+    part += (size_t)blockIdx.z * nh * S * (hd + 2);
+    int R = att_run(n), t0 = s * R;
+    if (t0 >= n) return;
+    int L = min(n, t0 + R) - t0;
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < G * hd; i += blockDim.x) qs[i] = q[kvh * G * hd + i];
+    __syncthreads();
+    for (int t = w; t < L; t += nw) {
+        const C* k = kc + (size_t)(t0 + t) * kvd + kvh * hd;
+        float kr[8];
+        for (int i = 0; i < 8; i++) kr[i] = (lane + 32 * i < hd) ? kv_ld(k, lane + 32 * i) : 0.0f;
+        for (int j = 0; j < G; j++) {
+            float a = 0.0f;
+            for (int i = 0; lane + 32 * i < hd; i++) a = fmaf(qs[j * hd + lane + 32 * i], kr[i], a);
+            for (int o = 16; o > 0; o >>= 1) a = a + __shfl_down_sync(0xffffffffu, a, o);
+            if (lane == 0) sc[j][t] = a * scale;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < G) {
+        int j = threadIdx.x;
+        float m = -3.0e38f, l = 0.0f;
+        for (int t = 0; t < L; t++) m = fmaxf(m, sc[j][t]);
+        for (int t = 0; t < L; t++) { float e = LX_EXP(sc[j][t] - m); sc[j][t] = e; l = l + e; }
+        ml[j][0] = m;
+        ml[j][1] = l;
+    }
+    __syncthreads();
+    for (int o = threadIdx.x; o < G * hd; o += blockDim.x) {
+        int j = o / hd, d = o % hd;
+        float a = 0.0f;
+        for (int t = 0; t < L; t++) a = fmaf(sc[j][t], kv_ld(vc, (size_t)(t0 + t) * kvd + kvh * hd + d), a);
+        float* p = part + ((size_t)(kvh * G + j) * S + s) * (hd + 2);
+        p[2 + d] = a;
+        if (d == 0) { p[0] = ml[j][0]; p[1] = ml[j][1]; }
+    }
+}
+extern "C" __global__ void attn_partial_main(float* part, const float* q, const float* kc, const float* vc,
+                                        int nh, int nkv, int hd, const int* posp, float scale, int S) {
+    attn_partial_main_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
+}
+extern "C" __global__ void attn_partial_main_h(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                          int nh, int nkv, int hd, const int* posp, float scale, int S) {
+    attn_partial_main_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
+}
+extern "C" __global__ void attn_combine_main(float* out, const float* part, int hd, int S, const int* posp, int zb) {
+    int h = blockIdx.x, d = threadIdx.x, nh = gridDim.x;
+    part += (size_t)blockIdx.y * nh * S * (hd + 2);
+    out += (size_t)(zb + blockIdx.y) * nh * hd;
+    const float* p = part + (size_t)h * S * (hd + 2);
+    int n = *posp + zb + blockIdx.y + 1, R = att_run(n);
+    int used = (n + R - 1) / R;
+    float M = -3.0e38f;
+    for (int s = 0; s < used; s++) M = fmaxf(M, p[s * (hd + 2)]);
+    float num = 0.0f, den = 0.0f;
+    for (int s = 0; s < used; s++) {
+        const float* ps = p + s * (hd + 2);
+        float c = LX_EXP(ps[0] - M);
+        num += c * ps[2 + d];
+        den += c * ps[1];
+    }
+    out[h * hd + d] = num / den;
+}
+"#;
+
+    /// One decode step's inputs on the card, as Gpu::decode holds them: q, the caches (f16 when
+    /// `half`, else f32) of n positions, the position n - 1. The 30B's shape: 32 heads, 4 KV heads, hd 128.
+    struct DecodeIn {
+        q: cudarc::driver::CudaSlice<f32>,
+        k16: Option<cudarc::driver::CudaSlice<u16>>,
+        v16: Option<cudarc::driver::CudaSlice<u16>>,
+        k32: Option<cudarc::driver::CudaSlice<f32>>,
+        v32: Option<cudarc::driver::CudaSlice<f32>>,
+        pos: cudarc::driver::CudaSlice<i32>,
+        n: usize,
+    }
+
+    fn decode_in(stream: &std::sync::Arc<cudarc::driver::CudaStream>, q: &[f32], kc: &[f32], vc: &[f32], n: usize, half: bool) -> DecodeIn {
+        let h = |c: &[f32]| -> Vec<u16> { c.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect() };
+        let (k16, v16, k32, v32) = if half {
+            (Some(stream.clone_htod(&h(kc)).unwrap()), Some(stream.clone_htod(&h(vc)).unwrap()), None, None)
+        } else {
+            (None, None, Some(stream.clone_htod(kc).unwrap()), Some(stream.clone_htod(vc).unwrap()))
+        };
+        DecodeIn { q: stream.clone_htod(q).unwrap(), k16, v16, k32, v32, pos: stream.clone_htod(&[(n - 1) as i32]).unwrap(), n }
+    }
+
+    /// One launch of a decode partial kernel, as Gpu::decode launches attn_partial, into `part`.
+    fn decode_partial(stream: &std::sync::Arc<cudarc::driver::CudaStream>, f: &cudarc::driver::CudaFunction, d: &DecodeIn,
+                      part: &cudarc::driver::CudaSlice<f32>) {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let (nh, nkv, hd, runs) = (32i32, 4i32, 128i32, super::att_runs(d.n) as i32);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut b = stream.launch_builder(f);
+        b.arg(part).arg(&d.q);
+        if let (Some(k), Some(v)) = (&d.k16, &d.v16) {
+            b.arg(k).arg(v);
+        } else {
+            b.arg(d.k32.as_ref().unwrap()).arg(d.v32.as_ref().unwrap());
+        }
+        b.arg(&nh).arg(&nkv).arg(&hd).arg(&d.pos).arg(&scale).arg(&runs);
+        let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: the caches hold n*nkv*hd values, position n - 1; part holds nh*runs runs of hd + 2.
+        unsafe { b.launch(cfg) }.unwrap();
+    }
+
+    /// One launch of a combine kernel over `part`, as Gpu::decode launches attn_combine, into `att`.
+    fn decode_combine(stream: &std::sync::Arc<cudarc::driver::CudaStream>, f: &cudarc::driver::CudaFunction, d: &DecodeIn,
+                      part: &cudarc::driver::CudaSlice<f32>, att: &cudarc::driver::CudaSlice<f32>) {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let (hd, runs) = (128i32, super::att_runs(d.n) as i32);
+        let mut b = stream.launch_builder(f);
+        b.arg(att).arg(part).arg(&hd).arg(&runs).arg(&d.pos).arg(&0i32);
+        let cfg = LaunchConfig { grid_dim: (32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: part holds 32*runs runs of hd + 2, those up to the position written; att 32*hd floats.
+        unsafe { b.launch(cfg) }.unwrap();
+    }
+
+    fn same_bits(what: &str, got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len(), "{what}: lengths");
+        let at = got.iter().zip(want).position(|(g, w)| g.to_bits() != w.to_bits());
+        if let Some(i) = at {
+            panic!("{what}: [{i}] = {} ({:#010x}), main's {} ({:#010x})", got[i], got[i].to_bits(), want[i], want[i].to_bits());
+        }
+    }
+
+    /// KV head 0's query heads (0-7) all positive, and in its cache: run 0 (positions 0-63) negative
+    /// keys but for two equal positive rows, 5 and 9, so every head's scores tie at the max; run 1
+    /// (64-127) negative but for row 70 of +0 and row 80 of -0, so every head's max is a zero score.
+    fn plant_ties(q: &mut [f32], kc: &mut [f32]) {
+        let (hd, kvd) = (128usize, 512usize);
+        for x in &mut q[..8 * hd] {
+            *x = x.abs() + 0.01;
+        }
+        for t in 0..128 {
+            let row = &mut kc[t * kvd..t * kvd + hd];
+            for (i, x) in row.iter_mut().enumerate() {
+                *x = match t {
+                    5 | 9 => 0.5 + (i % 7) as f32 * 0.125,
+                    70 => 0.0,
+                    80 => -0.0,
+                    _ => -(x.abs()) - 0.01,
+                };
+            }
+        }
+    }
+
+    /// Decode attention keeps main's bits: attn_partial against main's copy, partial for partial,
+    /// and attn_combine against main's copy over the same (main's) partials, at short runs (ATT_SHORT
+    /// and either side of it), 16k, 65.5k and 121.7k positions, f16 and f32 caches, STRICT and warp
+    /// arithmetic; and where a run's scores tie at the max, and where the max is a zero score.
+    #[test]
+    fn a_faster_decode_attention_keeps_every_bit_of_mains() {
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let mut checked = 0;
+        for prefix in ["", super::FAST_MATH] {
+            let m = ctx.load_module(cudarc::nvrtc::compile_ptx(format!("{prefix}{}\n{ATTN_DECODE_MAIN}", super::KERNELS)).unwrap()).unwrap();
+            let f = |s: &str| m.load_function(s).unwrap();
+            let (comb_main, comb) = (f("attn_combine_main"), f("attn_combine"));
+            for (n, half, ties) in [(1000usize, true, false), (1024, true, false), (1025, true, false), (4096, true, true), (16_384, true, false),
+                                    (16_384, false, false), (65_502, true, false), (121_716, true, false)] {
+                let what = format!("{} n {n} {}{}", if prefix.is_empty() { "STRICT" } else { "warp" }, if half { "f16" } else { "f32" },
+                                   if ties { " ties" } else { "" });
+                let (mut q, mut kc, vc) = flash_inputs(11 + n as u64, 32, 4, n - 1, 1);
+                if ties {
+                    plant_ties(&mut q, &mut kc);
+                }
+                let d = decode_in(&stream, &q, &kc, &vc, n, half);
+                let (pf_main, pf) = if half { (f("attn_partial_main_h"), f("attn_partial_h")) } else { (f("attn_partial_main"), f("attn_partial")) };
+                let len = 32 * super::att_runs(n) * 130;
+                let (pm, pn) = (stream.alloc_zeros::<f32>(len).unwrap(), stream.alloc_zeros::<f32>(len).unwrap());
+                decode_partial(&stream, &pf_main, &d, &pm);
+                decode_partial(&stream, &pf, &d, &pn);
+                let (am, an) = (stream.alloc_zeros::<f32>(32 * 128).unwrap(), stream.alloc_zeros::<f32>(32 * 128).unwrap());
+                decode_combine(&stream, &comb_main, &d, &pm, &am);
+                decode_combine(&stream, &comb, &d, &pm, &an);
+                let (pm, pn) = (stream.clone_dtoh(&pm).unwrap(), stream.clone_dtoh(&pn).unwrap());
+                same_bits(&format!("{what} partials"), &pn, &pm);
+                let (am, an) = (stream.clone_dtoh(&am).unwrap(), stream.clone_dtoh(&an).unwrap());
+                assert!(am.iter().all(|x| x.is_finite()), "{what}: main's output is not finite");
+                same_bits(&format!("{what} combine"), &an, &am);
+                if ties {
+                    let runs = super::att_runs(n);
+                    for j in 0..8 {
+                        let (m0, m1) = (pm[(j * runs) * 130], pm[(j * runs + 1) * 130]);
+                        assert!(m0 > 0.0, "{what}: head {j}'s run 0 max {m0} is not the planted positive tie");
+                        assert_eq!(m1.to_bits(), 0, "{what}: head {j}'s run 1 max {m1} is not +0");
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 16, "cases checked");
+    }
+
+    /// How long one token's decode attention takes on one layer of the 30B (32 heads, 4 KV heads,
+    /// f16 cache) at 65.5k and 121.7k cached positions: attn_partial_h and attn_combine against main's
+    /// copies, each timed alone, and a plain 16-byte read of the same K and V bytes (the card's read
+    /// ceiling for this many bytes).  just remote quiet gpu-test decode_attn_bench
+    #[test]
+    #[ignore]
+    fn decode_attn_bench() {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        const READ: &str = r#"
+extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, long n) {
+    unsigned x = 0;
+    for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+        uint4 u = a[i], v = b[i];
+        x ^= u.x ^ u.y ^ u.z ^ u.w ^ v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (x == 0x9e3779b9u) out[0] = 1.0f;
+}
+"#;
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(format!("{}\n{ATTN_DECODE_MAIN}", super::KERNELS)).unwrap()).unwrap();
+        let rm = ctx.load_module(cudarc::nvrtc::compile_ptx(READ).unwrap()).unwrap();
+        let f = |s: &str| module.load_function(s).unwrap();
+        let (pm, pn, cm, cn, read) = (f("attn_partial_main_h"), f("attn_partial_h"), f("attn_combine_main"), f("attn_combine"), rm.load_function("read16").unwrap());
+        for (name, k) in [("attn_partial_main_h", &pm), ("attn_partial_h", &pn)] {
+            println!("decode_attn_bench {name}: {} registers, {} B spilled, {} B static shared, {} blocks of 256 an SM; {:?} SMs",
+                     k.num_regs().unwrap(), k.local_size_bytes().unwrap(), k.shared_size_bytes().unwrap(),
+                     k.occupancy_max_active_blocks_per_multiprocessor(256, 0, None).unwrap(), super::sm_count());
+        }
+        let stream = ctx.new_stream().unwrap();
+        let time = |reps: usize, f: &dyn Fn()| -> f64 {
+            f();
+            stream.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t.elapsed().as_secs_f64() / reps as f64
+        };
+        for n in [65_502usize, 121_716] {
+            let (q, kc, vc) = flash_inputs(7, 32, 4, n - 1, 1);
+            let d = decode_in(&stream, &q, &kc, &vc, n, true);
+            let runs = super::att_runs(n);
+            let part = stream.alloc_zeros::<f32>(32 * runs * 130).unwrap();
+            let att = stream.alloc_zeros::<f32>(32 * 128).unwrap();
+            let sink = stream.alloc_zeros::<f32>(1).unwrap();
+            let words = (n * 4 * 128 * 2 / 16) as i64;
+            let run_read = || {
+                let mut b = stream.launch_builder(&read);
+                b.arg(&sink).arg(d.k16.as_ref().unwrap()).arg(d.v16.as_ref().unwrap()).arg(&words);
+                // SAFETY: the f16 caches hold words 16-byte words each; sink one float.
+                unsafe { b.launch(LaunchConfig { grid_dim: (82 * 8, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            };
+            let bytes = (2 * n * 4 * 128 * 2) as f64;
+            let tr = time(20, &run_read);
+            println!("decode_attn_bench n {n}: {runs} runs, grid (4, {runs}) x 256 = {} blocks; part {:.1} MB; plain read {:.3} ms ({:.0} GB/s)",
+                     4 * runs, (32 * runs * 130 * 4) as f64 / 1e6, tr * 1e3, bytes / tr / 1e9);
+            // main, this, main, this: a slot that is slower whichever kernel fills it is the bench's.
+            for (who, p, c) in [("main", &pm, &cm), ("this", &pn, &cn), ("main", &pm, &cm), ("this", &pn, &cn)] {
+                let tp = time(20, &|| decode_partial(&stream, p, &d, &part));
+                let tc = time(20, &|| decode_combine(&stream, c, &d, &part, &att));
+                let both = time(20, &|| { decode_partial(&stream, p, &d, &part); decode_combine(&stream, c, &d, &part, &att); });
+                println!("decode_attn_bench n {n} {who}: partial {:.3} ms ({:.0} GB/s) · combine {:.3} ms · both {:.3} ms · 48 layers {:.1} ms",
+                         tp * 1e3, bytes / tp / 1e9, tc * 1e3, both * 1e3, both * 48e3);
+            }
+        }
+    }
+
     /// G23's kill bar starts here: how many integer ops a second each mma shape gives on this card,
     /// with nothing but the mma in the loop. Q4_0's scale a 32 columns can feed s4 m16n8k32 (one
     /// block an instruction) but not s4 m16n8k64 (two blocks, two scales); int4 gains on int8 only
@@ -9849,6 +10177,26 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert_eq!(super::prefetch_set(&mut s.clone(), ne, 2, held, Some(rows), super::cpu_us), vec![0]);
         // Out of the prompt's rule (decode), every guessed expert the card lacks is copied.
         assert_eq!(super::prefetch_set(&mut s, ne, 2, held, None, super::cpu_us), vec![0, 1]);
+    }
+
+    #[test]
+    fn the_4_bit_experts_stay_within_the_vram_the_run_asked_for_whichever_is_set_first() {
+        const GIB: u64 = 1 << 30;
+        let q4 = 15 * GIB + GIB / 5;
+        // (asked, 4-bit total) -> the budget the card fills to. 0 asked: no limit, the 4-bit gear
+        // holds every expert (the 30B's 15.2 GiB on one 24 GB card).
+        for (asked, want) in [(6 * GIB, 6 * GIB), (21 * GIB, q4), (0, q4)] {
+            let mut first = ExpertCache::default();
+            first.ask(asked);
+            first.take_q4_total(q4);
+            let mut later = ExpertCache::default();
+            later.take_q4_total(q4);
+            later.ask(asked);
+            for (c, order) in [(&first, "asked, then the 4-bit gear"), (&later, "the 4-bit gear, then asked")] {
+                assert_eq!(c.budget, want, "{order}: asked {asked}, 4-bit experts {q4}");
+                assert_eq!(c.stats.asked_bytes, want, "{order}: the stats name another budget");
+            }
+        }
     }
 
     #[test]

@@ -469,8 +469,10 @@ impl Model {
             self.prefault = Some(unsafe { prefault::Prefault::start(&self.map, ranges) });
         }
         g.cache_experts(bytes, prior)?;
-        self.expert_budget = bytes;
-        self.expert_total = all;
+        // With the 4-bit gear already set, its experts are the total and cap the budget.
+        let q4_total = if self.q4 { self.expert_total } else { 0 };
+        self.expert_budget = gpu::expert_limit(bytes, q4_total);
+        self.expert_total = if self.q4 { q4_total } else { all };
         Ok(())
     }
 
@@ -881,8 +883,8 @@ impl Model {
 
     /// G05 at its level: from `level` 5 the experts of the card's MoE layers run in 4 bits, streamed
     /// from this model's `.warp` sidecar ([`Model::experts_q4_sidecar`]) and kept, which CHANGES THE
-    /// TEXT. Call after `cache_experts_in_vram`, whose budget it replaces with every 4-bit expert's
-    /// bytes. A missing sidecar is built first, beside the model, once `building` has been told
+    /// TEXT. The budget `cache_experts_in_vram` set stays the limit, capped at every 4-bit expert's
+    /// bytes, which it is with none set. A missing sidecar is built first, beside the model, once `building` has been told
     /// where (`warp_pack`, without calibration text: the 4-bit experts need none). The sidecar's
     /// path and the 4-bit bytes when it took; Ok(None) below level 5, or with no MoE layer on a card;
     /// an error, the experts left as they were, where the sidecar cannot serve them.
@@ -901,7 +903,7 @@ impl Model {
         }
         let none = || format!("{} has no {} section: `lemur warp-pack` writes it", side.display(), q4::SECTION);
         let bytes = self.experts_q4_sidecar()?.ok_or_else(none)?;
-        self.expert_budget = bytes;
+        self.expert_budget = gpu::expert_limit(self.expert_budget, bytes);
         self.expert_total = bytes;
         self.q4 = true;
         Ok(Some((side, bytes)))

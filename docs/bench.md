@@ -1216,6 +1216,8 @@ decodes 1.9× faster at this length.** The placements differ: lemur asked for 21
 fitted about 10 GiB beside its attention cache, while llama.cpp kept the experts of 34 layers on the
 CPU. One run each; level 1 is in beta, and its text is not guaranteed to equal STRICT's in general.
 
+**STRICT decodes 5.8% faster at this length from `7a8d261`.** From that build lemur combines the pieces of its decode attention faster, and STRICT's arithmetic is otherwise unchanged. Timed on the same document, card and request for experts, at STRICT, 64 tokens each, the build before it and the new one alternating, two runs each (measured as `bf4cb0a` against `17da01a`; it landed as `7a8d261`): decode 10.3 and 10.3 tok/s before, **10.9 and 10.9** after; ready to the first token 500.3 to 504.2 s on both; the same text, byte for byte, in all four runs (" 48213" again), and the same expert traffic (24,192 expert choices, 12,583 of them on the CPU). llama.cpp's 19.5 tok/s above, timed over its 16-token answer in one run, is 1.8× this.
+
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
 Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at
