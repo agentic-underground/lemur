@@ -513,6 +513,43 @@ the performance cores cost lemur 2.7% at its default 10 threads and 1.1% at 8, a
 tokens per second quiet, with identical texts. The rest of the 13% is not yet explained. This is
 lemur's to fix.
 
+## STRICT with lemur's own fit — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `9a927c7`, 2026-12-13
+
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, the other card hidden, run as the README
+gives it: `--vram 48` and no `--vram-experts`, so lemur fits as many GiB of experts as fit beside all
+48 layers and the prompt's attention cache, and says how many. `--experts-file none`, greedy, 256
+tokens with the end of text ignored, the 65k and 121,700 rows with lemur applying the chat template.
+Each row is one hold, each run in a quiet window (other cores' mean under 1, the other card idle).
+The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows are one run each. Every text is
+the same as STRICT's at `ea8b244` for its row. The only code between `9a927c7` and this release is
+the WARP-only fix to the experts the CPU runs beside the card, which STRICT does not run.
+
+| row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
+|---|---|---|---|---|---|---|
+| 240 | 240 | 21 GiB · 16,308 MiB | **64.72** | 61.60 · 64.72 · 66.47 | **2.185 s** | 2.134 · 2.185 · 2.198 |
+| 1,064 | 1,008 | 21 GiB · 16,667 MiB | **59.32** | 55.41 · 60.31 · 59.32 | **2.548 s** | 2.556 · 2.548 · 2.490 |
+| 65k | 65,498 | 15 GiB · 15,357 MiB | 18.84 | one run | 167.717 s | one run |
+| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 11.27 | one run | 499.863 s | one run |
+
+Against llama.cpp's server, whose figures are unchanged and not re-raced (`--n-cpu-moe 34`, about
+10 GB of the model on the card, at 240 and 1,008 tokens; the long-document runs as recorded below):
+
+- **Decode after 240 and 1,008 tokens:** lemur 2.17× and 2.00× llama.cpp's 29.8 and 29.6 tok/s.
+- **First token from a ready model:** at 240 tokens lemur is behind, 2.185 s against llama.cpp's
+  1.55 s (1.41×); at 1,008 it is ahead, 2.548 s against 2.96 s (1.16×).
+- **65k document:** lemur is behind. Its first token comes at 167.7 s, after llama.cpp has finished
+  its 16 tokens at 130.8 s, and its own 16 are done at 168.5 s (first token plus 15 at its decode
+  rate), 1.29× llama.cpp's time.
+- **121,700-token document:** lemur is behind. llama.cpp decodes 1.73× faster, 19.5 against 11.27
+  tok/s: lemur's fit leaves room for 10 GiB of experts beside the attention cache, and 35,104 of its
+  decode's 97,920 expert choices run on the CPU. Its 16 tokens are done at 501.2 s, 1.85× llama.cpp's
+  271.2 s.
+
+```
+lemur run --model Qwen3-30B-A3B-Q8_0.gguf --vram 48 --experts-file none --raw --max-tokens 256 \
+  --ignore-eos --prompt-file <row's prompt>
+```
+
 ## Head to head on one RTX 3090 (24 GB) — Qwen3-30B-A3B, lemur at `c32f267`, 2026-12-09
 
 Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on an RTX 3090 (24 GB),
