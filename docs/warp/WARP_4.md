@@ -72,6 +72,8 @@ lemur's banner, verbatim:
 - lemur: --warp-speed=4: each prompt token keeps its own int8 scale: the sidecar&#x27;s static scales (act.clip) make some answers loop; --warp-clip turns them on
 - lemur: --warp-speed=4: each token runs 6 of its experts a MoE layer, 48 layers corrected by the sidecar&#x27;s LDA
 
+On the 30B the prompt's attention stays in half precision; lemur's 8-bit attention runs only where it was measured to win, which so far is the 0.6B, or when asked with --warp-int8-attn.
+
 ## Over these examples
 
 | measure | value |
