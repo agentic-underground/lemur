@@ -691,6 +691,31 @@ impl Model {
         self.cpu_prompt_at_three() && !qwen3::cpu_int8_attn()
     }
 
+    /// From how many tokens a warp prompt on the card attends in int8 (`gpu::Gpu::int8_attn_from`);
+    /// None with no card, or where no prompt does.
+    pub fn warp_int8_attn_from(&self) -> Option<usize> {
+        self.gpu.as_ref().and_then(gpu::Gpu::int8_attn_from)
+    }
+
+    /// Whether warp took on a card: `warp` placed its gears there, not on the CPU.
+    pub fn warp_on_card(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// With every layer on the CPU, whether the warp prompt takes G10's int8 rows and int8 attention
+    /// scores at the level in force; (false, false) where the CPU does not read the whole prompt.
+    pub fn warp_cpu_int8(&self) -> (bool, bool) {
+        let Some(g) = self.cpu_gears() else { return (false, false) };
+        let level = qwen3::cpu_warp_level();
+        (g.rows && level >= 2, g.int8 && level >= 3)
+    }
+
+    /// Whether the run holds `section`'s gear: asked for at its level, off, and in the sidecar
+    /// (`hold` records only a section the sidecar has).
+    pub fn warp_holds(&self, section: &str) -> bool {
+        self.held.iter().any(|&(_, s)| s == section)
+    }
+
     /// Whether the CPU reads the whole prompt at warp level 3 or more with AVX-VNNI for int8 scores:
     /// `warp_level`'s CPU side at 3.
     fn cpu_prompt_at_three(&self) -> bool {

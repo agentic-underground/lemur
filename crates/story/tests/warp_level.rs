@@ -86,4 +86,9 @@ fn a_30b_on_a_card_says_level_2_where_the_cpu_runs_its_experts_in_level_2s_rows(
     let two = if vnni { 2 } else { 1 };
     assert_eq!(run("--warp-speed=2"), vec![two], "level 2 with the experts on the CPU, which has AVX-VNNI: {vnni}");
     assert_eq!(run("--warp-speed=3"), vec![two], "level 3 runs level 2's on the 30B");
+    // And the line saying warp is on names no int8 attention, which no 30B prompt runs.
+    let out = Run::spawn(Command::new(lemur_bin()).args(["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", "The lemur", "--vram", "48", "--experts-file", "none", "--warp-speed=3"])).wait();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let on = err.lines().find(|l| l.starts_with("lemur: --warp-speed is on, level 3")).unwrap_or_else(|| panic!("no line saying warp is on:\n{err}"));
+    assert!(!on.contains("int8 attention") && !on.contains("attends in int8"), "the 30B's level 3 names int8 attention it does not run:\n{on}");
 }

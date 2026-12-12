@@ -365,7 +365,7 @@ Everything safe, stacked.
   0.692 (−6.1%); QuaRot +0.47 PPL on a 70B.
 - [D] **4-bit body for the 0.6B in decode** (PPL +21% with GPTQ g128, arXiv 2505.02214; bytes
   468 → 248 MB). Kept out of the 0.6B PROMPT, which is compute-bound and gains nothing.
-- [A] **first-order Schraudolph exponent in softmax only** (1.77% rms, 4.3% max; normalised
+- [A] **first-order Schraudolph exponent in softmax only** (1.77% rms, 3.94% max; normalised
   positions only — never SiLU, where the error is not divided out).
 - [A] **one calibrated layer dropped** (0.6B 1 of 28: −3.6%; 30B 1–2 of 48), keep-list in the
   sidecar.

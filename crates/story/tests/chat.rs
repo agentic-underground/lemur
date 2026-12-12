@@ -50,13 +50,22 @@ fn a_person_asks_one_loaded_model_three_things_and_each_answer_is_the_one_run_gi
     let f = std::env::temp_dir().join(format!("lemur-chat-{}.txt", std::process::id()));
     std::fs::write(&f, PROMPTS.join("\n") + "\n").expect("write the prompts");
     let stdin = Stdio::from(std::fs::File::open(&f).expect("open the prompts"));
-    let chat = ok(Run::fed(Command::new(lemur_bin()).arg("chat").args(COMMON), stdin).wait(), "lemur chat");
+    let out = Run::fed(Command::new(lemur_bin()).arg("chat").args(COMMON), stdin).wait();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let chat = ok(out, "lemur chat");
     let _ = std::fs::remove_file(&f);
 
     let lines: Vec<serde_json::Value> = chat.lines().map(parsed).collect();
     assert_eq!(lines.len(), PROMPTS.len(), "one line per prompt:\n{chat}");
     for (p, line) in PROMPTS.iter().zip(&lines) {
         same_as_run(p, line);
+    }
+    // Each prompt's own timing on stderr, in order: 24 tokens decode as 23 after the first.
+    let timed: Vec<&str> = err.lines().filter(|l| l.starts_with("lemur: chat prompt ")).collect();
+    assert_eq!(timed.len(), PROMPTS.len(), "one timing line per prompt:\n{err}");
+    for (i, l) in timed.iter().enumerate() {
+        assert!(l.starts_with(&format!("lemur: chat prompt {} — ", i + 1)), "in order: {l}");
+        assert!(l.contains(" s · decode ") && l.ends_with("tok/s over 23 tokens"), "first token and decode: {l}");
     }
 }
 

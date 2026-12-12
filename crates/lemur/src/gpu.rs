@@ -5753,6 +5753,20 @@ impl Gpu {
         self.int8_attn = on;
     }
 
+    /// From how many tokens a warp prompt read on this card attends in int8 at the level asked: 0
+    /// where `set_int8_prompt_attn` asks for every prompt from level 3, INT8_PROMPT_WINS' length where
+    /// it names this card, model and level, and None where no prompt does (the 30B on any card).
+    pub fn int8_attn_from(&self) -> Option<usize> {
+        if self.f.attn_q8.is_none() || self.warp < 3 {
+            return None;
+        }
+        if self.int8_attn {
+            return Some(0);
+        }
+        let (sms, c) = (sm_count()?, &self.cfg);
+        INT8_PROMPT_WINS.iter().find(|&&(s, h, kv, l, _)| s == sms && h == c.n_head && kv == c.n_kv && l == self.warp).map(|w| w.4)
+    }
+
     /// Whether warp's decode attends in G25's attn_stream_h where it can (`stream_parts`); on by
     /// default. Off, warp decodes in attn_partial_h as STRICT does: to time the two, or to see it engage.
     pub fn set_stream_attn(&mut self, on: bool) {

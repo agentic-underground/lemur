@@ -79,6 +79,8 @@ On the 30B the prompt's attention stays in half precision; lemur's 8-bit attenti
 
 This sidecar has no proj.q4h section; lemur names the held gear without checking it is present.
 
+lemur's banner from build 17a398e names only the gears that run; these examples were captured at ea8b244.
+
 ## Over these examples
 
 | measure | value |

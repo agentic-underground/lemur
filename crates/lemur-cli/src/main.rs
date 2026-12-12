@@ -43,6 +43,55 @@ fn timing_line(first: std::time::Duration, decode: &str) -> String {
     format!("lemur: timing — ready → first token {:.6} s, decode {decode}", first.as_secs_f64())
 }
 
+/// Where warp took, and the gears its prompt runs there, for [`warp_on_line`]: on a card, from how
+/// many prompt tokens the prompt attends in int8 (`lemur::Model::warp_int8_attn_from`); with every
+/// layer on the CPU, whether the prompt takes G10's int8 rows and int8 attention scores.
+#[derive(Debug, Clone, Copy)]
+enum WarpAt {
+    Card { int8_attn_from: Option<usize> },
+    Cpu { rows: bool, int8_scores: bool },
+}
+
+/// The run's line saying warp took at `level`, naming only the gears that run where it took.
+fn warp_on_line(level: u8, at: WarpAt) -> String {
+    let gears = match at {
+        WarpAt::Card { int8_attn_from } => {
+            let attn = match int8_attn_from {
+                None => String::new(),
+                Some(0) => ", and every prompt attends in int8 over an f16 cache".into(),
+                Some(n) => format!(", and a prompt of {n} tokens or more attends in int8 over an f16 cache"),
+            };
+            format!("on the card, the prompt multiplies int8 per row and per token{attn}, and prompt and decode take the card's fast exp, reciprocal root and divide in the norms, swiglu and attention")
+        }
+        WarpAt::Cpu { rows, int8_scores } => {
+            let rows = if rows { ", int8 rows" } else { "" };
+            let scores = if int8_scores { ", and int8 attention scores" } else { "" };
+            format!("on the CPU, the prompt takes a cheaper softmax{rows}{scores}")
+        }
+    };
+    format!("lemur: --warp-speed is on, level {level}: cheaper arithmetic ({gears}), and the text can differ from the default's")
+}
+
+/// The run's line on level 8's projections when --warp-q4h does not ask for the sidecar's 4-bit rows:
+/// held where the sidecar holds proj.q4h (`present`), else absent.
+fn proj_off_line(level: u8, present: bool) -> String {
+    if present {
+        format!("lemur: --warp-speed={level}: the projections stay level 7's int8: the sidecar's 4-bit projections (proj.q4h), which make some answers loop, are off unless --warp-q4h; the experts' 4-bit rows and top-k routing are as the level has them")
+    } else {
+        format!("lemur: --warp-speed={level}: the projections stay level 7's int8 (no proj.q4h in the .warp sidecar)")
+    }
+}
+
+/// The run's line on level 10's experts when --warp-q4h-experts does not ask for the sidecar's
+/// rotated rows: held where the sidecar holds expert.q4h (`present`), else absent.
+fn experts_off_line(level: u8, present: bool) -> String {
+    if present {
+        format!("lemur: --warp-speed={level}: the experts stay as level 9's: their rotated 4-bit rows (expert.q4h), not yet checked for looping answers, are off unless --warp-q4h-experts")
+    } else {
+        format!("lemur: --warp-speed={level}: the experts stay as level 9's (no expert.q4h in the .warp sidecar)")
+    }
+}
+
 /// Whether a held gear is asked for: its flag, or its environment twin (`HELD_GEARS`) at 1.
 fn gear_on(flag: bool, section: &str, env: &impl Fn(&str) -> Option<String>) -> bool {
     let twin = HELD_GEARS.iter().find(|g| g.section == section).map(|g| g.env);
@@ -459,6 +508,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// The stderr line chat writes as prompt `i` (from 1) is answered: its `n` tokens, from reading it
+/// to the first token, the decode rate, and what the experts did for it alone (`moved`).
+fn chat_line(i: usize, n: usize, first: std::time::Duration, decode: &str, moved: Option<&lemur::gpu::ExpertStats>) -> String {
+    let mut line = format!("lemur: chat prompt {i} — {n} tokens · first token {:.6} s · decode {decode}", first.as_secs_f64());
+    if let Some(m) = moved {
+        line += &format!(
+            " · experts copied in {} ({} MiB), for one chunk {}, on the CPU {}, evicted {}",
+            m.copied_in,
+            m.copied_bytes >> 20,
+            m.for_a_chunk,
+            m.on_cpu,
+            m.evicted
+        );
+    }
+    line
+}
+
+/// The decode rate after the first of `n` tokens, the first at `first` and the last at `last`.
+fn decode_text(first: std::time::Instant, last: Option<std::time::Instant>, n: usize) -> String {
+    match last {
+        Some(l) if n > 1 && l > first => format!("{:.1} tok/s over {} tokens", (n - 1) as f64 / (l - first).as_secs_f64(), n - 1),
+        _ => "— (one token)".into(),
+    }
+}
+
 /// Err with the one line a chat prompt of `n` tokens gets when it and `max_tokens` do not fit the
 /// loaded context: `ctx`, or without it the model's `native` one, which chat never stretches.
 fn chat_fit(n: usize, max_tokens: usize, ctx: Option<usize>, native: usize) -> Result<(), String> {
@@ -506,7 +580,10 @@ fn chat_cmd(c: &ChatArgs) -> ExitCode {
     };
     let native = model.net.cfg.ctx_max;
     let mut out = std::io::stdout().lock();
+    let mut asked = 0;
     for line in std::io::stdin().lock().lines() {
+        // The prompt's clock starts as its line is read: what a person typing waits for.
+        let received = std::time::Instant::now();
         let p = match line {
             Ok(l) => l.trim_end_matches('\r').to_owned(),
             Err(e) => {
@@ -518,6 +595,8 @@ fn chat_cmd(c: &ChatArgs) -> ExitCode {
         if p.trim().is_empty() {
             continue;
         }
+        // Numbered as the JSON lines are, a prompt that got an error line included.
+        asked += 1;
         args.prompt = Some(p.clone());
         let ids = prompt_ids(&model, &args);
         if let Err(e) = chat_fit(ids.len(), args.max_tokens, args.ctx, native) {
@@ -525,14 +604,28 @@ fn chat_cmd(c: &ChatArgs) -> ExitCode {
             let _ = out.flush();
             continue;
         }
+        let before = model.expert_stats();
         let mut answer = String::new();
-        if let Err(e) = model.generate(&ids, args.max_tokens, args.ignore_eos, |t| answer.push_str(t)) {
+        let (mut first, mut last, mut n) = (None, None, 0usize);
+        let r = model.generate(&ids, args.max_tokens, args.ignore_eos, |t| {
+            let now = std::time::Instant::now();
+            first.get_or_insert(now);
+            last = Some(now);
+            n += 1;
+            answer.push_str(t);
+        });
+        if let Err(e) = r {
             eprintln!("lemur: {e}");
             expert_report(&model);
             return ExitCode::from(EXIT_RUN_FAILED);
         }
         let _ = writeln!(out, "{}", serde_json::json!({ "prompt": p, "answer": answer }));
         let _ = out.flush();
+        if let Some(f) = first {
+            let moved = model.expert_stats().zip(before).map(|(now, then)| now.since(&then));
+            // stderr is unbuffered: the line is out before the next prompt is read.
+            eprintln!("{}", chat_line(asked, ids.len(), f - received, &decode_text(f, last, n), moved.as_ref()));
+        }
     }
     expert_report(&model);
     ExitCode::SUCCESS
@@ -1058,11 +1151,7 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     });
     let _ = writeln!(out);
     if let Some(f) = first {
-        let decode = match last {
-            Some(l) if n > 1 && l > f => format!("{:.1} tok/s over {} tokens", (n - 1) as f64 / (l - f).as_secs_f64(), n - 1),
-            _ => "— (one token)".into(),
-        };
-        eprintln!("{}", timing_line(f - ready, &decode));
+        eprintln!("{}", timing_line(f - ready, &decode_text(f, last, n)));
     }
     expert_report(&model);
     match r {
@@ -1207,7 +1296,19 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     }
     if let Some(WarpSpeed(level)) = a.warp_speed {
         match model.warp(level) {
-            Ok(true) => eprintln!("lemur: --warp-speed is on, level {level}: cheaper arithmetic (on a card, the prompt multiplies int8 per row and per token, from level 3 with int8 attention scores over an f16 cache, and prompt and decode take the card's fast exp, reciprocal root and divide in the norms, swiglu and attention; on the CPU, the prompt takes a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default's"),
+            Ok(true) => {
+                // Asked before the line is written, so it names the int8 attention the prompt runs.
+                if warp_int8_attn(a, |k| std::env::var(k).ok()) {
+                    model.set_warp_int8_attn(true);
+                }
+                let at = if model.warp_on_card() {
+                    WarpAt::Card { int8_attn_from: model.warp_int8_attn_from() }
+                } else {
+                    let (rows, int8_scores) = model.warp_cpu_int8();
+                    WarpAt::Cpu { rows, int8_scores }
+                };
+                eprintln!("{}", warp_on_line(level, at));
+            }
             Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
             Err(e) => {
                 eprintln!("lemur: {e}");
@@ -1237,7 +1338,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             }
             (Ok(None), WarpProj::Off) => {}
             (Ok(None), _) => eprintln!("lemur: --warp-q4h and --warp-a16 do nothing here: they need --warp-speed=8 or more, on a card"),
-            (Ok(Some(_)), WarpProj::Off) => eprintln!("lemur: --warp-speed={level}: the projections stay level 7's int8: the sidecar's 4-bit projections (proj.q4h), which make some answers loop, are off unless --warp-q4h; the experts' 4-bit rows and top-k routing are as the level has them"),
+            (Ok(Some(_)), WarpProj::Off) => eprintln!("{}", proj_off_line(level, model.warp_holds(lemur::q4h::SECTION))),
             (Ok(Some(0)), _) => eprintln!("lemur: --warp-speed={level}: the projections stay int8 (no proj.q4h in a .warp sidecar: warp-pack writes one)"),
             (Ok(Some(n)), WarpProj::A16) => eprintln!("lemur: --warp-speed={level}: --warp-a16: {n} matrices read decode and the prompt as rotated 4-bit rows, the prompt one f32 token at a time (W4A16); each down and the experts stay int8"),
             (Ok(Some(n)), _) if level >= 10 => eprintln!("lemur: --warp-speed={level}: {n} matrices of the dense body, down included, decode as rotated 4-bit rows; the prompt reads each down as int8"),
@@ -1280,15 +1381,12 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         }
         // From level 10 each expert's gate and up are the sidecar's rotated 4-bit rows (G23).
         model.set_warp_q4h_experts(warp_q4h_experts(a, |k| std::env::var(k).ok()));
-        if warp_int8_attn(a, |k| std::env::var(k).ok()) && model.set_warp_int8_attn(true) {
-            eprintln!("lemur: --warp-speed={level}: every prompt attends in int8 (--warp-int8-attn)");
-        }
         if model.warp_cpu_int8_held() {
             eprintln!("lemur: --warp-speed={level}: the CPU prompt's int8 attention scores are held, as they are slower there than f32 (--warp-int8-attn turns them on)");
         }
         match model.warp_rotated_experts(level) {
             Ok(None) => {}
-            Ok(Some(ExpertsQ4h::Held)) => eprintln!("lemur: --warp-speed={level}: the experts stay as level 9's: their rotated 4-bit rows (expert.q4h), not yet checked for looping answers, are off unless --warp-q4h-experts"),
+            Ok(Some(ExpertsQ4h::Held)) => eprintln!("{}", experts_off_line(level, model.warp_holds(lemur::q4h::EXPERT_SECTION))),
             Ok(Some(ExpertsQ4h::Took(0))) => eprintln!("lemur: --warp-speed={level}: the experts' gate and up stay as they were (no expert.q4h in a .warp sidecar: warp-pack writes one)"),
             Ok(Some(ExpertsQ4h::Took(n))) => eprintln!("lemur: --warp-speed={level}: {n} expert matrices, every expert's gate and up, read the prompt and decode as rotated 4-bit rows; each down stays as it was"),
             Err(e) => {
@@ -1480,6 +1578,37 @@ mod tests {
     use lemur::warp_held;
 
     #[test]
+    fn the_warp_banner_names_int8_attention_only_where_the_prompt_attends_in_int8() {
+        // The 30B on a 3090: INT8_PROMPT_WINS names no row for its shape, so no prompt attends in int8.
+        let moe = warp_on_line(3, WarpAt::Card { int8_attn_from: None });
+        assert!(moe.starts_with("lemur: --warp-speed is on, level 3: "), "scripts read the level here: {moe}");
+        assert!(!moe.contains("attention scores") && !moe.contains("attends in int8"), "the 30B's banner names no int8 attention: {moe}");
+        assert!(!moe.contains("on the CPU"), "a card run names no CPU gear: {moe}");
+        let small = warp_on_line(3, WarpAt::Card { int8_attn_from: Some(4096) });
+        assert!(small.contains("a prompt of 4096 tokens or more attends in int8 over an f16 cache"), "{small}");
+        let asked = warp_on_line(3, WarpAt::Card { int8_attn_from: Some(0) });
+        assert!(asked.contains("every prompt attends in int8 over an f16 cache"), "{asked}");
+        let cpu = warp_on_line(3, WarpAt::Cpu { rows: false, int8_scores: false });
+        assert!(!cpu.contains("int8") && !cpu.contains("card"), "a CPU run with neither int8 gear names none: {cpu}");
+        let cpu8 = warp_on_line(3, WarpAt::Cpu { rows: true, int8_scores: true });
+        assert!(cpu8.contains("int8 rows") && cpu8.contains("int8 attention scores"), "{cpu8}");
+    }
+
+    #[test]
+    fn a_held_gear_is_named_only_where_the_sidecar_holds_its_section() {
+        let held = proj_off_line(8, true);
+        assert!(held.contains("off unless --warp-q4h"), "{held}");
+        let absent = proj_off_line(8, false);
+        assert!(!absent.contains("off unless"), "a sidecar with no proj.q4h holds nothing: {absent}");
+        assert!(absent.contains("no proj.q4h in the .warp sidecar"), "{absent}");
+        let held = experts_off_line(10, true);
+        assert!(held.contains("off unless --warp-q4h-experts"), "{held}");
+        let absent = experts_off_line(10, false);
+        assert!(!absent.contains("off unless"), "a sidecar with no expert.q4h holds nothing: {absent}");
+        assert!(absent.contains("no expert.q4h in the .warp sidecar"), "{absent}");
+    }
+
+    #[test]
     fn the_experts_line_says_which_ran_as_4_bit_on_the_card_and_which_as_q8_on_the_cpu() {
         const MIB: u64 = 1 << 20;
         let s = lemur::gpu::ExpertStats { chosen: 100, in_vram: 70, on_cpu: 30, held: 400, held_bytes: 6000 * MIB, asked_bytes: 6144 * MIB, q4: true, ..Default::default() };
@@ -1613,6 +1742,21 @@ mod tests {
     fn the_timing_line_gives_ready_to_first_token_to_the_microsecond() {
         let line = timing_line(std::time::Duration::from_micros(5_347), "— (one token)");
         assert_eq!(line, "lemur: timing — ready → first token 0.005347 s, decode — (one token)");
+    }
+
+    #[test]
+    fn a_chat_prompt_s_line_gives_its_tokens_first_token_decode_and_the_experts_it_moved() {
+        let first = std::time::Duration::from_micros(410_250);
+        let moved = lemur::gpu::ExpertStats { copied_in: 812, copied_bytes: 2_101 << 20, for_a_chunk: 3, on_cpu: 40, evicted: 0, ..Default::default() };
+        assert_eq!(
+            chat_line(2, 240, first, "75.2 tok/s over 23 tokens", Some(&moved)),
+            "lemur: chat prompt 2 — 240 tokens · first token 0.410250 s · decode 75.2 tok/s over 23 tokens · experts copied in 812 (2101 MiB), for one chunk 3, on the CPU 40, evicted 0"
+        );
+        assert_eq!(
+            chat_line(1, 7, first, "— (one token)", None),
+            "lemur: chat prompt 1 — 7 tokens · first token 0.410250 s · decode — (one token)",
+            "no expert budget: no experts part"
+        );
     }
 
     #[test]

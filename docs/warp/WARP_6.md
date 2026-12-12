@@ -65,6 +65,8 @@ lemur's banner, verbatim:
 
 On the 30B the prompt's attention stays in half precision; lemur's 8-bit attention runs only where it was measured to win, which so far is the 0.6B, or when asked with --warp-int8-attn.
 
+lemur's banner from build 17a398e names only the gears that run; these examples were captured at ea8b244.
+
 ## Over these examples
 
 | measure | value |
