@@ -3709,6 +3709,8 @@ pub struct ExpertStats {
     pub card_routed: u64,
     /// Experts decode ran with gate and up as their rotated 4-bit rows (level 10, `Gpu::experts_q4h`).
     pub q4h_runs: u64,
+    /// The card's experts are the 4-bit gear's (`Gpu::experts_q4`); those on the CPU stay Q8_0.
+    pub q4: bool,
 }
 
 impl ExpertStats {
@@ -5016,7 +5018,7 @@ impl Gpu {
             _ => 0,
         };
         let mats_copied = c.stats.mats_copied + ring;
-        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, margin: c.margin(), from_arena, arena_bytes, mats_copied, ..c.stats }
+        ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, margin: c.margin(), from_arena, arena_bytes, mats_copied, q4: c.q4.is_some(), ..c.stats }
     }
 
     /// What the expert cache did with decode's choices alone, once a prompt has been read.

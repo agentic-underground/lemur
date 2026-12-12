@@ -71,10 +71,15 @@ pub struct Run {
 
 impl Run {
     pub fn spawn(cmd: &mut Command) -> Run {
+        Run::fed(cmd, Stdio::null())
+    }
+
+    /// [`Run::spawn`], reading `stdin` instead of nothing.
+    pub fn fed(cmd: &mut Command, stdin: Stdio) -> Run {
         let child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .process_group(0)
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start {:?}: {e}", cmd.get_program()));
@@ -89,6 +94,11 @@ impl Run {
     /// The child's stdout, to read while it runs; [`Run::wait`] then returns none of it.
     pub fn take_stdout(&mut self) -> std::process::ChildStdout {
         self.child.as_mut().expect("a running child").stdout.take().expect("stdout not yet taken")
+    }
+
+    /// The child's stdin, when it was fed [`Stdio::piped`], to write while it runs.
+    pub fn take_stdin(&mut self) -> std::process::ChildStdin {
+        self.child.as_mut().expect("a running child").stdin.take().expect("a piped stdin not yet taken")
     }
 
     /// Whether the child has exited, without waiting.

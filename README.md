@@ -156,6 +156,8 @@ A lossy mode is only useful if someone checks it still makes sense. The sense ra
 
 A level that misses its threshold does not ship. The fix is to remove a shortcut, never to lower the bar. `lemur score` is the first piece of the rail, and it is on main.
 
+**Part B: beyond the gearbox.** On long documents, 16k to 121,700 tokens, STRICT is still behind llama.cpp. [Part B](docs/WARP_PART_B.md) is the design for closing that gap and for taking warp further on long documents, with a sense rail of its own. None of it is built yet.
+
 ## Quick start
 
 ```sh
@@ -226,7 +228,7 @@ In lemur's own test, that refusal took 0.16 s, before anything loaded, and the l
 
 ## Go deeper
 
-[placement](docs/placement.md) · [trace](docs/trace.md) · [tune](docs/tune.md) · [bench](docs/bench.md) · [models](docs/models.md) · [status](docs/status.md)
+[placement](docs/placement.md) · [trace](docs/trace.md) · [tune](docs/tune.md) · [bench](docs/bench.md) · [models](docs/models.md) · [status](docs/status.md) · [part B](docs/WARP_PART_B.md)
 
 ## Acknowledgements
 

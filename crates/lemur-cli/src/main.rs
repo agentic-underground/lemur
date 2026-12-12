@@ -35,7 +35,7 @@ impl WarpSpeed {
 }
 
 /// The levels built so far, the library's; the rest of 1 to 10 are refused until they are.
-use lemur::{warp_is_built, ExpertsQ4h, WarpHeld, WarpProj, HELD_GEARS, WARP_BUILT, WARP_HELD};
+use lemur::{warp_is_built, ExpertsQ4h, StaticScales, WarpHeld, WarpProj, HELD_GEARS, WARP_BUILT, WARP_HELD};
 
 /// The run's timing line: ready to first token in seconds to the microsecond, since a small
 /// model's first token comes a few milliseconds after READY, and the decode rate.
@@ -64,6 +64,12 @@ fn warp_proj(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> WarpProj {
 /// Whether level 7 and up take TEAL's thresholds: --warp-teal, or its environment twin.
 fn warp_teal(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
     gear_on(a.warp_teal, lemur::teal::SECTION, &env)
+}
+
+/// Whether level 4 and up round the prompt at the sidecar's static act.clip scales: --warp-clip, or
+/// its environment twin.
+fn warp_clip(a: &RunArgs, env: impl Fn(&str) -> Option<String>) -> bool {
+    gear_on(a.warp_clip, lemur::clip::SECTION, &env)
 }
 
 /// Whether level 10 takes a MoE model's rotated 4-bit experts: --warp-q4h-experts, or its twin.
@@ -179,6 +185,18 @@ enum Cmd {
     /// Write the model's `.warp` sidecar ahead of time: the data `--warp-speed`'s gears derive from
     /// the weights once (4-bit experts and the like), beside the model as <model>.warp.
     WarpPack(WarpPackArgs),
+    /// Answer several prompts with one loaded model: each stdin line is a prompt, answered as it
+    /// arrives with one JSON line on stdout, {"prompt": …, "answer": …}, or {"prompt": …, "error": …}
+    /// when it does not fit the context. Takes `run`'s flags but --prompt, and sizes the context from
+    /// them; each answer is the one `lemur run` gives its prompt alone.
+    Chat(ChatArgs),
+}
+
+#[derive(clap::Args)]
+struct ChatArgs {
+    /// `lemur run`'s flags, but --prompt and --prompt-file.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "RUN FLAGS")]
+    run: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -347,6 +365,11 @@ struct RunArgs {
     /// is the same.
     #[arg(long = "warp-q4h-experts")]
     warp_q4h_experts: bool,
+    /// From --warp-speed=4: the prompt's norms round its tokens at the sidecar's static scales
+    /// (act.clip), which make some answers loop and are off by default; off, each prompt token keeps
+    /// its own int8 scale. LEMUR_WARP_CLIP=1 is the same.
+    #[arg(long = "warp-clip")]
+    warp_clip: bool,
     /// From --warp-speed=3: every prompt attends in int8, not only on the cards and lengths where
     /// int8 was measured to beat f16 (elsewhere a warp prompt attends in f16, as level 1 does). For
     /// timing the two on a card not yet measured. LEMUR_WARP_INT8_ATTN=1 is the same.
@@ -428,7 +451,87 @@ fn main() -> ExitCode {
         }
         Cmd::Tune(args) => tune_cmd(&args),
         Cmd::WarpPack(args) => warp_pack_cmd(&args),
+        Cmd::Chat(args) => chat_cmd(&args),
     }
+}
+
+/// Err with the one line a chat prompt of `n` tokens gets when it and `max_tokens` do not fit the
+/// loaded context: `ctx`, or without it the model's `native` one, which chat never stretches.
+fn chat_fit(n: usize, max_tokens: usize, ctx: Option<usize>, native: usize) -> Result<(), String> {
+    let need = n + max_tokens;
+    let (limit, what) = match ctx {
+        Some(c) => (c, format!("--ctx {c}")),
+        None => (native, format!("this model's native context of {native} tokens (--ctx reaches further)")),
+    };
+    if need <= limit {
+        return Ok(());
+    }
+    Err(format!(
+        "the prompt ({n} tokens) and --max-tokens {max_tokens} need {need} tokens, past {what}; prompts of up to {} tokens fit",
+        limit.saturating_sub(max_tokens)
+    ))
+}
+
+/// `lemur chat`: each stdin line a prompt, answered by the one placed model as it arrives, a JSON
+/// line each, flushed.
+fn chat_cmd(c: &ChatArgs) -> ExitCode {
+    use std::io::BufRead;
+    // run's flags, with an empty prompt: the context and placement are sized from the flags, as a
+    // run's are, and never by reading ahead on stdin.
+    let argv = ["lemur".to_owned(), "run".to_owned()].into_iter().chain(c.run.iter().cloned()).chain(["--prompt".to_owned(), String::new()]);
+    let mut args = match parse_cli(argv) {
+        Ok(Cli { cmd: Cmd::Run(a) }) => a,
+        Ok(_) => unreachable!("parsed as run"),
+        Err(e) => e.exit(),
+    };
+    if args.trace || args.frames {
+        eprintln!("lemur: chat does not take --trace or --frames: each answer is a JSON line");
+        return ExitCode::from(EXIT_BAD_PLACEMENT);
+    }
+    if let Some(line) = args.warp_speed.and_then(held_line) {
+        eprintln!("{line}");
+    }
+    let (place, _, opened) = match prepare(&mut args, |_| None) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    drop(opened);
+    let model = match placed(&args, place) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    let native = model.net.cfg.ctx_max;
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let p = match line {
+            Ok(l) => l.trim_end_matches('\r').to_owned(),
+            Err(e) => {
+                eprintln!("lemur: chat: reading a prompt on stdin: {e}");
+                expert_report(&model);
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        };
+        if p.trim().is_empty() {
+            continue;
+        }
+        args.prompt = Some(p.clone());
+        let ids = prompt_ids(&model, &args);
+        if let Err(e) = chat_fit(ids.len(), args.max_tokens, args.ctx, native) {
+            let _ = writeln!(out, "{}", serde_json::json!({ "prompt": p, "error": e }));
+            let _ = out.flush();
+            continue;
+        }
+        let mut answer = String::new();
+        if let Err(e) = model.generate(&ids, args.max_tokens, args.ignore_eos, |t| answer.push_str(t)) {
+            eprintln!("lemur: {e}");
+            expert_report(&model);
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+        let _ = writeln!(out, "{}", serde_json::json!({ "prompt": p, "answer": answer }));
+        let _ = out.flush();
+    }
+    expert_report(&model);
+    ExitCode::SUCCESS
 }
 
 /// `lemur warp-pack`: one line a section made or skipped, then where the sidecar went.
@@ -1097,10 +1200,12 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 return Err(ExitCode::from(EXIT_NO_VRAM));
             }
         }
+        model.set_warp_clip(warp_clip(a, |k| std::env::var(k).ok()));
         match model.warp_clip(level) {
             Ok(None) => {}
-            Ok(Some(0)) => eprintln!("lemur: --warp-speed={level}: each prompt token keeps its own int8 scale (no act.clip in a .warp sidecar: warp-pack --calib FILE writes one)"),
-            Ok(Some(n)) => eprintln!("lemur: --warp-speed={level}: {n} norms round the prompt's tokens at the sidecar's static act.clip scales, in the same pass"),
+            Ok(Some(StaticScales::Held)) => eprintln!("lemur: --warp-speed={level}: each prompt token keeps its own int8 scale: the sidecar's static scales (act.clip) make some answers loop; --warp-clip turns them on"),
+            Ok(Some(StaticScales::Took(0))) => eprintln!("lemur: --warp-speed={level}: each prompt token keeps its own int8 scale (no act.clip in a .warp sidecar: warp-pack --calib FILE writes one)"),
+            Ok(Some(StaticScales::Took(n))) => eprintln!("lemur: --warp-speed={level}: {n} norms round the prompt's tokens at the sidecar's static act.clip scales, in the same pass"),
             Err(e) => {
                 eprintln!("lemur: {e}");
                 return Err(ExitCode::from(EXIT_NO_VRAM));
@@ -1188,6 +1293,27 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     Ok(model)
 }
 
+/// The run's line on its experts: what was chosen and where each choice ran, and what the card holds.
+/// With the 4-bit gear it names the mix: the card's experts in 4 bits within the budget asked, the
+/// CPU's in Q8_0.
+fn experts_line(s: &lemur::gpu::ExpertStats) -> String {
+    let (cpu, held) = if s.q4 {
+        (" as Q8_0", format!("{} as 4-bit ({} of {} MiB asked)", s.held, s.held_bytes >> 20, s.asked_bytes >> 20))
+    } else {
+        ("", format!("{} ({} MiB)", s.held, s.held_bytes >> 20))
+    };
+    format!(
+        "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), copied for one chunk {}, on the CPU {}{cpu}; evicted {}, holding {held}",
+        s.chosen,
+        s.in_vram,
+        s.copied_in,
+        s.copied_bytes >> 20,
+        s.for_a_chunk,
+        s.on_cpu,
+        s.evicted,
+    )
+}
+
 /// What the experts did over the run, on stderr, and their use counts saved for the next; and what
 /// TEAL zeroed in decode (G24).
 fn expert_report(model: &lemur::Model) {
@@ -1195,18 +1321,7 @@ fn expert_report(model: &lemur::Model) {
         eprintln!("lemur: TEAL — decode zeroed {z} of {n} matrix inputs ({:.1}%)", 100.0 * z as f64 / n as f64);
     }
     if let Some(s) = model.expert_stats() {
-        eprintln!(
-            "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), copied for one chunk {}, on the CPU {}; evicted {}, holding {} ({} MiB)",
-            s.chosen,
-            s.in_vram,
-            s.copied_in,
-            s.copied_bytes >> 20,
-            s.for_a_chunk,
-            s.on_cpu,
-            s.evicted,
-            s.held,
-            s.held_bytes >> 20
-        );
+        eprintln!("{}", experts_line(&s));
         if s.arena_bytes > 0 {
             eprintln!("lemur: experts — {} of {} matrices copied from the pinned arena ({} MiB)", s.from_arena, s.mats_copied, s.arena_bytes >> 20);
         }
@@ -1349,6 +1464,18 @@ fn serde_json_string(r: &lemur_trace::Report) -> String {
 mod tests {
     use super::*;
     use lemur::warp_held;
+
+    #[test]
+    fn the_experts_line_says_which_ran_as_4_bit_on_the_card_and_which_as_q8_on_the_cpu() {
+        const MIB: u64 = 1 << 20;
+        let s = lemur::gpu::ExpertStats { chosen: 100, in_vram: 70, on_cpu: 30, held: 400, held_bytes: 6000 * MIB, asked_bytes: 6144 * MIB, q4: true, ..Default::default() };
+        let line = experts_line(&s);
+        for want in ["holding 400 as 4-bit (6000 of 6144 MiB asked)", "on the CPU 30 as Q8_0"] {
+            assert!(line.contains(want), "the 4-bit mix is not legible, no {want:?} in {line:?}");
+        }
+        let q8 = experts_line(&lemur::gpu::ExpertStats { q4: false, ..s });
+        assert!(!q8.contains("4-bit") && !q8.contains("Q8_0"), "a run without the 4-bit gear names a mix: {q8:?}");
+    }
 
     fn run_args(args: &[&str]) -> RunArgs {
         let mut argv = vec!["lemur", "run", "--model", "m", "--prompt", "p"];
@@ -1504,12 +1631,21 @@ mod tests {
     }
 
     #[test]
+    fn level_4s_act_clip_scales_are_off_unless_warp_clip_asks_by_flag_or_environment() {
+        let none = |_: &str| None;
+        assert!(!warp_clip(&run_args(&[]), none), "act.clip is off by default: it makes some answers loop");
+        assert!(warp_clip(&run_args(&["--warp-clip"]), none));
+        assert!(warp_clip(&run_args(&[]), |k: &str| (k == "LEMUR_WARP_CLIP").then(|| "1".to_string())), "a rail's child inherits LEMUR_WARP_CLIP=1");
+        assert!(!warp_clip(&run_args(&[]), |_: &str| Some("0".to_string())), "only 1 turns the twin on");
+    }
+
+    #[test]
     fn run_help_lists_the_held_gears_with_their_flags_and_never_the_way_past_a_held_level() {
         let help = match parse_cli(["lemur", "run", "--help"].into_iter().map(String::from)) {
             Err(e) => e.to_string().split_whitespace().collect::<Vec<_>>().join(" "),
             Ok(_) => panic!("lemur run --help did not print help"),
         };
-        assert!(help.contains("Held gears, off at every level unless asked: proj.q4h (--warp-q4h: its 4-bit projections make some answers loop); act.teal (--warp-teal: its thresholds make some answers loop); expert.q4h (--warp-q4h-experts: its rotated 4-bit experts are not yet checked for looping answers)."), "{help}");
+        assert!(help.contains("Held gears, off at every level unless asked: proj.q4h (--warp-q4h: its 4-bit projections make some answers loop); act.teal (--warp-teal: its thresholds make some answers loop); expert.q4h (--warp-q4h-experts: its rotated 4-bit experts are not yet checked for looping answers); act.clip (--warp-clip: its static prompt scales make some answers loop)."), "{help}");
         assert!(help.contains(&format!("Built so far: 1 to {WARP_BUILT}")), "{help}");
         assert!(!help.contains("held: 8"), "level 8 is not held: its looping gear is");
         assert!(!help.contains("LEMUR_WARP_HELD"), "the way past a held level is ours, not the help's");

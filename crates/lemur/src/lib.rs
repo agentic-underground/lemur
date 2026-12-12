@@ -78,6 +78,8 @@ pub struct Model {
     warp_planned: bool,
     /// Whether level 10 takes a MoE model's rotated 4-bit experts (`set_warp_q4h_experts`): off.
     experts_q4h_on: bool,
+    /// Whether level 4 and up round the prompt at the sidecar's static act.clip scales (`set_warp_clip`): off.
+    clip_on: bool,
     /// The card's experts run in 4 bits from the sidecar (`warp_experts`): warp level 5.
     q4: bool,
     /// MoE layers pruned by the sidecar's keep-lists (`warp_prune`, REAP): warp level 7.
@@ -187,13 +189,23 @@ pub struct HeldGear {
     pub env: &'static str,
 }
 
-/// The held gears: level 8's rotated 4-bit projections, level 7's TEAL thresholds, and level 10's
-/// rotated 4-bit experts on a MoE model.
-pub const HELD_GEARS: [HeldGear; 3] = [
+/// The held gears: level 8's rotated 4-bit projections, level 7's TEAL thresholds, level 10's
+/// rotated 4-bit experts on a MoE model, and level 4's static prompt scales.
+pub const HELD_GEARS: [HeldGear; 4] = [
     HeldGear { section: q4h::SECTION, why: "its 4-bit projections make some answers loop", flag: "--warp-q4h", env: "LEMUR_WARP_Q4H" },
     HeldGear { section: teal::SECTION, why: "its thresholds make some answers loop", flag: "--warp-teal", env: "LEMUR_WARP_TEAL" },
     HeldGear { section: q4h::EXPERT_SECTION, why: "its rotated 4-bit experts are not yet checked for looping answers", flag: "--warp-q4h-experts", env: "LEMUR_WARP_Q4H_EXPERTS" },
+    HeldGear { section: clip::SECTION, why: "its static prompt scales make some answers loop", flag: "--warp-clip", env: "LEMUR_WARP_CLIP" },
 ];
+
+/// What level 4 did with the sidecar's static prompt scales (`Model::warp_clip`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticScales {
+    /// Held: not asked for (`set_warp_clip`), so each prompt token keeps its own int8 scale.
+    Held,
+    /// Taken: how many norms took a scale (0 with no act.clip section).
+    Took(usize),
+}
 
 /// What level 10 did with a MoE model's rotated 4-bit experts (`Model::warp_rotated_experts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +372,7 @@ impl Model {
             teal_on: false,
             warp_planned: false,
             experts_q4h_on: false,
+            clip_on: false,
             q4: false,
             pruned: 0,
             teal: None,
@@ -656,6 +669,12 @@ impl Model {
         self.experts_q4h_on = on;
     }
 
+    /// Whether level 4 and up round the prompt at the sidecar's static act.clip scales (`HELD_GEARS`):
+    /// off unless this turns them on. Call before `warp_clip`.
+    pub fn set_warp_clip(&mut self, on: bool) {
+        self.clip_on = on;
+    }
+
     /// Whether every prompt attends in int8 at warp level 3 and up: on the card, not only where int8
     /// was measured to beat f16 (`gpu::int8_prompt_attn`); on the CPU at all, where its int8 scores
     /// are otherwise held (`qwen3::cpu_int8_attn`). For timing the two. True when a card took it, or
@@ -701,15 +720,20 @@ impl Model {
     /// that feeds the prompt's int8 tokens rounds them in the same pass, at the static scale the
     /// model's `.warp` sidecar holds for that layer and site (`clip`, written by `warp-pack --calib`),
     /// instead of a second pass finding each token's maximum (`gpu::Gpu::static_scales`). A token past
-    /// its clip saturates. How many norms took a scale (0 with no `act.clip` section); None below
-    /// level 4 and with no card, where the gear does not apply.
-    pub fn warp_clip(&mut self, level: u8) -> Result<Option<usize>, String> {
+    /// its clip saturates. A held gear (`HELD_GEARS`): unless `set_warp_clip` asked, a sidecar's
+    /// act.clip is held and each prompt token keeps its own scale. None below level 4 and with no
+    /// card, where the gear does not apply.
+    pub fn warp_clip(&mut self, level: u8) -> Result<Option<StaticScales>, String> {
         if level < 4 || self.gpu.is_none() {
             return Ok(None);
         }
-        let Some(side) = self.warp_sidecar()? else { return Ok(Some(0)) };
-        let Some(clip) = clip::Clip::read(&side)? else { return Ok(Some(0)) };
-        Ok(self.gpu.as_mut().map(|g| g.static_scales(|li, site| clip.scale(li, site))))
+        let Some(side) = self.warp_sidecar()? else { return Ok(Some(StaticScales::Took(0))) };
+        if !self.clip_on && side.names().any(|n| n == clip::SECTION) {
+            self.hold(4, clip::SECTION)?;
+            return Ok(Some(StaticScales::Held));
+        }
+        let Some(clip) = clip::Clip::read(&side)? else { return Ok(Some(StaticScales::Took(0))) };
+        Ok(self.gpu.as_mut().map(|g| StaticScales::Took(g.static_scales(|li, site| clip.scale(li, site)))))
     }
 
     /// G23, warp level 8, after `warp` took on the card: each layer's q, k, v, o, and a dense layer's
