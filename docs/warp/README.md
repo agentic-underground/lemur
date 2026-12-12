@@ -9,6 +9,11 @@ One page per WARP_SPEED level for Qwen3-30B-A3B on an RTX 3090: how far each lev
 | 3 `int8-attn` | passes its sense rail at build `0afac1b` | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_3](WARP_3.md) |
 | 4 `route6` | fails its sense rail at build `58a8fc9` | 10 of 25: tiny, short | 97.1% | 1 of 10 | [WARP_4](WARP_4.md) |
 | 5 `int4` | fails its sense rail at build `0afac1b` | 10 of 25: tiny, short | 97.2% | 0 of 10 | [WARP_5](WARP_5.md) |
+| 6 `intexp` | fails its sense rail at build `0afac1b` | 10 of 25: tiny, short | 97.1% | 1 of 10 | [WARP_6](WARP_6.md) |
+| 7 `prune` | fails its sense rail at build `0afac1b` | 10 of 25: tiny, short | 85.6% | 1 of 10 | [WARP_7](WARP_7.md) |
+| 8 `route4` | fails its sense rail at build `5c86a86` | 10 of 25: tiny, short | 86.5% | 0 of 10 | [WARP_8](WARP_8.md) |
+| 9 `int8-pv` | fails its sense rail at build `0afac1b` | 10 of 25: tiny, short | 86.5% | 0 of 10 | [WARP_9](WARP_9.md) |
+| 10 `max` | quality check not yet run | 10 of 25: tiny, short | 86.5% | 0 of 10 | [WARP_10](WARP_10.md) |
 
 ## Sources and licences
 
