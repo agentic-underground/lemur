@@ -679,6 +679,8 @@ The kernel cache, timed on the same RTX 3090. A first launch keeps no kernel cac
 
 **With the kernel cache warm, lemur reaches its first token 0.68 to 0.78 s after the container is spawned, against 5.83 to 6.00 s on a first launch.** From ready to the first token is the same either way: the cache changes how lemur starts, not how fast it reads the prompt.
 
+**How much of a repeat launch is the container.** Timed on its own on the same server and card, Docker 29.9.1 starts a container that runs nothing to its first process in a median 278 ms, 430 ms with the card attached and 440 ms with lemur's own launch flags, over 10 rounds taken in rotation, 1-minute load 2.2–2.5. That is about 57% of STRICT's 0.775 s repeat launch above, which leaves about 0.335 s for lemur itself. The two figures were taken in different sessions, so that remainder is good to about ±0.1 s. No other runtime was timed beside it.
+
 Peak VRAM was not sampled: lemur ran in a container.
 
 ## WARP_SPEED on Qwen3-0.6B on the CPU, beta — lemur at `f62fa45`, level 3 at `b407a98`
