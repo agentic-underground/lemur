@@ -515,11 +515,12 @@ fn chat_line(i: usize, n: usize, first: std::time::Duration, decode: &str, moved
     let mut line = format!("lemur: chat prompt {i} — {n} tokens · first token {:.6} s · decode {decode}", first.as_secs_f64());
     if let Some(m) = moved {
         line += &format!(
-            " · experts copied in {} ({} MiB), for one chunk {}, on the CPU {}, evicted {}",
+            " · experts copied in {}, for one chunk {}, on the CPU {}, uploaded {} ({} MiB), evicted {}",
             m.copied_in,
-            m.copied_bytes >> 20,
             m.for_a_chunk,
             m.on_cpu,
+            m.uploaded,
+            m.uploaded_bytes >> 20,
             m.evicted
         );
     }
@@ -1444,13 +1445,14 @@ fn experts_line(s: &lemur::gpu::ExpertStats) -> String {
         ("", format!("{} ({} MiB)", s.held, s.held_bytes >> 20))
     };
     format!(
-        "lemur: experts — chosen {}, in VRAM {}, copied in {} ({} MiB), copied for one chunk {}, on the CPU {}{cpu}; evicted {}, holding {held}",
+        "lemur: experts — chosen {}, in VRAM {}, copied in {}, copied for one chunk {}, on the CPU {}{cpu}; uploaded {} ({} MiB), evicted {}, holding {held}",
         s.chosen,
         s.in_vram,
         s.copied_in,
-        s.copied_bytes >> 20,
         s.for_a_chunk,
         s.on_cpu,
+        s.uploaded,
+        s.uploaded_bytes >> 20,
         s.evicted,
     )
 }
@@ -1481,12 +1483,13 @@ fn expert_report(model: &lemur::Model) {
     }
     if let Some(s) = model.decode_expert_stats() {
         eprintln!(
-            "lemur: experts in decode — chosen {}, in VRAM {}, copied in {} ({} MiB), on the CPU {}; evicted {}",
+            "lemur: experts in decode — chosen {}, in VRAM {}, copied in {}, on the CPU {}; uploaded {} ({} MiB), evicted {}",
             s.chosen,
             s.in_vram,
             s.copied_in,
-            s.copied_bytes >> 20,
             s.on_cpu,
+            s.uploaded,
+            s.uploaded_bytes >> 20,
             s.evicted
         );
     }
@@ -1776,10 +1779,10 @@ mod tests {
     #[test]
     fn a_chat_prompt_s_line_gives_its_tokens_first_token_decode_and_the_experts_it_moved() {
         let first = std::time::Duration::from_micros(410_250);
-        let moved = lemur::gpu::ExpertStats { copied_in: 812, copied_bytes: 2_101 << 20, for_a_chunk: 3, on_cpu: 40, evicted: 0, ..Default::default() };
+        let moved = lemur::gpu::ExpertStats { copied_in: 812, copied_bytes: 2_101 << 20, uploaded: 1_210, uploaded_bytes: 5_789 << 20, for_a_chunk: 3, on_cpu: 40, evicted: 0, ..Default::default() };
         assert_eq!(
             chat_line(2, 240, first, "75.2 tok/s over 23 tokens", Some(&moved)),
-            "lemur: chat prompt 2 — 240 tokens · first token 0.410250 s · decode 75.2 tok/s over 23 tokens · experts copied in 812 (2101 MiB), for one chunk 3, on the CPU 40, evicted 0"
+            "lemur: chat prompt 2 — 240 tokens · first token 0.410250 s · decode 75.2 tok/s over 23 tokens · experts copied in 812, for one chunk 3, on the CPU 40, uploaded 1210 (5789 MiB), evicted 0"
         );
         assert_eq!(
             chat_line(1, 7, first, "— (one token)", None),

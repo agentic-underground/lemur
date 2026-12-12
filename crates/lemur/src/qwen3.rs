@@ -3808,6 +3808,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_bytes_a_prompt_uploads_count_every_expert_it_copied_to_the_card_by_any_route() {
+        let _card = crate::gpu::card_alone();
+        // With room for every expert and none evicted, every expert the card holds after the prompt
+        // was copied to it during the prompt: chosen, or copied ahead of its layer (G13's prefetch,
+        // which the prompt's length turns on). So what the run reports uploading is what it holds,
+        // and an upload route left uncounted shows as a shortfall.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0d1d);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        gpu.cache_experts(u64::MAX / 2, None).unwrap();
+        gpu.prompt_begins(tokens.len());
+        gpu.begin(384).unwrap();
+        let mut s = net.session(384, KvType::F32);
+        net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+        let st = gpu.expert_stats();
+        assert!(st.prefetched > 0 && st.evicted == 0 && st.held > 0, "the case under test: copies ahead of their layer, nothing evicted: {st:?}");
+        assert_eq!(
+            (st.uploaded, st.uploaded_bytes),
+            (st.held, st.held_bytes),
+            "the run uploaded every expert it holds, by any route: {} prefetched, {} copied in ({} bytes)",
+            st.prefetched,
+            st.copied_in,
+            st.copied_bytes
+        );
+    }
+
+    #[test]
     fn experts_copied_from_the_pinned_arena_read_the_prompt_to_the_same_bits_as_experts_repacked_as_they_go() {
         let _card = crate::gpu::card_alone();
         // With no budget every expert is copied for its chunk, with room for three residents are

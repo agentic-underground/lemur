@@ -64,12 +64,12 @@ fn warm_err(extra: &[&str], tokens: usize, tag: &str) -> (serde_json::Value, Str
 }
 
 /// What the expert cache did, from the run's stderr line `lemur: experts — chosen N, in VRAM N,
-/// copied in N (N MiB), copied for one chunk N, on the CPU N; evicted N, holding N (N MiB)`.
+/// copied in N, copied for one chunk N, on the CPU N; uploaded N (N MiB), evicted N, holding N (N MiB)`.
 struct CacheLine {
     chosen: u64,
     in_vram: u64,
     copied_in: u64,
-    copied_mib: u64,
+    uploaded_mib: u64,
     for_a_chunk: u64,
     on_cpu: u64,
     held_mib: u64,
@@ -85,7 +85,8 @@ fn cache_line(stderr: &str) -> CacheLine {
         chosen: after("chosen"),
         in_vram: after("in VRAM"),
         copied_in: after("copied in"),
-        copied_mib: after("("),
+        // The first parenthesis on the line is the uploaded total's MiB.
+        uploaded_mib: after("("),
         for_a_chunk: after("copied for one chunk"),
         on_cpu: after("on the CPU"),
         held_mib: line.rsplit('(').next().and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("no held MiB in {line:?}")),
@@ -197,7 +198,7 @@ fn a_person_gives_the_card_to_the_experts_a_run_uses() {
         r[r.len() / 2]
     };
     let (rs, rc, rcold) = (median(&splits), median(&caches), median(&colds));
-    let copied: Vec<u64> = cold_lines.iter().map(|c| c.copied_mib).collect();
+    let copied: Vec<u64> = cold_lines.iter().map(|c| c.uploaded_mib).collect();
     println!("MoE expert cache, median of 3 alternated — split {rs:.1} tok/s, {vs:.0} MiB · with 8 GiB of experts and earlier counts {rc:.1} tok/s, {vc:.0} MiB · with no counts {rcold:.1} tok/s, copying in {copied:?} MiB");
     assert!(!timed || rc >= 1.2 * rs, "with earlier counts the expert cache decoded at {rc} tok/s, the split at {rs}");
 }
@@ -264,7 +265,7 @@ fn a_person_runs_a_moe_twice_and_the_counts_keep_both_runs() {
         c1.chosen,
         "every choice is one of in VRAM, copied in, copied for one chunk or on the CPU"
     );
-    assert!(c1.copied_in > 0 && c1.copied_mib >= c1.copied_in * 4, "{} experts copied in as {} MiB", c1.copied_in, c1.copied_mib);
+    assert!(c1.copied_in > 0 && c1.uploaded_mib >= c1.copied_in * 4, "{} experts copied in, {} MiB uploaded", c1.copied_in, c1.uploaded_mib);
 
     // The second run makes the same choices, and the file keeps both runs': nothing it carried is lost.
     let (second, second_text, _) = warm_err(&args, 128, "use2");
@@ -662,5 +663,5 @@ fn a_person_asks_for_warp_int4_and_the_experts_run_in_4_bits_from_the_sidecar() 
     let lower = text.to_lowercase();
     let named = ["red", "blue", "yellow", "green"].iter().filter(|c| lower.contains(*c)).count();
     assert!(named >= 2, "the answer names primary colours: {text:?}");
-    println!("int4 — {} chosen, {} copied in ({} MiB), 0 on the CPU: {text:?}", c.chosen, c.copied_in, c.copied_mib);
+    println!("int4 — {} chosen, {} copied in, {} MiB uploaded, 0 on the CPU: {text:?}", c.chosen, c.copied_in, c.uploaded_mib);
 }

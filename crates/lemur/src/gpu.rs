@@ -3930,6 +3930,10 @@ pub struct ExpertStats {
     pub in_vram: u64,
     pub copied_in: u64,
     pub copied_bytes: u64,
+    /// Every expert copied to the card and its bytes, by any route: a choice copied in, a prompt's
+    /// copy ahead of its layer, or one copied for a chunk only. What the run moved over the link.
+    pub uploaded: u64,
+    pub uploaded_bytes: u64,
     pub for_a_chunk: u64,
     pub on_cpu: u64,
     pub evicted: u64,
@@ -3965,6 +3969,8 @@ impl ExpertStats {
             in_vram: self.in_vram - earlier.in_vram,
             copied_in: self.copied_in - earlier.copied_in,
             copied_bytes: self.copied_bytes - earlier.copied_bytes,
+            uploaded: self.uploaded - earlier.uploaded,
+            uploaded_bytes: self.uploaded_bytes - earlier.uploaded_bytes,
             for_a_chunk: self.for_a_chunk - earlier.for_a_chunk,
             on_cpu: self.on_cpu - earlier.on_cpu,
             evicted: self.evicted - earlier.evicted,
@@ -4150,6 +4156,11 @@ impl ExpertCache {
         let mats = self.try_upload(stream, file, li, ex, m)?;
         if mats.is_none() {
             self.out_of_room(stream)?;
+        } else {
+            // Every route to the card comes through here: a choice copied in, a prompt's copy ahead
+            // of its layer, one copied for a chunk only.
+            self.stats.uploaded += 1;
+            self.stats.uploaded_bytes += self.expert_bytes(li, ex, m);
         }
         Ok(mats)
     }
