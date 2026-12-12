@@ -56,6 +56,8 @@ These are level 2's speeds, because level 3 runs as level 2 here.
 
 ![WARP level 2 against STRICT and the rivals](WARP_2-speed.svg)
 
+The late first token comes from level 2's arithmetic in the experts the processor runs beside the card during the prompt. Measured at level 2, medians of 3: with only that switched off, the first token returns to STRICT's, 2.23 s at 240 tokens and 2.73 s at 1,064, while decode reads 39.3 against 37.5 tok/s at 240 and 32.5 against 33.2 at 1,064. From level 5 on no prompt expert runs on the processor, and the first token is faster than STRICT's. A fix is queued.
+
 ## Sense rail
 
 `AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.50%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`

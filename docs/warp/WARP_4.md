@@ -56,6 +56,8 @@ zero degenerate outputs.
 
 ![WARP level 4 against STRICT and the rivals](WARP_4-speed.svg)
 
+The late first token comes from level 2's arithmetic in the experts the processor runs beside the card during the prompt. Measured at level 2, medians of 3: with only that switched off, the first token returns to STRICT's, 2.23 s at 240 tokens and 2.73 s at 1,064, while decode reads 39.3 against 37.5 tok/s at 240 and 32.5 against 33.2 at 1,064. From level 5 on no prompt expert runs on the processor, and the first token is faster than STRICT's. A fix is queued.
+
 ## Sense rail
 
 `AGREE 97.56% (teacher-forced) · PPL -0.368% ± 0.353% SE over 17841 tokens, judged at 1.645 SE: +0.212% (bar +2.50%) · EXACT 39 of 40 (lost 1; STRICT right on 40) · needles 10 of 10 · DEGENERATE 2 of 65 · FAIL (failed: degenerate) · excused first-token near-tie: n07 (0.03 nats) · excused first-token near-tie: n08 (0.44 nats) · excused first-token near-tie: n09 (0.12 nats) · excused first-token near-tie: n10 (0.14 nats)`
