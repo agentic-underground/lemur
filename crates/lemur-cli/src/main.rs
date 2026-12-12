@@ -233,6 +233,10 @@ struct ScoreArgs {
     /// answer does, fed one token at a time as decoding feeds its own. Stands in for --max-tokens.
     #[arg(long, value_name = "PATH")]
     text_file: PathBuf,
+    /// Add to each position its N likeliest tokens, most likely first, as {"token", "text",
+    /// "logprob"}, and the entropy of its whole distribution in nats. Without it the JSON is as before.
+    #[arg(long, value_name = "N")]
+    top_k: Option<usize>,
 }
 
 #[derive(clap::Args)]
@@ -447,7 +451,7 @@ fn main() -> ExitCode {
                 Err(code) => return code,
             };
             drop(opened);
-            score(&args.run, place, &text)
+            score(&args.run, place, &text, args.top_k)
         }
         Cmd::Tune(args) => tune_cmd(&args),
         Cmd::WarpPack(args) => warp_pack_cmd(&args),
@@ -1071,13 +1075,13 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
 }
 
 /// `lemur score`: the text after the prompt, each position scored, as one JSON object.
-fn score(a: &RunArgs, place: tune::Placement, text: &str) -> ExitCode {
+fn score(a: &RunArgs, place: tune::Placement, text: &str, top_k: Option<usize>) -> ExitCode {
     let model = match placed(a, place) {
         Ok(m) => m,
         Err(code) => return code,
     };
     let (ids, text_ids) = (prompt_ids(&model, a), model.tok.encode(text));
-    let scored = match model.score(&ids, &text_ids) {
+    let scored = match model.score(&ids, &text_ids, top_k.unwrap_or(0)) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("lemur: {e}");
@@ -1089,13 +1093,23 @@ fn score(a: &RunArgs, place: tune::Placement, text: &str) -> ExitCode {
     let positions: Vec<serde_json::Value> = scored
         .iter()
         .map(|p| {
-            serde_json::json!({
+            let mut pos = serde_json::json!({
                 "token": p.token,
                 "text": String::from_utf8_lossy(&model.tok.token_bytes(p.token)),
                 "logprob": p.logprob,
                 "argmax": p.argmax,
                 "margin": p.margin,
-            })
+            });
+            if top_k.is_some() {
+                let top: Vec<serde_json::Value> = p
+                    .top
+                    .iter()
+                    .map(|&(t, lp)| serde_json::json!({ "token": t, "text": String::from_utf8_lossy(&model.tok.token_bytes(t)), "logprob": lp }))
+                    .collect();
+                pos["top"] = serde_json::json!(top);
+                pos["entropy"] = serde_json::json!(p.entropy);
+            }
+            pos
         })
         .collect();
     let v = serde_json::json!({

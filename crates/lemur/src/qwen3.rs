@@ -4209,6 +4209,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_speculated_warp_decode_attends_as_one_token_at_a_time_does() {
+        let _card = crate::gpu::card_alone();
+        // G25: warp decode over an f16 cache with heads of 128 attends in attn_stream_h, so a verify
+        // must too, or speculation would move the cache and then the text. With lookup drafts and
+        // without: the same tokens and every key and value the same bits. With G25 turned off, the
+        // cache's bits move: the gear engaged.
+        for (shape, budget) in [("experts on the card", u64::MAX / 2), ("experts on the CPU", 0)] {
+            let mut rnd = xorshift(0x5bec_57c7_0000_0025);
+            let (net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+            let motif: Vec<u32> = (0..7).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
+            let mut runs = Vec::new();
+            for (lookup, stream) in [(false, true), (true, true), (false, false)] {
+                let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                    Ok(g) => g,
+                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                };
+                if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
+                    return println!("SKIPPED — {shape}: warp does not take on this card");
+                }
+                gpu.set_stream_attn(stream);
+                gpu.cache_experts(budget, None).unwrap();
+                gpu.begin_kv(256, true).unwrap();
+                let mut s = net.session(256, KvType::F16);
+                let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+                let mut history = prompt.clone();
+                let mut got = Vec::new();
+                let mut by_lookup = |h: &[u32], max: usize| Ok(lookup_draft(h, max));
+                let drafter: Option<&mut Drafter> = if lookup { Some(&mut by_lookup) } else { None };
+                let spec = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, drafter, |t| {
+                    got.push(t);
+                    got.len() < 48
+                }).unwrap();
+                if lookup {
+                    assert!(spec.drafts > 0 && spec.accepted > 0, "{shape}: lookup kept no draft: {spec:?}");
+                }
+                let (_, kc, vc) = gpu.on_card(s.pos).unwrap();
+                runs.push((got, s.pos, kc, vc));
+            }
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let ((t0, p0, k0, v0), (t1, p1, k1, v1), (_, p2, k2, v2)) = (&runs[0], &runs[1], &runs[2]);
+            assert_eq!(t1, t0, "{shape}: the tokens with lookup differ from without");
+            // A verify can accept drafts past the token the callback stopped at, so the run with lookup
+            // may hold more positions: the cache is compared over the positions both runs hold, which
+            // must reach well past the prompt into what was decoded.
+            let n = (*p0).min(*p1).min(*p2);
+            assert!(n >= prompt.len() + 40, "{shape}: only {n} positions in common, the prompt being {}", prompt.len());
+            let kvd = net.cfg.n_kv * net.cfg.head_dim;
+            let head = |v: &[f32]| bits(&v[..n * kvd]);
+            for li in 0..k0.len() {
+                let at = k0[li][..n * kvd].iter().zip(&k1[li][..n * kvd]).position(|(a, b)| a.to_bits() != b.to_bits());
+                assert!(at.is_none(), "{shape}: layer {li}'s keys differ with lookup from value {at:?} of {}, by {:.3e}", n * kvd, rel_err(&k1[li][..n * kvd], &k0[li][..n * kvd]));
+                assert!(head(&v1[li]) == head(&v0[li]), "{shape}: layer {li}'s values differ with lookup, by {:.3e}", rel_err(&v1[li][..n * kvd], &v0[li][..n * kvd]));
+            }
+            let moved = (0..k0.len()).any(|li| head(&k2[li]) != head(&k0[li]) || head(&v2[li]) != head(&v0[li]));
+            assert!(moved, "{shape}: warp decode with G25 off leaves the cache of G25 on: G25 never attended");
+        }
+    }
+
+    #[test]
     fn a_verify_runs_the_experts_the_card_does_not_hold_on_the_cpu_as_decode_does() {
         let _card = crate::gpu::card_alone();
         // With no VRAM for experts, decode runs every chosen expert on the CPU and copies none. A

@@ -1103,7 +1103,8 @@ impl Model {
     /// `text`. The prompt is read as `generate` reads it and the text fed one token at a time as
     /// `generate` feeds its own answer, so where `text` is the greedy answer every `argmax` is its
     /// token. The first token is scored after the prompt, so the prompt may not be empty.
-    pub fn score(&self, prompt_ids: &[u32], text: &[u32]) -> Result<Vec<Scored>, String> {
+    /// Each position also carries its entropy and its `top_k` likeliest tokens (none at 0).
+    pub fn score(&self, prompt_ids: &[u32], text: &[u32], top_k: usize) -> Result<Vec<Scored>, String> {
         if prompt_ids.is_empty() {
             return Err("score needs a prompt: the text's first token is scored after it".into());
         }
@@ -1111,7 +1112,14 @@ impl Model {
         let (mut s, mut next, packs) = self.read_prompt(prompt_ids, prompt_ids.len() + text.len(), Some(&mut logits))?;
         let mut out = Vec::with_capacity(text.len());
         for (i, &t) in text.iter().enumerate() {
-            out.push(Scored { token: t, logprob: log_softmax_at(&logits, t as usize), argmax: next, margin: top_margin(&logits) });
+            out.push(Scored {
+                token: t,
+                logprob: log_softmax_at(&logits, t as usize),
+                argmax: next,
+                margin: top_margin(&logits),
+                top: top_logprobs(&logits, top_k),
+                entropy: entropy_nats(&logits),
+            });
             if i + 1 < text.len() {
                 next = self.net.next_token_logits(&self.map, self.gpu.as_ref(), &mut s, t, packs, Some(&mut logits))?;
                 self.release_ssd_layers();
@@ -1169,13 +1177,17 @@ impl Model {
 
 /// One position of a scored text: the token that came, its natural-log probability under the
 /// model, and the token greedy decoding would have picked there.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Scored {
     pub token: u32,
     pub logprob: f64,
     pub argmax: u32,
     /// How far the first choice there leads the second, in nats (`top_margin`): a near-tie is small.
     pub margin: f64,
+    /// The likeliest tokens there and their log probabilities, most likely first (`top_logprobs`).
+    pub top: Vec<(u32, f64)>,
+    /// The entropy of the whole distribution there, in nats (`entropy_nats`).
+    pub entropy: f64,
 }
 
 /// How far the model's first choice leads its second at one position, in nats: the top log
@@ -1194,9 +1206,43 @@ fn top_margin(logits: &[f32]) -> f64 {
 
 /// `ln softmax(logits)[i]`, summed in f64 from the largest logit down so no term overflows.
 fn log_softmax_at(logits: &[f32], i: usize) -> f64 {
+    logits[i] as f64 - log_normaliser(logits)
+}
+
+/// The `k` likeliest tokens and their natural-log probabilities, most likely first, a tie to the
+/// lower id; all of them when `k` is past the vocabulary.
+pub fn top_logprobs(logits: &[f32], k: usize) -> Vec<(u32, f64)> {
+    let k = k.min(logits.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
+    let order = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
+    ids.select_nth_unstable_by(k - 1, order);
+    ids.truncate(k);
+    ids.sort_unstable_by(order);
+    let norm = log_normaliser(logits);
+    ids.into_iter().map(|i| (i, logits[i as usize] as f64 - norm)).collect()
+}
+
+/// The entropy of `softmax(logits)`, in nats, over the whole vocabulary.
+pub fn entropy_nats(logits: &[f32]) -> f64 {
+    let norm = log_normaliser(logits);
+    // -Σ p ln p, with ln p = l - norm; a p that underflows to 0 adds nothing.
+    logits
+        .iter()
+        .map(|&l| {
+            let lp = l as f64 - norm;
+            let p = lp.exp();
+            if p > 0.0 { -p * lp } else { 0.0 }
+        })
+        .sum()
+}
+
+/// `ln Σ exp(logits)`, summed in f64 from the largest logit down so no term overflows.
+fn log_normaliser(logits: &[f32]) -> f64 {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    let sum: f64 = logits.iter().map(|&l| (l as f64 - max).exp()).sum();
-    logits[i] as f64 - max - sum.ln()
+    max + logits.iter().map(|&l| (l as f64 - max).exp()).sum::<f64>().ln()
 }
 
 /// The flat use counts from an experts file: `uses` is one array of counts per layer.
@@ -1400,6 +1446,30 @@ mod tests {
         assert!((top_margin(&near) - 0.32).abs() < 1e-6, "{}", top_margin(&near));
         assert!((top_margin(&[0.8_f32, -5.0, 0.0]) - 0.8).abs() < 1e-6, "the top first");
         assert_eq!(top_margin(&[2.0_f32, 7.5, 7.5]), 0.0, "a tie");
+    }
+
+    #[test]
+    fn the_top_k_are_the_k_likeliest_tokens_most_likely_first_with_their_log_softmax() {
+        use super::{log_softmax_at, top_logprobs};
+        let logits = [1.0_f32, 3.0, 2.0, 3.0, -1.0];
+        let top = top_logprobs(&logits, 3);
+        let ids: Vec<u32> = top.iter().map(|p| p.0).collect();
+        assert_eq!(ids, [1, 3, 2], "most likely first; a tie goes to the lower id");
+        for &(id, lp) in &top {
+            assert!((lp - log_softmax_at(&logits, id as usize)).abs() < 1e-12, "token {id}: {lp}");
+        }
+        assert!(top.windows(2).all(|w| w[0].1 >= w[1].1), "sorted: {top:?}");
+        assert_eq!(top_logprobs(&logits, 9).len(), 5, "k past the vocabulary is all of it");
+        assert!(top_logprobs(&logits, 0).is_empty());
+    }
+
+    #[test]
+    fn the_entropy_is_the_whole_distributions_in_nats() {
+        use super::entropy_nats;
+        assert!((entropy_nats(&[0.0_f32; 4]) - 4f64.ln()).abs() < 1e-9, "uniform over 4: ln 4");
+        let halves = [0.5f64.ln() as f32, 0.25f64.ln() as f32, 0.25f64.ln() as f32];
+        assert!((entropy_nats(&halves) - 1.5 * 2f64.ln()).abs() < 1e-6, "1/2, 1/4, 1/4: 1.5 ln 2, got {}", entropy_nats(&halves));
+        assert!(entropy_nats(&[50.0_f32, -50.0, -50.0]) < 1e-30, "one certain token: 0");
     }
 
     #[test]

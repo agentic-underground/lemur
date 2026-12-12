@@ -33,6 +33,41 @@ fn ppl(v: &serde_json::Value) -> f64 {
 }
 
 #[test]
+fn a_person_asks_for_each_positions_likeliest_tokens_and_its_entropy() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    let text = "of the movable type, which Gutenberg";
+    let f = std::env::temp_dir().join(format!("lemur-score-{}-topk.txt", std::process::id()));
+    std::fs::write(&f, text).expect("write the text");
+    let base = ["score", "--model", "qwen3-0.6b", "--raw", "--prompt", PROMPT, "--text-file", f.to_str().unwrap(), "--vram", "0"];
+    let plain: serde_json::Value = serde_json::from_slice(&lemur(&base).stdout).expect("plain score JSON");
+    let mut with = base.to_vec();
+    with.extend(["--top-k", "5"]);
+    let topk: serde_json::Value = serde_json::from_slice(&lemur(&with).stdout).expect("--top-k score JSON");
+    let _ = std::fs::remove_file(&f);
+
+    assert!(positions(&plain).iter().all(|p| p.get("top").is_none() && p.get("entropy").is_none()), "without --top-k the JSON is as before");
+    let ps = positions(&topk);
+    assert_eq!(ps.len(), positions(&plain).len());
+    for (i, (p, q)) in ps.iter().zip(positions(&plain)).enumerate() {
+        assert_eq!(p["logprob"], q["logprob"], "position {i}: --top-k changed the scored logprob");
+        let top = p["top"].as_array().unwrap_or_else(|| panic!("position {i}: no top: {p}"));
+        assert_eq!(top.len(), 5, "position {i}: {top:?}");
+        let lps: Vec<f64> = top.iter().map(|t| t["logprob"].as_f64().unwrap()).collect();
+        assert!(lps.windows(2).all(|w| w[0] >= w[1]) && lps[0] <= 0.0, "position {i}: not sorted: {lps:?}");
+        // The witness: the model's own greedy pick, from the decode path, heads the list.
+        assert_eq!(top[0]["token"], p["argmax"], "position {i}: top {} but greedy picks {}", top[0]["token"], p["argmax"]);
+        let h = p["entropy"].as_f64().unwrap_or_else(|| panic!("position {i}: no entropy"));
+        assert!(h.is_finite() && h >= 0.0, "position {i}: entropy {h}");
+        if p["token"] == p["argmax"] {
+            assert!((lps[0] - p["logprob"].as_f64().unwrap()).abs() < 1e-9, "position {i}: the top logprob is the token's own");
+        }
+    }
+}
+
+#[test]
 fn a_person_scores_the_model_s_own_answer_and_greedy_agrees_with_it_at_every_position() {
     let _file = story::model_lock(MODEL_FILE);
     if let Err(skip) = model(MODEL_FILE) {
