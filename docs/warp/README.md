@@ -6,6 +6,7 @@ One page per WARP_SPEED level for Qwen3-30B-A3B on an RTX 3090: how far each lev
 |---|---|---|---|---|---|
 | 1 `int8` | fails its sense rail at build `25c758d` | 10 of 25: tiny, short | 99.4% | 6 of 10 | [WARP_1](WARP_1.md) |
 | 2 `int8-cpu` | passes its sense rail at build `0afac1b` | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_2](WARP_2.md) |
+| 3 `int8-attn` | passes its sense rail at build `0afac1b` | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_3](WARP_3.md) |
 
 ## Sources and licences
 
