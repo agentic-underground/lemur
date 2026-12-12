@@ -3549,6 +3549,7 @@ fn load_kernels_in(ctx: &Arc<CudaContext>, fast: bool, dir: Option<&std::path::P
         fast_tokens: km("q8_tokens")?,
         fast_swiglu: km("swiglu_tokens")?,
         attn_mma: km("attn_mma_h")?,
+        attn_mma_hh: km("attn_mma_hh")?,
         attn_mma_q: km("attn_mma_hq")?,
         attn_q8: match (
             km("key_centre")?,
@@ -3652,6 +3653,8 @@ struct Kernels {
     fast_swiglu: Option<CudaFunction>,
     /// A prompt's attention over an f16 cache on tensor cores, on a card with mma over f16.
     attn_mma: Option<CudaFunction>,
+    /// The same with Q and P in two f16 halves (BS-05): STRICT's prompt attention for a model with experts.
+    attn_mma_hh: Option<CudaFunction>,
     /// The same, writing its output rounded to int8 for o (quant_q8's bytes and scales) in its place.
     attn_mma_q: Option<CudaFunction>,
     /// Warp level 3's: key_centre, keys_q8, queries_q8 and attn_mma_q8, on a card with mma over s8;
@@ -4527,6 +4530,27 @@ const INT8_PROMPT_WINS: &[(usize, usize, usize, u8, usize)] = &[(28, 16, 8, 3, 3
 pub fn int8_prompt_attn(sms: Option<usize>, n_head: usize, n_kv: usize, level: u8, prompt: usize) -> bool {
     let Some(sms) = sms else { return false };
     INT8_PROMPT_WINS.iter().any(|&(s, h, kv, l, from)| s == sms && h == n_head && kv == n_kv && l == level && prompt >= from)
+}
+
+/// Which kernel a prompt chunk over an f16 cache attends with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptAttn {
+    /// attn_flash_h: f32 on the CUDA cores.
+    Flash,
+    /// attn_mma_h: f16 products on the tensor cores.
+    Mma,
+    /// attn_mma_hh: Q and P as two f16 halves on the tensor cores, as close to f64 as Flash.
+    MmaHalves,
+}
+
+/// The prompt attention for a card that has the tensor-core kernels (`tensor_cores`), a model with
+/// `experts` experts a layer, at warp `level`.
+pub fn prompt_attn(tensor_cores: bool, experts: usize, level: u8) -> PromptAttn {
+    match (tensor_cores, experts, level) {
+        (false, _, _) => PromptAttn::Flash,
+        (true, 0, _) | (true, _, 1..) => PromptAttn::Mma,
+        (true, _, 0) => PromptAttn::MmaHalves,
+    }
 }
 
 /// Whether `int8_prompt_attn` engages for some prompt length at `level` on this card and model: the
@@ -5898,10 +5922,11 @@ impl Gpu {
         on.then(sm_count).flatten().map(|sms| stream_splits(sms, st.cap))
     }
 
-    /// Whether a prompt chunk over an f16 cache attends on the tensor cores (`attn_mma_h`): a dense
-    /// model always; a model with experts only under warp, because f16 products change the 30B's text.
+    /// Whether a prompt chunk over an f16 cache attends on the tensor cores in plain f16 (`attn_mma_h`):
+    /// a dense model always; a model with experts only under warp, because f16 products change the
+    /// 30B's text. Its STRICT prompt takes attn_mma_hh instead (`prompt_attn`).
     pub fn tensor_prompt_attn(&self) -> bool {
-        self.f.attn_mma.is_some() && (self.experts == 0 || self.warp > 0)
+        prompt_attn(self.f.attn_mma.is_some(), self.experts, self.warp) == PromptAttn::Mma
     }
 
     /// Whether `prefill` can read a prompt on this placement: every layer and the head in VRAM, every
@@ -6258,8 +6283,10 @@ impl Gpu {
                     }
                 } else {
                     // Over an f16 cache, the prompt attends on the tensor cores.
-                    let (kernel, threads) = match (&f.attn_mma, tensor_attn) {
-                        (Some(k), true) => (k, 128),
+                    let halves = st.kv16 && prompt_attn(f.attn_mma.is_some(), self.experts, self.warp) == PromptAttn::MmaHalves;
+                    let (kernel, threads) = match (&f.attn_mma, tensor_attn, &f.attn_mma_hh, halves) {
+                        (Some(k), true, _, _) => (k, 128),
+                        (_, _, Some(k), true) => (k, 128),
                         _ => (flash_f, 256),
                     };
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
@@ -7463,6 +7490,20 @@ pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{cpu_runs, cpu_us, cpu_warp_us, decode_part_floats, reroute_budget, split_q8_0, ExpertCache, COPY_PRICE, PROMPT_WEIGHT_TOKENS};
+
+    /// BS-05: a model with experts reads its STRICT prompt on the tensor cores in two f16 halves
+    /// (attn_mma_hh, as close to f64 as attn_flash_h); under warp it keeps plain f16; a dense model
+    /// keeps plain f16 at every level; a card without the tensor-core kernels falls back to flash.
+    #[test]
+    fn a_strict_prompt_with_experts_attends_on_the_tensor_cores_in_two_halves() {
+        use super::{prompt_attn, PromptAttn};
+        assert_eq!(prompt_attn(true, 128, 0), PromptAttn::MmaHalves, "the 30B, STRICT");
+        assert_eq!(prompt_attn(true, 128, 1), PromptAttn::Mma, "the 30B under warp");
+        assert_eq!(prompt_attn(true, 0, 0), PromptAttn::Mma, "a dense model, STRICT");
+        assert_eq!(prompt_attn(true, 0, 3), PromptAttn::Mma, "a dense model under warp");
+        assert_eq!(prompt_attn(false, 128, 0), PromptAttn::Flash, "no tensor-core kernels");
+        assert_eq!(prompt_attn(false, 0, 1), PromptAttn::Flash, "no tensor-core kernels, dense");
+    }
 
     /// A level whose card gear is absent runs the level below's arithmetic and says so. Level 5 has
     /// none on the card (its 4-bit experts are the model's, `Model::warp_level`); levels 6, 9 and 10

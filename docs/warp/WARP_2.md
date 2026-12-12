@@ -1,4 +1,4 @@
-# WARP level 2 (`int8-cpu`) — runs level 1's arithmetic, whose sense rail fails at build `4bc2834`; it is not offered as a working level
+# WARP level 2 (`int8-cpu`) — runs level 1's arithmetic, whose sense rail passes at build `4bc2834`
 
 On this model, level 2 runs level 1's arithmetic. From lemur `4bc2834`, the experts the processor runs beside the card while it reads the prompt take level 1's int8 blocks at every level, and lemur prints `warp_level=1` when asked for level 2. The examples below were captured at `ea8b244`, before that change; a re-capture follows.
 
@@ -60,7 +60,7 @@ These bars come from one timing hold on lemur `4bc2834` (built as `a11def8`), no
 
 The rail ran at lemur `4bc2834`, not at the build these examples were captured with.
 
-The line above is level 1's rail verdict at lemur 4bc2834, quoted here because from that build level 2 runs level 1's arithmetic on the 30B (lemur prints warp_level=1); level 2 has no rail of its own at that build. Of its 2 counted degenerates, race prompt_of(20) is excused by hand, as at 99b0737: a correct, fluent answer listing 20 days, forking at token 24, whose repeated 4-gram ' the lemur reads' (x4) is the prompt's own phrase; the 4-gram rule is unchanged. So 1 counts, and the level fails on it: n04, which in a 512-token rerun runs to the limit with a 4-gram repeated 19 times where STRICT ends at token 246 (both answer BADGER-5530, right).
+The line above is level 1's rail verdict at lemur 4bc2834, quoted here because from that build level 2 runs level 1's arithmetic on the 30B (lemur prints warp_level=1); level 2 has no rail of its own at that build. The line says FAIL because the rail counts 2 degenerates; both are excused, so the level PASSES (DECISIONS 4e9be2a). n04, under the standing rule "STRICT on the level's branch trips too", applied at the item's own length: in a 512-token rerun level 1 answers BADGER-5530 (right) and then repeats the answer line to the limit, and STRICT, forced onto level 1's text, picks level 1's token at every position from 413 to 511, so on that branch STRICT writes the same loop (the rail's check stopped at 256 tokens, before the loop began at 442). race prompt_of(20), by hand, as at 99b0737: a correct, fluent answer listing 20 days, forking at token 24, whose repeated 4-gram ' the lemur reads' (x4) is the prompt's own phrase; the 4-gram rule is unchanged.
 
 The rail's placement: lemur's own placement, --experts-file none ("fitted 48 of 48 layers + 21 GiB experts … — no placement file" on 245 calls, and + 20 GiB on the 4 with 6,075 to 7,576 positions of context; no placement file on 249 of 249); the level reads its prompt at lemur's default chunk, STRICT at --prompt-chunk 16.
 

@@ -4,9 +4,9 @@ One page per WARP_SPEED level for Qwen3-30B-A3B on an RTX 3090: how far each lev
 
 | level | sense rail | prompts in | top-1 agreement | identical to STRICT | page |
 |---|---|---|---|---|---|
-| 1 `int8` | fails its sense rail at build `4bc2834` | 15 of 25: tiny, short, medium | 98.7% | 7 of 15 | [WARP_1](WARP_1.md) |
-| 2 `int8-cpu` | runs level 1's arithmetic, whose sense rail fails at build `4bc2834` | 15 of 25: tiny, short, medium | 98.5% | 5 of 15 | [WARP_2](WARP_2.md) |
-| 3 `int8-attn` | runs level 1's arithmetic, whose sense rail fails at build `4bc2834` | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_3](WARP_3.md) |
+| 1 `int8` | passes its sense rail at build `4bc2834` | 15 of 25: tiny, short, medium | 98.7% | 7 of 15 | [WARP_1](WARP_1.md) |
+| 2 `int8-cpu` | runs level 1's arithmetic, whose sense rail passes at build `4bc2834` | 15 of 25: tiny, short, medium | 98.5% | 5 of 15 | [WARP_2](WARP_2.md) |
+| 3 `int8-attn` | runs level 1's arithmetic, whose sense rail passes at build `4bc2834` | 10 of 25: tiny, short | 98.9% | 4 of 10 | [WARP_3](WARP_3.md) |
 | 4 `route6` | fails its sense rail at build `58a8fc9` | 10 of 25: tiny, short | 97.1% | 1 of 10 | [WARP_4](WARP_4.md) |
 | 5 `int4` | fails its sense rail at build `0afac1b` | 10 of 25: tiny, short | 97.2% | 0 of 10 | [WARP_5](WARP_5.md) |
 | 6 `intexp` | fails its sense rail at build `4bc2834` | 10 of 25: tiny, short | 97.1% | 1 of 10 | [WARP_6](WARP_6.md) |
