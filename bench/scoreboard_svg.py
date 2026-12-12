@@ -11,6 +11,7 @@ A lemur bar is STRICT, lemur's default, unless it is named WARP: a WARP bar is a
 beta, drawn beside STRICT and never instead of it. Each row's verdict compares STRICT with the
 fastest rival.
 """
+import re
 import sys
 from html import escape
 from pathlib import Path
@@ -20,6 +21,8 @@ CPU = "Core i9-13900F, CPU only"
 
 # The 30B's fastest timed warp level fails the sense rail; its bar says so wherever it is drawn.
 L9 = "WARP L9 (beta, opt-in) · fails sense rail"
+# The 30B's level 1 fails its latest rail on main; every 30B level-1 bar says so until the fix lands.
+L1_30B = "WARP L1 (beta, opt-in) · latest rail fails, fix in progress"
 
 # One row: (title, lemur commit line, higher_is_better, [(runtime, value, label)]).
 # runtime is lemur, warp, llama, vllm or ov. label is drawn after the number; "" for none.
@@ -37,7 +40,7 @@ DECODE = [
     (f"Qwen3-30B-A3B · {CARD} · after 3,840 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
      [("lemur", 31.9, "STRICT (default)"), ("warp", 123.3, L9), ("llama", 29.4, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 121,700 tokens", "lemur 7a8d261, 2 runs of 64 tokens · WARP L1 at a9fb321, 1 run", True,
-     [("lemur", 10.9, "STRICT (default)"), ("warp", 10.2, "WARP L1 (beta, opt-in)"), ("llama", 19.5, "")]),
+     [("lemur", 10.9, "STRICT (default)"), ("warp", 10.2, L1_30B), ("llama", 19.5, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 1,008 tokens", "lemur d74cdae · own placement (--fit), 23 GB on the card", True,
      [("lemur", 76.5, "STRICT (default)"), ("llama", 29.5, "")]),
     ("Qwen3-30B-A3B (31 GB) · RTX 3060 12 GB", "lemur 3e9d9f6", True,
@@ -66,9 +69,9 @@ FIRST = [
 # its own timing of the whole 16-token answer. One run each.
 LONG = [
     ("65,486-token document", "lemur a9fb321 · one run each · lemur: first token + 15 at its decode rate", False,
-     [("lemur", 168.2, "STRICT (default)"), ("warp", 53.6, "WARP L1 (beta, opt-in)"), ("llama", 130.8, "")]),
+     [("lemur", 168.2, "STRICT (default)"), ("warp", 53.6, L1_30B), ("llama", 130.8, "")]),
     ("121,700-token document", "lemur a9fb321 · one run each · lemur: first token + 15 at its decode rate", False,
-     [("lemur", 504.1, "STRICT (default)"), ("warp", 137.1, "WARP L1 (beta, opt-in)"), ("llama", 271.2, "")]),
+     [("lemur", 504.1, "STRICT (default)"), ("warp", 137.1, L1_30B), ("llama", 271.2, "")]),
 ]
 SECTIONS = [
     ("Writing the answer — tokens per second, higher is better", DECODE, "tps"),
@@ -185,11 +188,16 @@ def alt():
                  for k, v, label in bars]
         v, ahead, _ = verdict(bars, higher)
         g.append(f"{title}: " + ", ".join(parts) + f" ({v.replace('lemur ', 'lemur STRICT ', 1)})")
-    return ("lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmarks. STRICT is lemur's "
+    text = ("lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmarks. STRICT is lemur's "
             "default; a WARP bar is an opt-in level in beta. Writing the answer, tokens per second: "
             + "; ".join(d) + ". Reading the prompt: " + "; ".join(p) + ". Seconds to the 30B's first token: "
             + "; ".join(f) + ". Long documents on the 30B, seconds until 16 tokens are done, one run each: "
             + "; ".join(g) + ".")
+    # The alt text lands in the README, which names no commits; the picture and bench.md carry them.
+    text = re.sub(r" at [0-9a-f]{7}\b", "", text)
+    if re.search(r"\b[0-9a-f]{7}\b", text):
+        sys.exit("refused: a commit sha is left in the README alt text")
+    return text
 
 
 def main():
