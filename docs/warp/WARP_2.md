@@ -50,6 +50,8 @@ zero degenerate outputs. [gearbox · level 2][level]
 
 ![WARP level 2 against STRICT and the rivals](WARP_2-speed.svg)
 
+Level 2's first token is slower than STRICT's; the cause is not yet measured.
+
 ## Sense rail
 
 `AGREE 99.25% (teacher-forced) · PPL -0.899% ± 0.233% SE over 17841 tokens, judged at 1.645 SE: -0.515% (bar +1.00%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 0 of 65 · PASS`
