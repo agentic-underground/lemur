@@ -1,4 +1,4 @@
-# WARP level 6 (`intexp`) — fails its sense rail at build `4bc2834`; it is not offered as a working level
+# WARP level 6 (`intexp`) — beta: misses its no-loop bar at build `4bc2834`; it ships as beta until a fix lands
 
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `78dba981162a…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 
@@ -58,7 +58,7 @@ The rail's placement: --vram 48 --vram-experts 8 --experts-file none on TUNE's m
 
 It replaces an earlier verdict, at build `0afac1b`: `AGREE 96.94% (teacher-forced) · PPL +0.543% ± 0.389% SE over 17841 tokens, judged at 1.645 SE: +1.183% (bar +6.00%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 3 of 65 · FAIL (failed: degenerate) · excused first-token near-tie: n07 (0.03 nats) · excused first-token near-tie: n08 (0.44 nats) · excused first-token near-tie: n09 (0.12 nats) · excused first-token near-tie: n10 (0.14 nats)`
 
-Why it fails is under investigation: 2 rails with some of its gears held off have not yet reported.
+Why it misses its bar is under investigation: 2 rails with some of its gears held off have not yet reported.
 
 ## What it switches on
 

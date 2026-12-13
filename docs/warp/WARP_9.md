@@ -1,4 +1,4 @@
-# WARP level 9 (`int8-pv`) — fails its sense rail at build `0afac1b`; it is not offered as a working level
+# WARP level 9 (`int8-pv`) — beta: misses its perplexity bar and its no-loop bar at build `0afac1b`; it ships as beta until a fix lands
 
 Level 9 lets the prompt's rerouting drop up to 10% of each chunk's expert gate mass, against level 8's 6%. It changes how the prompt is read, not the step that writes the answer, though an answer can still differ because it is written from that changed reading: 5 of the 10 here differ from level 8's, all five tiny ones.
 

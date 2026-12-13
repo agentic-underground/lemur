@@ -1,4 +1,4 @@
-# WARP level 5 (`int4`) — fails its sense rail at build `0afac1b`; it is not offered as a working level
+# WARP level 5 (`int4`) — beta: misses its no-loop bar at build `0afac1b`; it ships as beta until a fix lands
 
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `78dba981162a…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 

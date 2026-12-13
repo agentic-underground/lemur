@@ -19,8 +19,8 @@ from pathlib import Path
 CARD = "RTX 3090"
 CPU = "Core i9-13900F, CPU only"
 
-# The 30B's fastest timed warp level fails the sense rail; its bar says so wherever it is drawn.
-L9 = "WARP L9 (beta, opt-in) · fails sense rail"
+# The 30B's fastest timed warp level ships as beta, missing two bars; its bar says so wherever it is drawn.
+L9 = "WARP L9 (beta, opt-in) · misses 2 bars"  # its perplexity and no-loop bars; a longer label overflows
 # The 30B's level 1 passes the sense rail at 4bc2834 with two answers excused; every 30B level-1 bar says so.
 L1_30B = "WARP L1 (beta, opt-in) · passes sense rail, 2 excused"
 # The 30B's STRICT rows from one hold a row at the README's own command: lemur fits its experts to the card.
