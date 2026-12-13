@@ -75,7 +75,7 @@ lemur's banner from build 17a398e names only the gears that run; these examples 
 
 ## On this model
 
-On the 30B at level 6 the prompt attends in f16 on the card's tensor cores: no int8 attention scores and no integer exp2 softmax (level 6's W-L6a gear is not in force for this model). int8 prompt attention engages only where INT8_PROMPT_WINS lists the card, model and level, and it lists level 3 for 16 query / 8 KV heads only (the 30B has 32/4); decode never asks for int8 attention. Measured at build `4bc2834`, with switches used only for measurement.
+On this model, level 6 reads the prompt with the same 16-bit attention as levels 1 to 5, not with 8-bit scores, and writes with the same attention as levels 1 to 5; level 6's integer softmax is not used here. Measured at build `4bc2834`, with switches used only for measurement.
 
 On the pages' example placement (--vram 48 --vram-experts 8) the 30B at level 6 runs its experts in 4 bits on the card until the 8 GiB budget is full, then runs the rest on the CPU as Q8_0: a mixed placement. Decode experts on the CPU: colours 0, race prompt_of(30) 4001, n04 12581. Measured at build `4bc2834`, with switches used only for measurement.
 

@@ -14,8 +14,9 @@ design note:
 | **WARP beyond the gearbox**: opt-in, and sense is the red line | [design-warp.md](part-b/design-warp.md) | WB01 … WB13 |
 
 Each figure in the notes is tagged as measured, from a source, arithmetic, or UNVERIFIED. This
-page keeps those tags. **Nothing in Part B has been built yet.** The charts below are designs priced
-by arithmetic, apart from the bars marked measured.
+page keeps those tags.
+
+**Built so far.** BS-05 is on lemur's main and runs in STRICT for models with experts, such as the 30B: its prompt attention runs on the tensor cores in two f16 halves. On the 3090 one 1,024-row chunk takes 6.6 ms instead of 20.8 ms at 16,384 positions, 26.7 instead of 83.1 at 64,512, and 52.2 instead of 154.7 at 120,676, measured. It changes STRICT's text on the 30B, so there STRICT's prompt attention is held to accuracy rather than to identical text: its worst error against f64 is 0.40 to 1.06 times the kernel it replaced, on the 30B's heads up to 16k positions, measured. Every other kernel, and every dense model, keeps its text byte for byte. BS-06 was built and is not used: its sliced int8 products ran at 1.64× the speed of STRICT's f32 products at 64 tokens, but 0.85× at 512 and 0.54× at 1,008, short of the 1.5× at all three that it had to reach, measured. BS-12 is parked by the line written before it was measured: a verify of about 9 rows costs 6.69× a plain decode step, and 1.29× of that is outside attention, against a line of 0.6×. Nothing else in Part B is built yet. The charts below are designs priced by arithmetic, apart from the bars marked measured, and their first-token figures predate BS-05.
 
 ## Where the long rows stand
 

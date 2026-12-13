@@ -1,4 +1,4 @@
-# WARP level 8 (`route4`) — fails its sense rail at build `5c86a86`; it is not offered as a working level
+# WARP level 8 (`route4`) — fails its sense rail at build `4bc2834`; it is not offered as a working level
 
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `78dba981162a…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 
@@ -50,11 +50,15 @@ zero degenerate outputs. [gearbox · level 8][level]
 
 ## Sense rail
 
-`AGREE 93.41% (teacher-forced) · PPL +37.658% ± 7.151% SE over 17841 tokens, judged at 1.645 SE: +49.421% (bar +14.00%) · EXACT 38 of 40 (lost 2; STRICT right on 31) · needles 10 of 10 · DEGENERATE 2 of 65 · FAIL (failed: ppl, degenerate) · excused first-token near-tie: cache (0.12 nats)`
+`AGREE 93.53% (teacher-forced) · PPL +37.371% ± 6.925% SE over 17841 tokens, judged at 1.645 SE: +48.762% (bar +14.00%) · EXACT 38 of 40 (lost 2; STRICT right on 40) · needles 10 of 10 · DEGENERATE 3 of 65 · FAIL (failed: ppl, degenerate) · excused first-token near-tie: cache (0.12 nats)`
 
-The rail ran at lemur `5c86a86`, not at the build these examples were captured with.
+The rail ran at lemur `4bc2834`, not at the build these examples were captured with.
 
-The rail's placement: --vram 48 --vram-experts 21, TUNE's sidecar.
+The line above is the rail's own line, verbatim (LONG, witness 0 of 122 level calls failing).
+
+The rail's placement: --vram 48 --vram-experts 8 --experts-file none on TUNE's m30/l8 model and sidecar (the pages' example placement); the level reads its prompt at lemur's default chunk, STRICT at --prompt-chunk 16.
+
+It replaces an earlier verdict, at build `5c86a86`: `AGREE 93.41% (teacher-forced) · PPL +37.658% ± 7.151% SE over 17841 tokens, judged at 1.645 SE: +49.421% (bar +14.00%) · EXACT 38 of 40 (lost 2; STRICT right on 31) · needles 10 of 10 · DEGENERATE 2 of 65 · FAIL (failed: ppl, degenerate) · excused first-token near-tie: cache (0.12 nats)`
 
 ## What it switches on
 
