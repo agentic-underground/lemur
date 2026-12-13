@@ -1162,21 +1162,24 @@ lemur run --model qwen3-30b-a3b --raw --max-tokens 16 --experts-file none \
     --prompt-file doc.txt --trace --trace-out trace.json
 ```
 
-### The same document at 121,808 tokens — lemur `920d00b`, 2026-12-10
+### The same document at 121,808 tokens — lemur `920d00b`, 2026-12-10, and `2eec5f7`
 
 The same model, card, document and placement as above, with no placement flags. The document is
 built the same way, with the fact still in its first sentence, and runs to 121,808 tokens, inside
 the 131,072 that YaRN reaches. lemur's fit placed all 48 layers and 10 GiB of experts on the card
 and sized it for 121,824 positions. One run of main at `920d00b`, which carries the attention above.
+One later run of main at `2eec5f7`, STRICT, with the same run line and the default placement, held
+2,141 experts on the card, with a co-resident service holding 258 MiB of it; its decode rate is over
+the 15 tokens after the first.
 
 | prompt tokens | lemur | first token | prompt tok/s | load | decode tok/s, 16 tokens |
 |---|---|---|---|---|---|
 | 121,808 | `920d00b` | 611.32 s | 199.6 | 1.08 s | 9.8 |
+| 121,808 | `2eec5f7` | 241.66 s | — | — | 12.5 |
 
 **The 30B read 121,808 tokens on one 24 GB card and recalled the fact:** " 48213", then "Okay,
-let's try to figure out what". **No other build was run at this length**, so there is no baseline
-time and no reference text to compare it with. The run shows that the fact was found, not that the
-text matches an earlier build's. The bit test above does not reach this length.
+let's try to figure out what". **Both builds wrote that text, byte for byte.** These are the only
+two builds run at this length. The bit test above does not reach this length.
 
 ## WARP level 1 reads a 30B prompt in one chunk where that is faster, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), 2026-12-12
 

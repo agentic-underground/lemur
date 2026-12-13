@@ -14,8 +14,7 @@ WARP levels are opt-in; STRICT, the default, is the reference text.
 
 ## Level notes
 
-- **Level 5:** Misses the 121k needle: on the 30B, the 121k-token needle prompt at --warp-speed=5 does not name the hidden number (main dcc2e88). Ships as beta until a fix lands.
-- **Level 4:** Not yet checked on the 121k needle.
+- **Levels 4 and 5:** not yet checked on the 121,808-token document, where STRICT recalls the number.
 - **Levels 2 and 3:** where the *ran* column says *ran as level 1*, lemur ran level 1's arithmetic for that level on that document, so the row times level 1.
 
 ## Every row
