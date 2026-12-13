@@ -4760,6 +4760,36 @@ fn stream_splits(sms: usize, cap: usize) -> usize {
 /// grows with the slice times the cache.
 const ATT_SLICE: usize = 128;
 
+/// BS-04's capture. With LEMUR_DUMP_ATTN naming a directory, a prompt over an f16 cache writes
+/// there, for every layer: the roped queries of `dump_tiles`' rows as attention reads them
+/// (`q.L<layer>.p<first row>.f32`, f32 [row][query head][dim]); once its last chunk has stored them,
+/// K and V for every prompt position as the cache holds them (`k.L<layer>.f16`, `v.L<layer>.f16`,
+/// f16 bits [position][KV head][dim]); and `meta.json`. It changes nothing the prompt computes.
+fn attn_dump_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LEMUR_DUMP_ATTN").map(Into::into)
+}
+
+/// Query tiles of 64 rows a dump takes.
+const DUMP_TILES: usize = 16;
+
+/// The first rows of the query tiles dumped for a prompt ending at `end`: DUMP_TILES of 64, spread
+/// evenly from row 0 to the last 64 rows; under 64 rows, one tile of all of them.
+fn dump_tiles(end: usize) -> Vec<usize> {
+    let Some(last) = end.checked_sub(64) else { return vec![0] };
+    let mut t: Vec<usize> = (0..DUMP_TILES).map(|i| last * i / (DUMP_TILES - 1)).collect();
+    t.dedup();
+    t
+}
+
+/// Writes `bytes` to `path`, after what it holds when `append`, else in its place.
+fn dump_write(path: &std::path::Path, bytes: &[u8], append: bool) -> Result<(), String> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    if append { o.append(true) } else { o.write(true).truncate(true) };
+    let mut f = o.create(true).open(path).map_err(|err| format!("dump {}: {err}", path.display()))?;
+    f.write_all(bytes).map_err(|err| format!("dump {}: {err}", path.display()))
+}
+
 /// attn_flash blocks a multiprocessor runs at once: `__launch_bounds__(256, 2)` and 48 KiB of shared
 /// memory each, against sm_86's 100 KiB. `flash_bench` asserts it against what the card reports.
 const FLASH_BLOCKS_PER_SM: usize = 2;
@@ -6388,6 +6418,18 @@ impl Gpu {
         // cache rounded once a layer and each query head once. Room for both, made once a chunk.
         // Only where it was measured to win: elsewhere a warp prompt attends in f16, as level 1 does.
         let prompt_end = st.prompt_end.unwrap_or(pos0 + b);
+        // BS-04: a prompt's (not a verify's) queries and cache, written as attention reads them.
+        let dump = attn_dump_dir().filter(|_| st.kv16 && !every);
+        if let Some(dir) = dump.as_ref() {
+            std::fs::create_dir_all(dir).map_err(|err| format!("dump {}: {err}", dir.display()))?;
+        }
+        if let Some(dir) = dump.as_ref().filter(|_| pos0 + b == prompt_end) {
+            let meta = format!(
+                "{{\"positions\": {prompt_end}, \"layers\": {}, \"n_head\": {}, \"n_kv\": {}, \"head_dim\": {}, \"scale\": {scale_v}, \"tiles\": {:?}, \"tile_rows\": 64, \"q\": \"f32 [row][query head][dim], roped, unscaled\", \"kv\": \"f16 bits [position][kv head][dim]\"}}\n",
+                self.layers.len(), c.n_head, c.n_kv, c.head_dim, dump_tiles(prompt_end), scale_v = 1.0f32 / (c.head_dim as f32).sqrt()
+            );
+            dump_write(&dir.join("meta.json"), meta.as_bytes(), false)?;
+        }
         let int8_wins = self.int8_attn || int8_prompt_attn(sm_count(), c.n_head, c.n_kv, self.warp, prompt_end);
         let q8 = f.attn_q8.as_ref().filter(|_| tensor_attn && flash && self.warp >= 3 && int8_wins);
         let mut q8_room = match q8 {
@@ -6483,6 +6525,30 @@ impl Gpu {
                 // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement; qq and qd, when
                 // passed, room for b*nh heads of 128.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
+            }
+            if let Some(dir) = dump.as_ref() {
+                let w = c.n_head * c.head_dim;
+                for t in dump_tiles(prompt_end) {
+                    let (lo, hi) = (t.max(pos0), (t + 64).min(prompt_end).min(pos0 + b));
+                    if lo < hi {
+                        let mut rows = vec![0.0f32; (hi - lo) * w];
+                        self.stream.memcpy_dtoh(&q.slice((lo - pos0) * w..(hi - pos0) * w), &mut rows).map_err(e("dump queries"))?;
+                        self.stream.synchronize().map_err(e("sync"))?;
+                        let bytes: Vec<u8> = rows.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        dump_write(&dir.join(format!("q.L{li:02}.p{t:06}.f32")), &bytes, lo != t)?;
+                    }
+                }
+                if pos0 + b == prompt_end {
+                    let n = prompt_end * c.n_kv * c.head_dim;
+                    for (name, cache) in [("k", &kc[li]), ("v", &vc[li])] {
+                        let mut vals = vec![0u16; n];
+                        self.stream.memcpy_dtoh(&cache.slice(0..n), &mut vals).map_err(e("dump cache"))?;
+                        self.stream.synchronize().map_err(e("sync"))?;
+                        let bytes: Vec<u8> = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        dump_write(&dir.join(format!("{name}.L{li:02}.f16")), &bytes, false)?;
+                    }
+                    eprintln!("lemur: dumped layer {li}: K and V of {prompt_end} positions, {} query tiles, to {}", dump_tiles(prompt_end).len(), dir.display());
+                }
             }
             let trim = if li == last { tail } else { None };
             if flash {
@@ -11353,6 +11419,22 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert_eq!(c.uses, vec![0; 8], "the earlier counts became this run's");
         c.uses[3] += 2;
         assert_eq!(c.counts_to_save(), vec![8, 4, 4, 2, 0, 8, 4, 4], "the saved counts lost a run");
+    }
+
+    /// BS-04's queries: 16 tiles of 64 rows from the first to the last 64 of the prompt, the last
+    /// one ending at its end (the rows a decode token's query is like), each inside the prompt; a
+    /// prompt under 64 rows is one tile of all of them.
+    #[test]
+    fn a_dump_takes_sixteen_query_tiles_across_the_prompt_ending_with_its_last_rows() {
+        for end in [64usize, 65, 1000, 65_502, 121_700] {
+            let t = super::dump_tiles(end);
+            assert_eq!(t.len(), super::DUMP_TILES.min(end - 63), "{end}: tiles {t:?}");
+            assert_eq!(t[0], 0, "{end}: the first tile");
+            assert_eq!(*t.last().unwrap(), end - 64, "{end}: the last tile ends at the prompt's end");
+            assert!(t.windows(2).all(|w| w[0] < w[1]), "{end}: tiles in order, none twice: {t:?}");
+        }
+        assert!(super::dump_tiles(121_700).windows(2).all(|w| w[1] - w[0] >= 7_000), "spread over the prompt");
+        assert_eq!(super::dump_tiles(40), vec![0], "a short prompt");
     }
 
     #[test]

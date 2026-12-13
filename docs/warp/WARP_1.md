@@ -1,4 +1,4 @@
-# WARP level 1 (`int8`) — passes its sense rail at build `4bc2834`
+# WARP level 1 (`int8`) — beta: n04 loops (a repeating ending from token 433) at build `4bc2834`; it ships as beta until a fix lands
 
 Qwen3-30B-A3B on an RTX 3090 · lemur `ea8b2443dafd68082957537ab3a687376087e69a` · sidecar sha256 `8a49baa47ded…` · greedy, 256 response tokens, the chat template as a user sees it · STRICT is the reference. Generated from the capture records; regenerated, never edited.
 
@@ -69,7 +69,7 @@ zero degenerate outputs. [gearbox · level 1][level]
 
 The rail ran at lemur `4bc2834`, not at the build these examples were captured with.
 
-The line above is the rail's own line, verbatim. The line says FAIL because the rail counts 2 degenerates; both are excused, so the level PASSES (DECISIONS 4e9be2a). n04, under the standing rule "STRICT on the level's branch trips too", applied at the item's own length: in a 512-token rerun level 1 answers BADGER-5530 (right) and then repeats the answer line to the limit, and STRICT, forced onto level 1's text, picks level 1's token at every position from 413 to 511, so on that branch STRICT writes the same loop (the rail's check stopped at 256 tokens, before the loop began at 442). race prompt_of(20), by hand, as at 99b0737: a correct, fluent answer listing 20 days, forking at token 24, whose repeated 4-gram ' the lemur reads' (x4) is the prompt's own phrase; the 4-gram rule is unchanged.
+The line above is the rail's own line, verbatim. The line says FAIL because the rail counts 2 degenerates. race prompt_of(20) is excused by hand, as at 99b0737: a correct, fluent answer listing 20 days, forking at token 24, whose repeated 4-gram ' the lemur reads' (x4) is the prompt's own phrase; the 4-gram rule is unchanged. n04 is not excused: in a 512-token rerun level 1 answers BADGER-5530 (right) and then repeats the answer line to the limit, a repeating ending from token 433 (period 10, 7 repeats; the rail's check stopped at 256 tokens, before it began). Under the user's ruling (d3842ef) a loop is no longer cleared by STRICT writing the same loop on the level's branch, so the level ships as beta, named with the loop (rail.loops). As a fact, not an excuse: STRICT, forced onto level 1's text, picks level 1's token at every position from 413 to 511.
 
 The rail's placement: lemur's own placement, --experts-file none ("fitted 48 of 48 layers + 21 GiB experts … — no placement file" on 245 calls, and + 20 GiB on the 4 with 6,075 to 7,576 positions of context; no placement file on 249 of 249); the level reads its prompt at lemur's default chunk, STRICT at --prompt-chunk 16.
 
