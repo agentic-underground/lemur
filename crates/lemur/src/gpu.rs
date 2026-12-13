@@ -5038,6 +5038,12 @@ impl Gpu {
         g
     }
 
+    /// Whether the staging ring has been made (with or without success).
+    #[cfg(test)]
+    pub(crate) fn staging_ring_made(&self) -> bool {
+        self.stage.lock().unwrap().is_some()
+    }
+
     /// Device 0's context, with cudarc's event tracking off. Every opening wraps the one primary
     /// context, and with tracking on a context object's first stream synchronises that whole context
     /// first: illegal while any other thread is capturing a graph there, and it breaks that capture.
@@ -5142,7 +5148,14 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        Ok(Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true })
+        let gpu = Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true };
+        // Pin the staging ring while loading: cuMemHostAlloc is slow, and made on the first prompt it
+        // would be paid inside that prompt's time to its first token.
+        let first_moe = net.layers.iter().take(gpu.layers.len()).find_map(|l| if let crate::qwen3::Ffn::Moe(m) = &l.ffn { Some(m) } else { None });
+        if let Some(m) = first_moe {
+            drop(gpu.stager(m));
+        }
+        Ok(gpu)
     }
 
     /// The 4-bit gear of warp level 5 (G05), which CHANGES THE TEXT: from now on every expert of the

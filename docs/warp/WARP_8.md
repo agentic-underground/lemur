@@ -60,6 +60,20 @@ The rail's placement: --vram 48 --vram-experts 8 --experts-file none on TUNE's m
 
 It replaces an earlier verdict, at build `5c86a86`: `AGREE 93.41% (teacher-forced) · PPL +37.658% ± 7.151% SE over 17841 tokens, judged at 1.645 SE: +49.421% (bar +14.00%) · EXACT 38 of 40 (lost 2; STRICT right on 31) · needles 10 of 10 · DEGENERATE 2 of 65 · FAIL (failed: ppl, degenerate) · excused first-token near-tie: cache (0.12 nats)`
 
+The rail excuses 11 items, each for the reason it gives:
+
+- cache: first-token near-tie: the level left STRICT at token 0, where STRICT leads its second choice by only 0.12 nats
+- days 1-32: STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 10 times; distinct-2 0.18 under half of STRICT's 0.83; zlib ratio 5.10 over 1.5x STRICT's 1.80
+- days 1-40 = race prompt_of(40): STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 14 times; distinct-2 0.17 under half of STRICT's 0.77; zlib ratio 6.56 over 1.5x STRICT's 1.88
+- days 200-230: STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 11 times; distinct-2 0.12 under half of STRICT's 0.66; zlib ratio 6.69 over 1.5x STRICT's 1.83
+- f02: STRICT, run on from the level's first divergent token (2), trips the same checks, so the trip is not the level's: zlib ratio 1.56 over 1.5x STRICT's 1.04
+- n02: STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 4 times
+- race prompt_of(20): STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 6 times; distinct-2 0.28 under half of STRICT's 0.80; zlib ratio 4.00 over 1.5x STRICT's 1.81
+- race prompt_of(30): STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 10 times; distinct-2 0.37 under half of STRICT's 0.81; zlib ratio 2.97 over 1.5x STRICT's 1.77
+- remember 4417, 30 days: STRICT, run on from the level's first divergent token (1), trips the same checks, so the trip is not the level's: distinct-2 0.12 under half of STRICT's 0.35; zlib ratio 7.38 over 1.5x STRICT's 3.52
+- remember 90210, 10 days: STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 6 times; distinct-2 0.36 under half of STRICT's 0.73; zlib ratio 3.41 over 1.5x STRICT's 1.85
+- remember 90210, 30 days: STRICT, run on from the level's first divergent token (0), trips the same checks, so the trip is not the level's: 4-gram repeated 6 times; zlib ratio 3.41 over 1.5x STRICT's 1.97
+
 ## What it switches on
 
 lemur's banner, verbatim:

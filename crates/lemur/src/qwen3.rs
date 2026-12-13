@@ -3839,6 +3839,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_placed_moe_model_has_its_staging_ring_pinned_before_any_prompt() {
+        let _card = crate::gpu::card_alone();
+        // Pinning host memory is slow (cuMemHostAlloc), so it belongs to loading, before READY, and
+        // not to the first prompt's time to its first token.
+        let mut rnd = xorshift(0x5ade_a4ea_d0f0_0001);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        assert!(gpu.staging_ring_made(), "the staging ring is pinned at the first prompt, after READY");
+    }
+
+    #[test]
     fn experts_copied_from_the_pinned_arena_read_the_prompt_to_the_same_bits_as_experts_repacked_as_they_go() {
         let _card = crate::gpu::card_alone();
         // With no budget every expert is copied for its chunk, with room for three residents are
