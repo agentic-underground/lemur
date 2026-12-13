@@ -10,6 +10,7 @@ WARP levels are opt-in; STRICT, the default, is the reference text.
 - **32,627 tokens:** STRICT reaches its first token in 35.34 s and decodes 35.60 tok/s; the levels reach theirs in 47–65% of STRICT's time, and decode at level 1 1.21×, level 2 1.22×, level 3 1.20×, level 4 1.20×, level 5 1.60×, level 6 1.50×, level 7 1.46×, level 8 1.92×, level 9 1.94×, level 10 1.92×.
 - **65,486 tokens:** STRICT reaches its first token in 90.93 s and decodes 21.45 tok/s; the levels reach theirs in 51–66% of STRICT's time, and decode at level 1 1.40×, level 2 1.38×, level 3 1.29×, level 4 1.05×, level 5 1.69×, level 6 0.99×, level 7 0.98×, level 8 1.08×, level 9 1.08×, level 10 1.08×.
 - **121,808 tokens:** STRICT reaches its first token in 243.42 s and decodes 12.20 tok/s; the levels reach theirs in 60–97% of STRICT's time, and decode at level 1 1.58×, level 2 1.58×, level 3 1.59×, level 4 1.18×, level 5 2.07×, level 6 1.09×, level 7 1.13×, level 8 1.12×, level 9 1.11×, level 10 1.12×.
+- **Later rows, main 2eec5f7:** STRICT and the levels timed in the same hold, 2 rounds each. At 65,486 tokens STRICT reaches its first token in 90.59 s and decodes 21.60 tok/s; level 5 reaches its first token in 55% of that time and decodes 1.67×, and level 6 in 62% and 1.59×. At 121,808 tokens STRICT reaches its first token in 242.16 s and decodes 12.95 tok/s; level 5 reaches its first token in 57% of that time and decodes 1.90×. Each document's section ends with these rows.
 
 ## Level notes
 
@@ -115,6 +116,14 @@ With `--warp-int8-attn`, every prompt attending in int8 (× STRICT and *of STRIC
 | 9 | 9 | 50.69 | 56% | 23.10 | 1.08× | 0.0 | 4,422 (4-bit) | differs from character 8 |
 | 10 | 10 | 46.60 | 51% | 23.10 | 1.08× | 0.0 | 4,437 (4-bit) | differs from character 35 |
 
+Later rows, on main 2eec5f7: STRICT, level 5 and level 6 timed in the same hold (× STRICT and *of STRICT's* against this STRICT):
+
+| level asked | ran | first token s | of STRICT's | decode tok/s | × STRICT | CPU experts a token | experts held on the card | text against STRICT |
+|---|---|---|---|---|---|---|---|---|
+| STRICT | STRICT | 90.59 | 100% | 21.60 | 1.00× | 107.5 | 3,216 | the reference |
+| 5 | 5 | 49.65 | 55% | 36.15 | 1.67× | 0.0 | 4,210 (4-bit) | differs from character 21 |
+| 6 | 6 | 56.03 | 62% | 34.25 | 1.59× | 0.0 | 4,016 (4-bit) | differs from character 6 |
+
 ### 121,808-token document
 
 | level asked | ran | first token s | of STRICT's | decode tok/s | × STRICT | CPU experts a token | experts held on the card | text against STRICT |
@@ -147,6 +156,14 @@ With `--warp-int8-attn`, every prompt attending in int8 (× STRICT and *of STRIC
 | 9 | 9 | 229.58 | 94% | 13.60 | 1.11× | 0.0 | 3,505 (4-bit) | differs from character 5 |
 | 10 | 10 | 228.76 | 94% | 13.40 | 1.10× | 0.0 | 3,237 (4-bit) | differs from character 6 |
 
+Later rows, on main 2eec5f7: STRICT and level 5 timed in the same hold (× STRICT and *of STRICT's* against this STRICT):
+
+| level asked | ran | first token s | of STRICT's | decode tok/s | × STRICT | CPU experts a token | experts held on the card | text against STRICT |
+|---|---|---|---|---|---|---|---|---|
+| STRICT | STRICT | 242.16 | 100% | 12.95 | 1.00× | 214.5 | 2,089 | the reference |
+| 5 | 5 | 137.15 | 57% | 24.65 | 1.90× | 0.0 | 3,987 (4-bit) | differs from character 6 |
+
 ## Notes
 
 - The figures are medians of 2 rounds; a co-resident service on the same card briefly used more memory at the start of three runs.
+- In the later rows on main 2eec5f7, the co-resident service held 258 MiB of the card each time it was read: before the 65,486-token runs, before the 121,808-token runs, and after them.
