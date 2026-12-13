@@ -79,13 +79,9 @@ It replaces an earlier verdict, at build `19cc8dc`: `AGREE 99.09% (teacher-force
 
 ## What it switches on
 
-lemur's banner, verbatim:
+lemur's banner from a later build than these examples, verbatim:
 
-- lemur: --warp-speed is on, level 1: cheaper arithmetic (on a card, the prompt multiplies int8 per row and per token, from level 3 with int8 attention scores over an f16 cache, and prompt and decode take the card&#x27;s fast exp, reciprocal root and divide in the norms, swiglu and attention; on the CPU, the prompt takes a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default&#x27;s
-
-On the 30B the prompt's attention stays in half precision; lemur's 8-bit attention runs only where it was measured to win, which so far is the 0.6B, or when asked with --warp-int8-attn.
-
-lemur's banner from build 17a398e names only the gears that run; these examples were captured at ea8b244.
+- lemur: --warp-speed is on, level 1: cheaper arithmetic (on the card, the prompt multiplies int8 per row and per token, and prompt and decode take the card&#x27;s fast exp, reciprocal root and divide in the norms, swiglu and attention), and the text can differ from the default&#x27;s
 
 ## Over these examples
 

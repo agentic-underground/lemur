@@ -222,10 +222,10 @@ lemur score --model qwen3-0.6b \
 lemur reserves the KV cache for the prompt and `--max-tokens` at once, and a run whose cache the card cannot hold is refused before anything loads, rather than failing in the driver after the weights are on the card. The refusal is one line naming the largest `--max-tokens` that fits, and with `--kv-f32`, what the default cache fits. Asking Qwen3-0.6B on an RTX 3090 for more than its card holds:
 
 ```
-lemur: --kv-f32 and --max-tokens 119000 need 26.5 GiB on card 1 for 119003 positions of KV cache beside this placement's 28 layers, and it has 23.7 GiB free: it fits --max-tokens 104795, or drop --kv-f32: the default cache fits --max-tokens 119000
+lemur: --kv-f32 and --max-tokens 119000 need 26.8 GiB on [the card] for 119003 positions of KV cache beside this placement's 28 layers and a 0.25 GiB margin, and it has 23.7 GiB free: it fits --max-tokens 99072, or drop --kv-f32: the default cache fits --max-tokens 119000
 ```
 
-In lemur's own test, that refusal took 0.16 s, before anything loaded, and the length it names was answering after 0.4 s; before this check, the same request failed with a CUDA out-of-memory error after about 1.3 s. Every length lemur names or accepts runs. Where it refuses, it does so less than 2% short of where the card actually runs out of memory.
+On that card the refusal took 0.14 to 0.17 s, before anything loaded, and the length it names was answering after 0.41 s; without the check, the same request fails with a CUDA out-of-memory error after 1.13 s. The length it names keeps 5% of the card's free memory spare (at least 256 MiB) and rounds down to a step of 256 tokens, so it lands a little more than 5% below where the card runs out, and still fits when the card's free memory moves.
 
 ## Go deeper
 

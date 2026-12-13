@@ -26,7 +26,7 @@ The weights are matched at 8 bits but are not all one file. lemur and llama.cpp 
 `Qwen3-0.6B-Q8_0.gguf`. vLLM 0.25.1 reads a W8A8 INT8 checkpoint (8-bit weights *and*
 activations), since it refuses the GGUF; OpenVINO GenAI 2026.5 reads an INT8 weight-only IR.
 
-**On one RTX 3090 (24 GB)**, the other card hidden; vLLM with `--kv-cache-memory-bytes 2147483648`,
+**On one RTX 3090 (24 GB)**; vLLM with `--kv-cache-memory-bytes 2147483648`,
 CUDA graphs on. A process outside the race shares the card and was not paused.
 
 | prompt tokens | runtime | prompt tok/s, median of 3 | runs | decode tok/s, median of 3 | runs |
@@ -223,11 +223,11 @@ Not raced, and why:
 
 ```sh
 bench-press one --runtime lemur --bin target/release/lemur --image debian --lib path/to/lemur-libs \
-    --model Qwen3-0.6B-Q8_0.gguf --machine-class 3090 --where gpu --card 1 \
+    --model Qwen3-0.6B-Q8_0.gguf --machine-class 3090 --where gpu --card 0 \
     --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
 # the opt-in row: the same, with --extra "--fast-prompt"
 bench-press one --runtime vllm --bin vllm/vllm-openai --model Qwen3-0.6B-W8A8-INT8 \
-    --machine-class 3090 --where gpu --card 1 --extra "--kv-cache-memory-bytes 2147483648" \
+    --machine-class 3090 --where gpu --card 0 --extra "--kv-cache-memory-bytes 2147483648" \
     --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
 bench-press one --runtime openvino --bin openvino-genai-image --model Qwen3-0.6B-OV-INT8 \
     --machine-class cpu --where cpu --len 528 --max-tokens 256 --ignore-eos --out runs.jsonl
@@ -515,11 +515,11 @@ lemur's to fix.
 
 ## STRICT with lemur's own fit — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `9a927c7`, 2026-12-13
 
-Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, the other card hidden, run as the README
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, run as the README
 gives it: `--vram 48` and no `--vram-experts`, so lemur fits as many GiB of experts as fit beside all
 48 layers and the prompt's attention cache, and says how many. `--experts-file none`, greedy, 256
 tokens with the end of text ignored, the 65k and 121,700 rows with lemur applying the chat template.
-Each row is one hold, each run in a quiet window (other cores' mean under 1, the other card idle).
+Each row is one hold, each run in a quiet window (other cores' mean under 1).
 The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows are one run each. Every text is
 the same as STRICT's at `ea8b244` for its row. The only code between `9a927c7` and this release is
 the WARP-only fix to the experts the CPU runs beside the card, which STRICT does not run.
@@ -600,7 +600,7 @@ llama.cpp ran at the fastest one-card placement measured here, 128 tokens, two r
 (median of three each). Whether lemur's attention or its expert cache loses that time is not yet
 measured.
 
-A process outside the race uses both cards in bursts; every run is logged against it, and a row
+A process outside the race uses the card in bursts; every run is logged against it, and a row
 with a run it overlapped was run again whole.
 
 ## WARP_SPEED on the 30B, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `f62fa45`, 2026-12-11
@@ -772,7 +772,7 @@ generates 256 tokens with the end of text ignored, and every answer was checked 
 **llama.cpp reads the prompt 4.65× faster at 240 tokens, 6.32× faster at 1008 and 7.57× faster at
 3840; lemur decodes 1.31× and 1.14× faster after the first two, and the two tie at 29.4 after
 3840.** lemur reads a 30B prompt through the same expert path as decode; that is lemur's to fix,
-and the decode lead narrows as the prompt grows, as in the race above. A process outside the race uses both cards in bursts and was not paused, as in the races
+and the decode lead narrows as the prompt grows, as in the race above. A process outside the race uses the card in bursts and was not paused, as in the races
 above.
 
 ```sh
@@ -800,7 +800,7 @@ walks the mapping at most once a second, and once more as the run ends.
 traced first token fell from 6.60 s to 3.65 s.** Without `--trace` the two builds take the same
 time, so only the instrument changed.
 
-Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, the other card hidden, lemur's own
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, lemur's own
 placement (no placement flags), `--experts-file none`. The 1008-token prompt is a RULER
 needle-in-a-haystack document, and each run generates one token. Four setups, each build with and
 without `--trace`, run four rounds with the order reversed every other round, in one hold. The
@@ -857,10 +857,10 @@ lemur runs three ways, all at `d74cdae`:
 These are two points in one install's life, not two products. llama.cpp `llama-server` build
 `aa16847` runs with `-ngl 999 --n-cpu-moe 34`, temperature 0, top-k 1, its prompt cache off.
 Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on one RTX 3090 (24 GB)
-of the server, the other card hidden. The prompt is a RULER needle-in-a-haystack document; each run
+of the server. The prompt is a RULER needle-in-a-haystack document; each run
 generates 256 tokens with the end of text ignored, and every answer was checked correct. The four
 setups alternate run by run, three rounds per length. A process outside the race that uses the
-cards stood aside for each hold. The server's load average was under 2 at the start of each hold
+card stood aside for each hold. The server's load average was under 2 at the start of each hold
 and rose to as much as 4.0 within it.
 
 | prompt tokens | runtime | cold, median of 3 | warm, median of 3 | decode tok/s | runs: cold · warm | peak VRAM |
@@ -925,7 +925,7 @@ What a person waits when the model file is not yet in memory. A **cold** run sta
 `--cold`: [`lemur-trace`](trace.md) first evicts the model file from the page cache, so every
 byte the run needs comes off the SSD, and refuses to start if another process holds the file. A
 **warm** run follows straight after, with the file's pages left in memory by the cold run. Each
-run held the lock of the server's second card, so no other benchmark ran on that card beside it;
+run held the card's lock, so no other benchmark ran on the card beside it;
 the CPU was shared with other work. These are lemur's own times, with no other runtime
 run beside them. The 1-minute load average of the server is given for each set; a run lasts
 seconds, so that figure mostly shows the other work of the minute before.
@@ -1083,7 +1083,7 @@ card's expert pages (`MADV_POPULATE_READ`), layer by layer and ahead of the prom
 computed changes. It landed on main as `970c698`, the same helper with a test fix.
 
 Qwen3-30B-A3B Q8_0 (`Qwen3-30B-A3B-Q8_0.gguf`, sha256 `4ad960d180b16f56…`) on one RTX 3090 (24 GB)
-of the server, the other card hidden, lemur's default placement with `--experts-file none`. The
+of the server, lemur's default placement with `--experts-file none`. The
 prompt is one sentence, "On day N the lemur read page N of the manual and wrote down what it
 learned.", for N from 1 to 11 (236 tokens) and from 1 to 42. Each run is a fresh process that
 generates 32 tokens with the end of text ignored; the file's pages were already in the page cache
@@ -1286,7 +1286,7 @@ CPU. One run each; level 1 is in beta, and its text is not guaranteed to equal S
 
 ## Head to head on a 24 GB card — Qwen3-30B-A3B, the server, 2026-12-08
 
-Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, the other card left alone, lemur at
+Qwen3-30B-A3B Q8_0 (31 GB) on one RTX 3090 of the server, lemur at
 `e0a1f59`. The same harness and prompt as above, 256 tokens, five runs each after one untimed run.
 Two races in one session, one per lemur expert budget, each against llama.cpp at its fastest
 placement here:

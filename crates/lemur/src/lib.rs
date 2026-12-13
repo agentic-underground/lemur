@@ -6,11 +6,16 @@
 pub mod gguf;
 pub mod gpu;
 pub mod attn8;
+pub mod census;
 pub mod clip;
 pub mod head_sketch;
 pub mod kernel_cache;
+pub mod kv_file;
 pub mod layer_drop;
 pub mod lda;
+pub mod planar;
+pub mod planar_prefill;
+pub mod planar_read;
 pub mod prefault;
 pub mod reap;
 pub mod teal;
@@ -90,7 +95,35 @@ pub struct Model {
     teal: Option<teal::Teal>,
     /// A smaller model drafting for this one (`set_draft`), in place of prompt lookup.
     draft: Option<Box<Model>>,
+    /// The prompt length from which warp level 3 and up rewrite the cache as planar int8
+    /// (`set_warp_planar_from`).
+    planar_from: usize,
+    /// The planar quantiser's sub-gears (`set_warp_planar_gears`): both off.
+    planar_gears: planar::Gears,
+    /// What the last prompt's cache became when it went planar (`planar_ran`).
+    planar_made: std::sync::Mutex<Option<planar::Made>>,
+    /// What the last run's decode reads over the planar cache did (`planar_read_ran`).
+    planar_read: std::sync::Mutex<Option<planar_read::Ran>>,
+    /// Where a prompt's cache is saved to and loaded from (`set_kv_file`, WB02).
+    kv_file: KvFile,
 }
+
+/// A run's saved-cache files (`kv_file`): saved after the prompt, loaded before it, under `build`.
+/// `note` is what the last prompt did with them, for the run's report.
+#[derive(Default)]
+struct KvFile {
+    save: Option<PathBuf>,
+    load: Option<PathBuf>,
+    named: Vec<(String, String)>,
+    note: std::sync::Mutex<Vec<String>>,
+    /// Prompt tokens handed to the layers since the model opened, counted at each prompt path.
+    read: std::sync::atomic::AtomicUsize,
+}
+
+/// The prompt length from which warp level 3 and up decode from the planar int8 cache (WB04).
+/// UNDECIDED: the design gates it on the length WB01 measures it to pay from; until that run, the
+/// native training context, past which every long-document row sits.
+pub const PLANAR_FROM: usize = 32_768;
 
 /// Positions the card reads a prompt at once: what the run was told, or else the larger of the
 /// default and the card's `floor`.
@@ -374,6 +407,11 @@ impl Model {
             pruned: 0,
             teal: None,
             draft: None,
+            planar_from: PLANAR_FROM,
+            planar_gears: planar::Gears::default(),
+            planar_made: std::sync::Mutex::new(None),
+            planar_read: std::sync::Mutex::new(None),
+            kv_file: KvFile::default(),
         })
     }
 
@@ -633,6 +671,83 @@ impl Model {
         self.kv = kv;
     }
 
+    /// Save each prompt's cache to `save` once it is read, and start each prompt from the cache in
+    /// `load`, which must have been saved under the same model, level, cache type, placement and
+    /// every `named` entry (the build, the flags: `kv_file::Identity`). A load keeps the positions
+    /// the prompt shares with the saved one and reads only the rest, so the answer is the one
+    /// reading the whole prompt gives.
+    pub fn set_kv_file(&mut self, save: Option<PathBuf>, load: Option<PathBuf>, named: Vec<(String, String)>) {
+        self.kv_file = KvFile { save, load, named, ..Default::default() };
+    }
+
+    /// Err with the one line a `--kv-load` file is refused by before any prompt is read: not a
+    /// saved cache, or saved under another identity. Ok without a load. Damage past the header is
+    /// found while the prompt loads.
+    pub fn kv_load_check(&self) -> Result<(), String> {
+        let Some(path) = &self.kv_file.load else { return Ok(()) };
+        kv_file::Reader::open(path).and_then(|r| r.check(&self.kv_identity())).map_err(|e| format!("--kv-load {}: {e}", path.display()))
+    }
+
+    /// What the last prompt did with its saved-cache files, one line each, `--kv-save` and
+    /// `--kv-load` named in them.
+    pub fn kv_file_notes(&self) -> Vec<String> {
+        self.kv_file.note.lock().unwrap().clone()
+    }
+
+    /// Everything a saved cache's bits depend on, for this run.
+    fn kv_identity(&self) -> kv_file::Identity {
+        let c = &self.net.cfg;
+        kv_file::Identity {
+            model: kv_file::fingerprint(&self.map, self.gguf.data_offset),
+            level: self.warp_level(),
+            elem: if self.kv == qwen3::KvType::F16 { 2 } else { 4 },
+            card_layers: self.gpu.as_ref().map_or(0, gpu::Gpu::n_layers),
+            n_layer: c.n_layer,
+            kvd: c.n_kv * c.head_dim,
+            named: self.kv_file.named.clone(),
+        }
+    }
+
+    /// Before a prompt: the saved cache's positions `prompt_ids` can keep, put in `s` and on the
+    /// card, and the saved next token where the prompt is the saved one. (0, None) with no load.
+    fn kv_load(&self, s: &mut qwen3::Session, prompt_ids: &[u32], want_logits: bool) -> Result<(usize, Option<u32>), String> {
+        let Some(path) = &self.kv_file.load else { return Ok((0, None)) };
+        let fail = |e: String| format!("--kv-load {}: {e}", path.display());
+        let r = kv_file::Reader::open(path).map_err(fail)?;
+        r.check(&self.kv_identity()).map_err(fail)?;
+        let reuse = kv_file::reuse(&r.tokens, prompt_ids, want_logits);
+        let (n, kvd, card, saved, next) = (reuse.positions, r.id.kvd, r.id.card_layers, r.tokens.len(), r.next);
+        let hd = self.net.cfg.head_dim;
+        r.layers(n, |li, k, v| match &self.gpu {
+            Some(g) if li < card => g.set_kv_layer_bytes(li, n, k, v),
+            _ => {
+                s.set_layer_bytes(li, n, kvd, hd, k, v);
+                Ok(())
+            }
+        })
+        .map_err(fail)?;
+        s.pos = n;
+        self.kv_file.note.lock().unwrap().push(format!("lemur: --kv-load: {n} of {} prompt positions from {} (of {saved} saved)", prompt_ids.len(), path.display()));
+        Ok((n, reuse.whole.then_some(next)))
+    }
+
+    /// After a prompt: its cache, tokens and `next` written to the save file, if there is one.
+    fn kv_save(&self, s: &qwen3::Session, prompt_ids: &[u32], next: u32) -> Result<(), String> {
+        let Some(path) = &self.kv_file.save else { return Ok(()) };
+        let id = self.kv_identity();
+        let (n, kvd) = (prompt_ids.len(), id.kvd);
+        let t = std::time::Instant::now();
+        kv_file::write(path, &id, prompt_ids, next, |li| match &self.gpu {
+            Some(g) if li < id.card_layers => g.kv_layer_bytes(li, n),
+            // A layer that never ran (a dropped one) holds no cache: zeros.
+            _ => Ok(s.layer_bytes(li, n, kvd, self.net.cfg.head_dim).unwrap_or_else(|| (vec![0; n * kvd * id.elem], vec![0; n * kvd * id.elem]))),
+        })
+        .map_err(|e| format!("--kv-save {}: {e}", path.display()))?;
+        let bytes = 2 * id.n_layer * n * kvd * id.elem;
+        self.kv_file.note.lock().unwrap().push(format!("lemur: --kv-save: {n} prompt positions ({:.1} MiB) to {} in {:.2} s", bytes as f64 / f64::from(1u32 << 20), path.display(), t.elapsed().as_secs_f64()));
+        Ok(())
+    }
+
     /// Whether greedy generation speculates: with the whole model on a card, each step drafts the
     /// tokens that followed the context's last n-gram where it occurred before, and verifies them in
     /// one pass, which leaves the bits one token at a time leaves, so the text is the same. Off by
@@ -673,7 +788,7 @@ impl Model {
     }
 
     /// Whether every prompt attends in int8 at warp level 3 and up: on the card, not only where int8
-    /// was measured to beat f16 (`gpu::int8_prompt_attn`); on the CPU at all, where its int8 scores
+    /// was measured to beat f16 (`gpu::Gpu::int8_attn_from`); on the CPU at all, where its int8 scores
     /// are otherwise held (`qwen3::cpu_int8_attn`). For timing the two. True when a card took it, or
     /// where the CPU reads the whole prompt at level 3.
     pub fn set_warp_int8_attn(&mut self, on: bool) -> bool {
@@ -691,7 +806,41 @@ impl Model {
     /// From how many tokens a warp prompt on the card attends in int8 (`gpu::Gpu::int8_attn_from`);
     /// None with no card, or where no prompt does.
     pub fn warp_int8_attn_from(&self) -> Option<usize> {
-        self.gpu.as_ref().and_then(gpu::Gpu::int8_attn_from)
+        self.gpu.as_ref().and_then(|g| g.int8_attn_from(self.kv == qwen3::KvType::F16))
+    }
+
+    /// The prompt length from which warp level 3 and up rewrite the cache as planar int8 once the
+    /// prompt is read (WB04); `PLANAR_FROM` unless set here.
+    pub fn set_warp_planar_from(&mut self, tokens: usize) {
+        self.planar_from = tokens;
+    }
+
+    /// The planar quantiser's sub-gears: Hadamard rotation and position-keyed dither, both off
+    /// unless the census earns them (design-warp.md WB04's falsifiers).
+    pub fn set_warp_planar_gears(&mut self, gears: planar::Gears) {
+        self.planar_gears = gears;
+    }
+
+    /// With warp level 3 or more in force, the prompt length from which a run decodes from the
+    /// planar cache; None below level 3, and where drafts are verified (a verify reads the float cache).
+    pub fn warp_planar_from(&self) -> Option<usize> {
+        (qwen3::cpu_warp_level() >= 3 && !self.speculate).then_some(self.planar_from)
+    }
+
+    /// What the last prompt's cache became, where it went planar.
+    pub fn planar_ran(&self) -> Option<planar::Made> {
+        *self.planar_made.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What the last run's decode reads did, where warp level 4 or more read a planar cache's CPU
+    /// layers coarsely first.
+    pub fn planar_read_ran(&self) -> Option<planar_read::Ran> {
+        self.planar_read.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn note_read(&self, s: &qwen3::Session) {
+        let card = self.gpu.as_ref().and_then(|g| g.planar_read().ok().flatten());
+        *self.planar_read.lock().unwrap_or_else(|p| p.into_inner()) = planar_read::Ran::join(card, s.read_tally());
     }
 
     /// Whether warp took on a card: `warp` placed its gears there, not on the CPU.
@@ -1121,6 +1270,7 @@ impl Model {
             self.release_ssd_layers();
             n < max_new
         })?;
+        self.note_read(&s);
         Ok(n)
     }
 
@@ -1150,6 +1300,7 @@ impl Model {
                 self.release_ssd_layers();
             }
         }
+        self.note_read(&s);
         Ok(out)
     }
 
@@ -1162,40 +1313,74 @@ impl Model {
         if let Some(g) = &self.gpu {
             g.begin_kv(positions, self.kv == qwen3::KvType::F16)?;
         }
-        let mut next = 0;
+        // A saved cache's shared positions are in place before the prompt is read, and only the
+        // rest is read; where the prompt is the saved one, nothing is.
+        let (loaded, saved_next) = self.kv_load(&mut s, prompt_ids, want.is_some())?;
+        let rest = if saved_next.is_some() { &[][..] } else { &prompt_ids[loaded..] };
+        let mut next = saved_next.unwrap_or(0);
+        let read_before = self.kv_file.read.load(std::sync::atomic::Ordering::Relaxed);
         let cpu_only = self.gpu.is_none() && self.ssd_ranges.is_empty();
         if cpu_only {
             self.pack_for_cpu();
         }
         // Decode reads the packed matrices from their packing, as the prompt does.
         let packs = self.packs.get().and_then(Option::as_ref).filter(|_| cpu_only);
-        if cpu_only && !prompt_ids.is_empty() {
+        if cpu_only && !rest.is_empty() {
             // Every layer on the CPU: the prompt in chunks, each layer's weights read once a chunk.
-            let logits = self.net.prefill_packed(&self.map, &mut s, prompt_ids, self.cpu_prompt_chunk(), packs)?;
+            self.kv_file.read.fetch_add(rest.len(), std::sync::atomic::Ordering::Relaxed);
+            let logits = self.net.prefill_packed(&self.map, &mut s, rest, self.cpu_prompt_chunk(), packs)?;
             next = qwen3::argmax_on(&logits, threads::active_team());
             if let Some(w) = want.as_deref_mut() {
                 *w = logits;
             }
-        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !prompt_ids.is_empty() && self.cpu_prompt_chunk() > 1) {
+        } else if let Some(g) = self.gpu.as_ref().filter(|g| g.can_prefill() && !rest.is_empty() && self.cpu_prompt_chunk() > 1) {
             // The whole model in VRAM: the prompt in chunks, each matrix read once a chunk.
-            g.prompt_begins(prompt_ids.len());
-            next = self.net.prefill_gpu(&self.map, g, &mut s, prompt_ids, self.gpu_prompt_chunk(prompt_ids.len()))?;
+            g.prompt_begins(rest.len());
+            self.kv_file.read.fetch_add(rest.len(), std::sync::atomic::Ordering::Relaxed);
+            next = self.net.prefill_gpu(&self.map, g, &mut s, rest, self.gpu_prompt_chunk(rest.len()))?;
             if let Some(w) = want.as_deref_mut() {
                 *w = g.logits()?.ok_or("the card read the prompt without its head")?;
             }
         } else {
-            if let Some(g) = self.gpu.as_ref().filter(|_| !prompt_ids.is_empty()) {
-                g.prompt_begins(prompt_ids.len());
+            if let Some(g) = self.gpu.as_ref().filter(|_| !rest.is_empty()) {
+                g.prompt_begins(rest.len());
             }
-            for &t in prompt_ids {
+            for &t in rest {
+                self.kv_file.read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 next = self.net.next_token_logits(&self.map, self.gpu.as_ref(), &mut s, t, None, want.as_deref_mut())?;
                 self.release_ssd_layers();
             }
         }
         // Every prompt path joins here: from this point a long prompt's expert counts are discounted.
         if let Some(g) = &self.gpu {
-            g.prompt_done(prompt_ids.len());
+            g.prompt_done(rest.len());
         }
+        if self.kv_file.load.is_some() {
+            let read = self.kv_file.read.load(std::sync::atomic::Ordering::Relaxed) - read_before;
+            self.kv_file.note.lock().unwrap().push(format!("lemur: --kv-load: prompt tokens read: {read}"));
+        }
+        if !prompt_ids.is_empty() {
+            self.kv_save(&s, prompt_ids, next)?;
+        }
+        // WB04: a long prompt's cache is rewritten once as planar int8, and decode reads that.
+        let mut made = None;
+        if self.warp_planar_from().is_some_and(|from| !prompt_ids.is_empty() && prompt_ids.len() >= from) {
+            let audit = std::env::var_os("LEMUR_WARP_AUDIT").is_some();
+            let card = match &self.gpu {
+                Some(g) => g.make_planar(prompt_ids.len(), self.planar_gears, audit)?,
+                None => None,
+            };
+            let cpu = self.net.make_planar(&mut s, self.planar_gears);
+            if cpu.layers > 0 {
+                // One run, one set of gears: CPU layers beside a planar card run what the card can.
+                let to = if card.is_some() { gpu::PLANAR_READ_TO } else { u8::MAX };
+                s.read_gears(qwen3::cpu_warp_level().min(to), audit);
+            }
+            let m = card.unwrap_or_default().join(cpu);
+            made = (m.layers > 0).then_some(m);
+        }
+        *self.planar_made.lock().unwrap_or_else(|p| p.into_inner()) = made;
+        self.note_read(&s);
         Ok((s, next, packs))
     }
 }

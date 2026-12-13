@@ -116,8 +116,8 @@ fn a_person_tunes_qwen3_under_a_vram_budget_and_runs_the_winner_without_flags() 
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with("GPU ")).count(),
         _ => return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine"),
     };
-    // The last card, in the driver's (PCI) order: on a two-card machine a file that always said
-    // "GPU 0" would be caught here.
+    // The last card, in the driver's (PCI) order: a file that named a fixed card index rather
+    // than the one the run was given would be caught here.
     let card = (gpus - 1).to_string();
     let dir = Scratch(std::env::temp_dir().join(format!("lemur-tune-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();

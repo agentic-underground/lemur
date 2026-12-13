@@ -1087,7 +1087,7 @@ mod tests {
     fn the_vram_other_processes_hold_is_not_offered_to_experts() {
         let s = |index: u64, used: f64| CardSample { index, sm_mhz: 0.0, max_mhz: 0.0, reasons: 0, used_mib: used };
         // A display held 900 MiB before the probe and 850 after; during it the card read up to 2600
-        // with the split's 1602, so the display held up to 998 then. The other card does not count.
+        // with the split's 1602, so the display held up to 998 then. Only the card the run uses counts.
         let others = others_peak_mib(&[900.0, 850.0], &[s(0, 1000.0), s(0, 2600.0), s(1, 9000.0)], 0, 1602.0);
         assert_eq!(others, 998.0);
         // A 12 GiB card holds 9 GiB of experts bare, and 8 beside that display.

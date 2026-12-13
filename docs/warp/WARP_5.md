@@ -60,16 +60,12 @@ The rail's placement: --vram 48 --vram-experts 21, TUNE's sidecar.
 
 ## What it switches on
 
-lemur's banner, verbatim:
+lemur's banner from a later build than these examples, verbatim:
 
-- lemur: --warp-speed is on, level 5: cheaper arithmetic (on a card, the prompt multiplies int8 per row and per token, from level 3 with int8 attention scores over an f16 cache, and prompt and decode take the card&#x27;s fast exp, reciprocal root and divide in the norms, swiglu and attention; on the CPU, the prompt takes a cheaper softmax, from level 2 int8 rows, and from level 3 int8 attention scores), and the text can differ from the default&#x27;s
-- lemur: --warp-speed=5: each prompt token keeps its own int8 scale: the sidecar&#x27;s static scales (act.clip) make some answers loop; --warp-clip turns them on
 - lemur: --warp-speed=5: each token runs 6 of its experts a MoE layer, 48 layers corrected by the sidecar&#x27;s LDA
+- lemur: --warp-speed is on, level 5: cheaper arithmetic (on the card, the prompt multiplies int8 per row and per token, and prompt and decode take the card&#x27;s fast exp, reciprocal root and divide in the norms, swiglu and attention), and the text can differ from the default&#x27;s
+- lemur: --warp-speed=5: each prompt token keeps its own int8 scale: the sidecar&#x27;s static scales (act.clip) make some answers loop; --warp-clip turns them on
 - lemur: --warp-speed=5: the 4-bit experts (15.2 GiB) stream from [the sidecar, sha256 78dba981162a…] onto the card as they are chosen, and stay
-
-On the 30B the prompt's attention stays in half precision; lemur's 8-bit attention runs only where it was measured to win, which so far is the 0.6B, or when asked with --warp-int8-attn.
-
-lemur's banner from build 17a398e names only the gears that run; these examples were captured at ea8b244.
 
 ## Over these examples
 

@@ -3482,6 +3482,74 @@ pub enum PromptRows<'a> {
     Tokens(&'a [u32]),
 }
 
+/// What makes a chunk's embeddings from its tokens, for `Gpu::prefill_chunks`.
+pub type ChunkEmbeds<'a> = &'a (dyn Fn(&[u32]) -> Vec<f32> + Sync);
+
+/// A prompt's chunks read as a wavefront (BS-07), each on a host thread of its own, all on the one
+/// compute stream: chunk i queues layer L's attention only once chunk i-1 has queued layer L's keys
+/// and values, which is all it reads of the chunks before it. `stored[i]` is how many of chunk i's
+/// layers have queued their store, `usize::MAX` once it has ended (or failed).
+struct Wave {
+    stored: Mutex<Vec<usize>>,
+    moved: std::sync::Condvar,
+    /// Chunks between their first layer and their end.
+    active: std::sync::atomic::AtomicUsize,
+}
+
+impl Wave {
+    fn new(chunks: usize) -> Wave {
+        Wave { stored: Mutex::new(vec![0; chunks]), moved: std::sync::Condvar::new(), active: 0.into() }
+    }
+
+    /// Waits until chunk i - 1 has queued layer `li`'s store.
+    fn before(&self, i: usize, li: usize) {
+        if i == 0 {
+            return;
+        }
+        let mut s = self.stored.lock().unwrap();
+        while s[i - 1] <= li {
+            s = self.moved.wait(s).unwrap();
+        }
+    }
+
+    /// Waits until chunk i - 1 has ended (its `Lap` dropped), head and all.
+    fn ended(&self, i: usize) {
+        self.before(i, usize::MAX - 2);
+    }
+
+    /// Chunk i has queued its stores through layer `li`.
+    fn stored(&self, i: usize, li: usize) {
+        self.stored.lock().unwrap()[i] = li + 1;
+        self.moved.notify_all();
+    }
+
+    /// Whether another chunk is between its first layer and its end.
+    fn others(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Relaxed) > 1
+    }
+}
+
+/// Chunk i's place in a wavefront: while held, the chunk counts as active; dropped (at its end, by
+/// error or not), every chunk after it may pass all its layers.
+struct Lap<'w> {
+    wave: &'w Wave,
+    i: usize,
+}
+
+impl<'w> Lap<'w> {
+    fn start(wave: &'w Wave, i: usize) -> Lap<'w> {
+        wave.active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Lap { wave, i }
+    }
+}
+
+impl Drop for Lap<'_> {
+    fn drop(&mut self) {
+        self.wave.active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.wave.stored(self.i, usize::MAX - 1);
+    }
+}
+
 struct DevHead {
     norm: CudaSlice<f32>,
     w: DevMat,
@@ -4065,6 +4133,8 @@ pub struct ExpertStats {
     pub evicted: u64,
     /// Experts a prompt copied ahead of their layer on the guess at its routing (G13's prefetch).
     pub prefetched: u64,
+    /// A prompt's waits for its CPU experts while the card had the next chunk's work queued (BS-07).
+    pub overlapped: u64,
     pub held: u64,
     pub held_bytes: u64,
     /// `timed_copies` copies to VRAM took `copy_ns`; `cpu_runs` experts run on the CPU took `cpu_ns`.
@@ -4091,6 +4161,11 @@ pub struct ExpertStats {
     pub warm_end: Option<(u64, u8)>,
     /// The card's experts are the 4-bit gear's (`Gpu::experts_q4`); those on the CPU stay Q8_0.
     pub q4: bool,
+    /// A MoE layer's host round trip, a token at a time: the times the host waited for the card
+    /// (each a readback it needed before going on) and the copies it made to the card. The card is
+    /// idle for each wait, so these are what a decode token spends between its layers.
+    pub host_waits: u64,
+    pub host_uploads: u64,
 }
 
 impl ExpertStats {
@@ -4111,6 +4186,8 @@ impl ExpertStats {
             q4h_runs: self.q4h_runs - earlier.q4h_runs,
             warm: self.warm - earlier.warm,
             warm_bytes: self.warm_bytes - earlier.warm_bytes,
+            host_waits: self.host_waits - earlier.host_waits,
+            host_uploads: self.host_uploads - earlier.host_uploads,
             ..*self
         }
     }
@@ -4167,6 +4244,19 @@ impl ExpertCache {
     fn limit(&mut self) {
         self.budget = expert_limit(self.asked, self.q4_total);
         self.stats.asked_bytes = self.budget;
+    }
+
+    /// WB05: bytes of 4-bit experts the run asked for that the card does not hold; None without the
+    /// 4-bit gear.
+    fn unheld_q4(&self) -> Option<u64> {
+        (self.q4_total > 0).then(|| expert_limit(self.asked, self.q4_total).saturating_sub(self.held))
+    }
+
+    /// WB05: the budget back to what was asked, which running out of room had cut to what was held;
+    /// with `more`, to at most that many bytes over what is held.
+    fn reopen(&mut self, more: Option<u64>) {
+        let asked = expert_limit(self.asked, self.q4_total);
+        self.budget = more.map_or(asked, |m| asked.min(self.held + m));
     }
 
     /// Take the counts earlier runs left: kept to be saved, and never consulted by this run.
@@ -4714,6 +4804,9 @@ struct State {
     /// A model with experts: each host-free span of the decode step, in order, captured at the first
     /// token, with the MoE layer whose host step follows it (None for the last).
     spans: Vec<(Graph, Option<usize>)>,
+    /// The planar int8 cache (`make_planar`), once the prompt's f16 cache was rewritten as it: decode
+    /// stores into and attends from this, and `kc`/`vc` hold nothing.
+    planar: Option<planar::Dev>,
     /// Positions the caches hold: every one the run can reach, allocated once by `begin`, so the
     /// caches never move and a fitted run's VRAM is known before its first token. A cache grown
     /// as the context grew held 1.39-1.46x its arithmetic at its peak (each step allocated the
@@ -4816,13 +4909,13 @@ pub fn sm_count() -> Option<usize> {
 /// at 5 050. Levels 6, 9 and 10 lose on both cards at every length.
 const INT8_PROMPT_WINS: &[(usize, usize, usize, u8, usize)] = &[(28, 16, 8, 3, 3072), (82, 16, 8, 3, 4096)];
 
-/// Whether a warp prompt of `prompt` tokens read on the card (`prefill`) attends in int8 (level 3's
-/// keys_q8, queries_q8 and attn_mma_q8, and the levels past it) rather than in f16 as level 1 does:
-/// only where INT8_PROMPT_WINS has it winning, and not where the card's multiprocessors cannot be
-/// read. A prompt on the CPU and decode are not asked.
-pub fn int8_prompt_attn(sms: Option<usize>, n_head: usize, n_kv: usize, level: u8, prompt: usize) -> bool {
-    let Some(sms) = sms else { return false };
-    INT8_PROMPT_WINS.iter().any(|&(s, h, kv, l, from)| s == sms && h == n_head && kv == n_kv && l == level && prompt >= from)
+/// From how many prompt tokens INT8_PROMPT_WINS has warp's int8 prompt attention winning for this
+/// card's multiprocessors, a model's heads and the warp `level`: None where it names no row, or where
+/// the card's multiprocessors cannot be read. The table's one reader: `Gpu::int8_attn_from` (what the
+/// prompt runs and the banner names) and `CardGears::three` (the level a run reports) both ask it.
+fn int8_prompt_from(sms: Option<usize>, n_head: usize, n_kv: usize, level: u8) -> Option<usize> {
+    let sms = sms?;
+    INT8_PROMPT_WINS.iter().find(|&&(s, h, kv, l, _)| s == sms && h == n_head && kv == n_kv && l == level).map(|w| w.4)
 }
 
 /// Which kernel a prompt chunk over an f16 cache attends with.
@@ -4846,11 +4939,6 @@ pub fn prompt_attn(tensor_cores: bool, experts: usize, level: u8) -> PromptAttn 
     }
 }
 
-/// Whether `int8_prompt_attn` engages for some prompt length at `level` on this card and model: the
-/// prompt-length gate counted as present (`CardGears::three`).
-fn int8_prompt_named(sms: Option<usize>, n_head: usize, n_kv: usize, level: u8) -> bool {
-    INT8_PROMPT_WINS.iter().any(|&(s, h, kv, l, _)| Some(s) == sms && h == n_head && kv == n_kv && l == level)
-}
 
 /// The card's gears that run at a warp level: a MoE layer's prompt rerouting (`moe`, a share of
 /// its tail experts' gate mass that grows at levels 6, 7 and 9, `reroute_budget`), the int8
@@ -5032,6 +5120,8 @@ pub struct Gpu {
     /// `set_stream_attn`: warp's decode attention is G25's where it can be (`stream_parts`); on
     /// unless turned off, to time it against attn_partial's or to see that it engaged.
     stream_attn: bool,
+    /// `set_wavefront`: a prompt's chunks overlap one's CPU experts with the next's card work.
+    wavefront: bool,
 }
 
 /// The rope kernel's YaRN arguments (frequency scale, ramp low, ramp high, mscale): all 0 when the
@@ -5276,7 +5366,7 @@ impl Gpu {
         let moe = self.layers.iter().any(|l| matches!(&l.ffn, DevFfn::Moe { .. }));
         let int8 = self.int8_attn && self.f.attn_q8.is_some();
         let c = &self.cfg;
-        let named = int8_prompt_named(sm_count(), c.n_head, c.n_kv, self.warp);
+        let named = int8_prompt_from(sm_count(), c.n_head, c.n_kv, self.warp).is_some();
         let three = named && self.f.attn_q8.is_some();
         let clips = self.clip.iter().flatten().any(|s| s.is_some());
         CardGears { clips, three, moe, int8, rotated, body, masked }
@@ -5288,6 +5378,13 @@ impl Gpu {
     /// effect at the next `begin`.
     pub fn moe_graph(&mut self, on: bool) {
         self.moe_graph = on;
+    }
+
+    /// Whether a prompt of several chunks is read as a wavefront (BS-07): while the CPU runs one
+    /// chunk's experts, the card runs the next chunk's earlier layers. The same kernels on the same
+    /// rows, so the same bits; on by default.
+    pub fn set_wavefront(&mut self, on: bool) {
+        self.wavefront = on;
     }
 
     /// How many host-free spans of the decode step are held as graphs: a MoE layer count plus one
@@ -5441,7 +5538,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        let gpu = Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true };
+        let gpu = Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true, wavefront: true };
         // Pin the staging ring while loading: cuMemHostAlloc is slow, and made on the first prompt it
         // would be paid inside that prompt's time to its first token.
         let first_moe = net.layers.iter().take(gpu.layers.len()).find_map(|l| if let crate::qwen3::Ffn::Moe(m) = &l.ffn { Some(m) } else { None });
@@ -5648,6 +5745,36 @@ impl Gpu {
         self.download_next(st).map(Some)
     }
 
+    /// Layer `li`'s K and V for positions `0..n` as the card holds them (position-major, each value
+    /// one f16 or an f32 in two words, low word first): their little-endian bytes, `kv_file`'s layout.
+    pub fn kv_layer_bytes(&self, li: usize, n: usize) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let guard = self.state.lock().unwrap();
+        let st = guard.as_ref().ok_or("GPU: cache read before begin")?;
+        let words = n * self.cfg.n_kv * self.cfg.head_dim * if st.kv16 { 1 } else { 2 };
+        let get = |s: &CudaSlice<u16>| -> Result<Vec<u8>, String> {
+            let mut w = vec![0u16; words];
+            self.stream.memcpy_dtoh(&s.slice(0..words), &mut w).map_err(e("download the cache"))?;
+            self.stream.synchronize().map_err(e("sync"))?;
+            Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
+        };
+        Ok((get(&st.kc[li])?, get(&st.vc[li])?))
+    }
+
+    /// Write layer `li`'s K and V for positions `0..n` from `kv_layer_bytes`' layout.
+    pub fn set_kv_layer_bytes(&self, li: usize, n: usize, kb: &[u8], vb: &[u8]) -> Result<(), String> {
+        let mut guard = self.state.lock().unwrap();
+        let st = guard.as_mut().ok_or("GPU: cache written before begin")?;
+        let words = n * self.cfg.n_kv * self.cfg.head_dim * if st.kv16 { 1 } else { 2 };
+        if kb.len() != 2 * words || vb.len() != 2 * words {
+            return Err(format!("layer {li}: {} and {} bytes of cache, {n} positions are {}", kb.len(), vb.len(), 2 * words));
+        }
+        let to_words = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+        let State { kc, vc, .. } = st;
+        self.stream.memcpy_htod(&to_words(kb), &mut kc[li].slice_mut(0..words)).map_err(e("upload the cache"))?;
+        self.stream.memcpy_htod(&to_words(vb), &mut vc[li].slice_mut(0..words)).map_err(e("upload the cache"))?;
+        self.stream.synchronize().map_err(e("sync"))
+    }
+
     /// The logits the last step's argmax read, when the head is on the card; None when it is not,
     /// and the head runs on the CPU.
     pub fn logits(&self) -> Result<Option<Vec<f32>>, String> {
@@ -5723,8 +5850,9 @@ impl Gpu {
                 })
                 .collect::<Result<_, _>>()?,
             tables_written: false,
-            cg:z(if self.experts > 0 { used.max(1) * c.d_ff } else { 1 })?,
-            cu: z(if self.experts > 0 { used.max(1) * c.d_ff } else { 1 })?,
+            // cg takes gate and up in one upload; cu takes every CPU expert's output in one (decode_cpu_experts).
+            cg: z(if self.experts > 0 { 2 * used.max(1) * c.d_ff } else { 1 })?,
+            cu: z(if self.experts > 0 { used.max(1) * c.d_ff.max(c.d_model) } else { 1 })?,
             side: if self.experts > 0 { Some(self.stream.fork().map_err(e("fork the CPU experts' stream"))?) } else { None },
             part: z(decode_part_floats(c, cap))?,
             kc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
@@ -5740,6 +5868,7 @@ impl Gpu {
             am_i: self.stream.alloc_zeros::<i32>(AM_BLOCKS as usize).map_err(e("alloc activations"))?,
             graph: None,
             spans: Vec::new(),
+            planar: None,
             cap,
         };
         *self.state.lock().unwrap() = Some(st);
@@ -6194,24 +6323,28 @@ impl Gpu {
         self.f.mma.is_some() && (self.experts == 0 || self.warp > 0)
     }
 
-    /// Every warp prompt at level 3 and up attends in int8, not only where `int8_prompt_attn` has it
+    /// Every warp prompt at level 3 and up attends in int8, not only where `int8_attn_from` has it
     /// winning: to time it against f16 on a card or a model INT8_PROMPT_WINS does not name yet.
     pub fn set_int8_prompt_attn(&mut self, on: bool) {
         self.int8_attn = on;
     }
 
-    /// From how many tokens a warp prompt read on this card attends in int8 at the level asked: 0
-    /// where `set_int8_prompt_attn` asks for every prompt from level 3, INT8_PROMPT_WINS' length where
-    /// it names this card, model and level, and None where no prompt does (the 30B on any card).
-    pub fn int8_attn_from(&self) -> Option<usize> {
-        if self.f.attn_q8.is_none() || self.warp < 3 {
+    /// From how many tokens a warp prompt read on this card over a cache of f16 (`kv16`) or f32
+    /// attends in int8 at the level asked (level 3's keys_q8, queries_q8 and attn_mma_q8, and the
+    /// levels past it) rather than in f16 as level 1 does: 0 where `set_int8_prompt_attn` asks for every
+    /// prompt from level 3, INT8_PROMPT_WINS' length where it names this card, model and level, and
+    /// None where no prompt does (the 30B on any card, an f32 cache, a card without the tensor-core
+    /// prompt attention). The one decision: `prefill` takes it for each prompt, and the run's banner
+    /// names it, so the two cannot differ.
+    pub fn int8_attn_from(&self, kv16: bool) -> Option<usize> {
+        if !kv16 || self.f.attn_q8.is_none() || self.warp < 3 || !self.tensor_prompt_attn() {
             return None;
         }
         if self.int8_attn {
             return Some(0);
         }
-        let (sms, c) = (sm_count()?, &self.cfg);
-        INT8_PROMPT_WINS.iter().find(|&&(s, h, kv, l, _)| s == sms && h == c.n_head && kv == c.n_kv && l == self.warp).map(|w| w.4)
+        let c = &self.cfg;
+        int8_prompt_from(sm_count(), c.n_head, c.n_kv, self.warp)
     }
 
     /// Whether warp's decode attends in G25's attn_stream_h where it can (`stream_parts`); on by
@@ -6254,6 +6387,64 @@ impl Gpu {
             })
     }
 
+    /// A prompt's chunks, in order, each its tokens from position `pos0`; `embeds` makes a chunk's
+    /// embeddings, or is None where the card gathers them from the head (`PromptRows::Tokens`).
+    /// Returns the greedy token after the last position. With `set_wavefront` on, a MoE model
+    /// reads them as a wavefront (BS-07), two chunks at a time: while one waits for its CPU
+    /// experts, the card runs the other's layers. Each chunk's kernels are the ones `prefill` runs,
+    /// on the same rows, so the bits are the same either way.
+    pub fn prefill_chunks(&self, chunks: &[(usize, &[u32])], embeds: Option<ChunkEmbeds>, net: &Qwen3, file: &[u8]) -> Result<u32, String> {
+        let one = |pos0: usize, ts: &[u32], lap: Option<&Lap>| -> Result<u32, String> {
+            let xs = embeds.map(|f| f(ts));
+            let rows = match &xs {
+                Some(xs) => PromptRows::Embeds(xs),
+                None => PromptRows::Tokens(ts),
+            };
+            let next = self.prefill_rows(rows, pos0, ts.len(), net, file, false, lap)?;
+            Ok(*next.last().expect("prefill_rows returns the last row's token"))
+        };
+        // The warp levels carry the key centre and value scales from each chunk to the next, and a
+        // dump reads the cache as each chunk leaves it: those read a chunk at a time.
+        let wave = self.wavefront && self.experts > 0 && self.warp == 0 && chunks.len() > 1 && attn_dump_dir().is_none();
+        if !wave {
+            let mut next = 0;
+            for &(pos0, ts) in chunks {
+                next = one(pos0, ts, None)?;
+            }
+            return Ok(next);
+        }
+        let w = Wave::new(chunks.len());
+        std::thread::scope(|scope| {
+            let mut going: std::collections::VecDeque<std::thread::ScopedJoinHandle<'_, Result<u32, String>>> = std::collections::VecDeque::new();
+            let mut next = Ok(0);
+            for (i, &(pos0, ts)) in chunks.iter().enumerate() {
+                if next.is_err() {
+                    break;
+                }
+                // Two chunks at a time: chunk i starts once chunk i - 2 has ended, so two chunks'
+                // scratch is the most the card holds at once.
+                if going.len() == 2 {
+                    let done = going.pop_front().expect("two going").join().map_err(|_| "GPU: a prompt chunk's thread panicked".to_string()).and_then(|r| r);
+                    if next.is_ok() {
+                        next = done;
+                    }
+                }
+                let (w, one) = (&w, &one);
+                going.push_back(scope.spawn(move || {
+                    let lap = Lap::start(w, i);
+                    one(pos0, ts, Some(&lap))
+                }));
+            }
+            for h in going {
+                let done = h.join().map_err(|_| "GPU: a prompt chunk's thread panicked".to_string()).and_then(|r| r);
+                if next.is_ok() {
+                    next = done;
+                }
+            }
+            next
+        })
+    }
+
     /// Read `b` positions from `pos0` at once, `rows` their embeddings, through every layer and the
     /// head; returns the greedy token after the last. Every position's keys and values land in the
     /// cache. A dense layer's every value is the one `forward` computes for that position alone: each
@@ -6262,7 +6453,7 @@ impl Gpu {
     /// every row that chose it, on the card. Needs `can_prefill`; `PromptRows::Tokens` needs the head
     /// to be the Q8_0 embedding (`Qwen3::head_is_q8_embed`).
     pub fn prefill(&self, rows: PromptRows, pos0: usize, b: usize, net: &Qwen3, file: &[u8]) -> Result<u32, String> {
-        let next = self.prefill_rows(rows, pos0, b, net, file, false)?;
+        let next = self.prefill_rows(rows, pos0, b, net, file, false, None)?;
         Ok(*next.last().expect("prefill_rows returns the last row's token"))
     }
 
@@ -6273,7 +6464,7 @@ impl Gpu {
         if b > VERIFY_MAX {
             return Err(format!("GPU: a verify of {b} rows, past {VERIFY_MAX}"));
         }
-        self.prefill_rows(rows, pos0, b, net, file, true)
+        self.prefill_rows(rows, pos0, b, net, file, true, None)
     }
 
     /// The scratch of a chunk of `b` rows, sized by `n`, with `used` experts a row.
@@ -6356,7 +6547,8 @@ impl Gpu {
         })
     }
 
-    fn prefill_rows(&self, rows: PromptRows, pos0: usize, b: usize, net: &Qwen3, file: &[u8], every: bool) -> Result<Vec<u32>, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_rows(&self, rows: PromptRows, pos0: usize, b: usize, net: &Qwen3, file: &[u8], every: bool, lap: Option<&Lap>) -> Result<Vec<u32>, String> {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let one_each = match rows {
@@ -6365,6 +6557,9 @@ impl Gpu {
         };
         if !self.can_prefill() || b == 0 || !one_each {
             return Err("GPU: prefill needs every layer and the head in VRAM, and one embedding per position".into());
+        }
+        if self.state.lock().unwrap().as_ref().is_some_and(|st| st.planar.is_some()) {
+            return Err("GPU: this run's cache is planar (written once after its prompt); a second prompt needs a new run".into());
         }
         let head = self.head.as_ref().expect("can_prefill");
         let mut guard = self.state.lock().unwrap();
@@ -6430,8 +6625,8 @@ impl Gpu {
             );
             dump_write(&dir.join("meta.json"), meta.as_bytes(), false)?;
         }
-        let int8_wins = self.int8_attn || int8_prompt_attn(sm_count(), c.n_head, c.n_kv, self.warp, prompt_end);
-        let q8 = f.attn_q8.as_ref().filter(|_| tensor_attn && flash && self.warp >= 3 && int8_wins);
+        // tensor_attn and level 3 are int8_attn_from's own conditions; the prompt's length is this chunk's.
+        let q8 = f.attn_q8.as_ref().filter(|_| tensor_attn && flash && self.int8_attn_from(st.kv16).is_some_and(|from| prompt_end >= from));
         let mut q8_room = match q8 {
             Some(_) => {
                 let (top, kvd) = (pos0 + b, c.n_kv * c.head_dim);
@@ -6471,7 +6666,13 @@ impl Gpu {
             st.carry_sums = (0..self.layers.len()).map(|_| z(kvd)).collect::<Result<_, _>>()?;
             st.carry_maxes = (0..self.layers.len()).map(|_| z(kvd)).collect::<Result<_, _>>()?;
         }
-        let State { h: h1, kc, vc, pos: p, logits, next, am_v, am_i, carry_sums, carry_maxes, .. } = st;
+        // The chunk's own first position: a wavefront's other chunk uploads its own to st.pos.
+        let kv16 = st.kv16;
+        let pbuf = self.stream.clone_htod(&[pos0 as i32]).map_err(e("upload position"))?;
+        let p = &pbuf;
+        // The state is locked again only where a layer reads or writes the cache, and for the head:
+        // between those, a wavefront's other chunk runs.
+        drop(guard);
         // The first layer that runs (G24: past a dropped first layer) norms the embeddings.
         let first = self.first_run().ok_or("GPU: no placed layer runs")?;
         self.rmsnorm_rows(&mut h, &x, &self.layers[first].attn_norm, d, rows)?;
@@ -6495,13 +6696,20 @@ impl Gpu {
             self.matmul_group(&mut [(&l.q, &mut q), (&l.k, &mut k), (&l.v, &mut v)], &h, b, &mut qx, !rounded)?;
             // Warp level 3 and up: the rope rounds every row's query heads for the int8 attention as it
             // writes them (queries_q8's bytes), so no launch of its own reads them back.
-            let queries_rounded = hd == 128 && st.kv16 && flash && q8_room.is_some();
+            let queries_rounded = hd == 128 && kv16 && flash && q8_room.is_some();
+            // A wavefront's chunk attends to the chunk before it at this layer once that chunk's keys
+            // and values for it are queued; the stream runs them in that order.
+            if let Some(lap) = lap {
+                lap.wave.before(lap.i, li);
+            }
+            let mut sg = self.state.lock().unwrap();
+            let State { kc, vc, carry_sums, carry_maxes, .. } = sg.as_mut().ok_or("GPU: prefill before begin")?;
             {
                 // Heads 128 wide take a warp each, four to a block; any other width a block each.
                 let (f, cfg) = if hd == 128 {
                     let warp_f = if queries_rounded {
                         &self.f.qk_rope_store_hwq
-                    } else if st.kv16 {
+                    } else if kv16 {
                         &self.f.qk_rope_store_hw
                     } else {
                         &self.f.qk_rope_store_w
@@ -6512,7 +6720,7 @@ impl Gpu {
                 };
                 let mut l2 = self.stream.launch_builder(f);
                 l2.arg(&mut q).arg(&mut k).arg(&v).arg(&l.q_norm).arg(&l.k_norm).arg(&mut kc[li]).arg(&mut vc[li]);
-                l2.arg(&nh).arg(&hd).arg(&*p).arg(&c.rope_theta).arg(&c.eps);
+                l2.arg(&nh).arg(&hd).arg(p).arg(&c.rope_theta).arg(&c.eps);
                 l2.arg(&yarn.0).arg(&yarn.1).arg(&yarn.2).arg(&yarn.3);
                 if hd == 128 {
                     l2.arg(&nkv);
@@ -6525,6 +6733,9 @@ impl Gpu {
                 // values and pos0 + b ≤ cap; hd ≤ 256 was checked at placement; qq and qd, when
                 // passed, room for b*nh heads of 128.
                 unsafe { l2.launch(cfg) }.map_err(e("qk_rope_store"))?;
+            }
+            if let Some(lap) = lap {
+                lap.wave.stored(lap.i, li);
             }
             if let Some(dir) = dump.as_ref() {
                 let w = c.n_head * c.head_dim;
@@ -6555,7 +6766,7 @@ impl Gpu {
                 // The tail's queries: row b - t on, at their own positions, written to att from row 0.
                 let (q0, rows_q, pq) = match (trim, &tail_pos) {
                     (Some(t), Some(tp)) => ((b - t) * c.n_head * c.head_dim, t, tp),
-                    _ => (0, b, &*p),
+                    _ => (0, b, p),
                 };
                 let qv = q.slice(q0..b * c.n_head * c.head_dim);
                 let bi = rows_q as i32;
@@ -6628,7 +6839,7 @@ impl Gpu {
                     }
                 } else {
                     // Over an f16 cache, the prompt attends on the tensor cores.
-                    let halves = st.kv16 && prompt_attn(f.attn_mma.is_some(), self.experts, self.warp) == PromptAttn::MmaHalves;
+                    let halves = kv16 && prompt_attn(f.attn_mma.is_some(), self.experts, self.warp) == PromptAttn::MmaHalves;
                     let (kernel, threads) = match (&f.attn_mma, tensor_attn, &f.attn_mma_hh, halves) {
                         (Some(k), true, _, _) => (k, 128),
                         (_, _, Some(k), true) => (k, 128),
@@ -6663,7 +6874,7 @@ impl Gpu {
                     }
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, ps as u32, sb as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                     let mut l2 = self.stream.launch_builder(&f.attn_stream_h);
-                    l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&*p).arg(&scale).arg(&ps);
+                    l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(p).arg(&scale).arg(&ps);
                     // SAFETY: every position of the chunk was stored above, and attends below its own;
                     // an f16 cache, heads of 128 and nh/nkv ≤ 8 (stream_parts); part holds
                     // slice*nh*att_runs(cap) ≥ sb*nh*ps entries of 130; q holds b*nh*128 floats.
@@ -6689,7 +6900,7 @@ impl Gpu {
                         let (z0i, nbi, ri, pzi) = (z0 as i32, nb as i32, r as i32, s0 as i32);
                         let cfg = LaunchConfig { grid_dim: (nkv as u32, ys, groups), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                         let mut l2 = self.stream.launch_builder(rows_f);
-                        l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                        l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(p).arg(&scale).arg(&runs);
                         l2.arg(&z0i).arg(&nbi).arg(&ri).arg(&pzi);
                         // SAFETY: every position of the chunk was stored above, and attends below its own;
                         // part holds slice*nh*runs runs of hd+2, rows counted from s0, and ys ≤ runs;
@@ -6699,7 +6910,7 @@ impl Gpu {
                 } else {
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, rows), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
                     let mut l2 = self.stream.launch_builder(partial_f);
-                    l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                    l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(p).arg(&scale).arg(&runs);
                     // SAFETY: every position of the chunk was stored above, and attends below its own;
                     // part holds b*nh*runs runs of hd+2 (one slice of b rows); nh/nkv ≤ 8 and hd ≤ 256
                     // were checked at placement.
@@ -6708,11 +6919,13 @@ impl Gpu {
                 let zb = s0 as i32;
                 let cfg = LaunchConfig { grid_dim: (nh as u32, sb as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut l2 = self.stream.launch_builder(&self.f.attn_combine);
-                l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(&*p).arg(&zb);
+                l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(p).arg(&zb);
                 // SAFETY: part holds the slice's sb*nh*runs runs, each position's written above; att
                 // holds b*nh*hd floats and s0 + sb ≤ b.
                 unsafe { l2.launch(cfg) }.map_err(e("attn_combine"))?;
             }
+            // The cache is queued for this layer: the other chunk of a wavefront may lock it now.
+            drop(sg);
             if let Some(t) = trim {
                 // The residual's tail to its first rows, by way of u, which nothing reads until the FFN.
                 let dm = c.d_model;
@@ -7024,6 +7237,10 @@ impl Gpu {
                     }
                     flush!();
                     debug_assert_eq!(run_rows, 0, "the last run is flushed");
+                    // While the host waits here, a wavefront's other chunk queues its attention.
+                    if cpu.iter().any(|&on| on) && lap.is_some_and(|l| l.wave.others()) {
+                        cache.stats.overlapped += 1;
+                    }
                     let cpu_ey = worker.join().map_err(|_| "GPU: the CPU experts' thread panicked".to_string())??;
                     if let Some((ev, at)) = cpu_ey {
                         self.stream.join(&side).map_err(e("wait for the CPU experts"))?;
@@ -7071,6 +7288,14 @@ impl Gpu {
         // one row at a time through decode's matvec and argmax.
         let dm = c.d_model;
         let mut out = Vec::with_capacity(if every { live } else { 1 });
+        // The head's buffers are the state's, and a prompt leaves its last chunk's logits there: a
+        // wavefront's chunk runs its head only once the chunk before it has ended.
+        if let Some(lap) = lap {
+            lap.wave.ended(lap.i);
+        }
+        // Locked from the first row's copy to the last token read.
+        let mut guard = self.state.lock().unwrap();
+        let State { h: h1, logits, next, am_v, am_i, .. } = guard.as_mut().ok_or("GPU: prefill before begin")?;
         for r in if every { 0 } else { live - 1 }..live {
             self.stream.memcpy_dtod(&h.slice(r * dm..(r + 1) * dm), h1).map_err(e("a row for the head"))?;
             self.matvec(&head.w, h1, logits)?;
@@ -7090,7 +7315,7 @@ impl Gpu {
     }
 
     /// Opens a prompt that ends at position `end`, read in chunks, in order, by `prefill` alone: every
-    /// chunk attends in int8 or in f16 by the whole prompt (`int8_prompt_attn`), and the warp levels'
+    /// chunk attends in int8 or in f16 by the whole prompt (`Gpu::int8_attn_from`), and the warp levels'
     /// key centre and value scales are carried from each chunk to the next rather than walked again
     /// from position 0. `prompt_close` ends it; between the two nothing else may write the cache.
     pub fn prompt_open(&self, end: usize) {
@@ -7234,11 +7459,16 @@ impl Gpu {
     /// order; so the slot holds the bits the card would have written. Any other runs in the CPU's own
     /// arithmetic.
     #[allow(clippy::too_many_arguments)]
-    fn decode_cpu_experts(&self, side: &Arc<CudaStream>, on_cpu: &[(usize, usize)], gu: Vec<Option<(Vec<f32>, Vec<f32>)>>, hv: &[f32], m: &crate::qwen3::Moe, file: &[u8], slots: &mut CudaSlice<f32>, cg: &mut CudaSlice<f32>, cu: &mut CudaSlice<f32>) -> Result<(), String> {
+    fn decode_cpu_experts(&self, side: &Arc<CudaStream>, on_cpu: &[(usize, usize)], gu: Vec<Option<(Vec<f32>, Vec<f32>)>>, hv: &[f32], m: &crate::qwen3::Moe, file: &[u8], slots: &mut CudaSlice<f32>, cg: &mut CudaSlice<f32>, cu: &mut CudaSlice<f32>) -> Result<(u64, u64), String> {
         use rayon::prelude::*;
         let d = self.cfg.d_model;
         let mut card: Vec<(usize, usize)> = Vec::new();
-        let (mut gv, mut uv) = (Vec::new(), Vec::new());
+        let mut gv = Vec::new();
+        let mut uv = Vec::new();
+        let (mut waits, mut uploads) = (0u64, 0u64);
+        // Every output, in the order of `outs`, goes to the card in one upload and from there to its slot.
+        let mut outs: Vec<usize> = Vec::new();
+        let mut ev: Vec<f32> = Vec::new();
         for (&(ex, slot), got) in on_cpu.iter().zip(gu) {
             match got {
                 Some((g, u)) => {
@@ -7249,34 +7479,49 @@ impl Gpu {
                 None => {
                     let mut y = vec![0.0f32; d];
                     crate::qwen3::experts_ffn(file, m, self.cfg.d_ff, hv, &[(ex, 1.0)], &mut y);
-                    self.stream.memcpy_htod(&y, &mut slots.slice_mut(slot * d..(slot + 1) * d)).map_err(e("upload expert out"))?;
+                    outs.push(slot);
+                    ev.extend_from_slice(&y);
                 }
             }
         }
-        if card.is_empty() {
-            return Ok(());
+        if !card.is_empty() {
+            let on_card = &card[..];
+            let (n, ff) = (on_card.len(), m.expert(on_card[0].0)[0].rows);
+            let nf = n * ff;
+            let mat = |w: crate::qwen3::Mat| &file[w.offset..w.offset + w.bytes()];
+            // Gate then up, one upload into cg; up moves to cu on the card, so swiglu reads two buffers.
+            gv.extend_from_slice(&uv);
+            side.memcpy_htod(&gv, &mut cg.slice_mut(0..2 * nf)).map_err(e("upload gate and up"))?;
+            side.memcpy_dtod(&cg.slice(nf..2 * nf), &mut cu.slice_mut(0..nf)).map_err(e("up to its buffer"))?;
+            uploads += 1;
+            let nfi = nf as i32;
+            let mut l = side.launch_builder(&self.f.swiglu);
+            l.arg(&mut *cg).arg(&*cu).arg(&nfi);
+            // SAFETY: cg holds 2*n*ff floats and cu at least n*ff; swiglu reads and writes the first n*ff of each.
+            unsafe { l.launch(LaunchConfig { grid_dim: ((nf as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("swiglu"))?;
+            gv.truncate(nf);
+            side.memcpy_dtoh(&cg.slice(0..nf), &mut gv).map_err(e("download act"))?;
+            side.synchronize().map_err(e("sync"))?;
+            waits += 1;
+            let at = ev.len();
+            ev.resize(at + n * d, 0.0);
+            on_card.par_iter().zip(gv.par_chunks(ff).zip(ev[at..].par_chunks_mut(d))).for_each(|(&(ex, _), (a, o))| {
+                let dm = m.expert(ex)[2];
+                crate::quant::matmul_card_order(mat(dm), dm.rows, dm.cols, a, 1, o);
+            });
+            outs.extend(on_card.iter().map(|&(_, slot)| slot));
         }
-        let on_cpu = &card[..];
-        let (n, ff) = (on_cpu.len(), m.expert(on_cpu[0].0)[0].rows);
-        let mat = |w: crate::qwen3::Mat| &file[w.offset..w.offset + w.bytes()];
-        side.memcpy_htod(&gv, &mut cg.slice_mut(0..n * ff)).map_err(e("upload gate"))?;
-        side.memcpy_htod(&uv, &mut cu.slice_mut(0..n * ff)).map_err(e("upload up"))?;
-        let nf = (n * ff) as i32;
-        let mut l = side.launch_builder(&self.f.swiglu);
-        l.arg(&mut *cg).arg(&*cu).arg(&nf);
-        // SAFETY: cg and cu each hold at least n*ff floats.
-        unsafe { l.launch(LaunchConfig { grid_dim: ((nf as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("swiglu"))?;
-        side.memcpy_dtoh(&cg.slice(0..n * ff), &mut gv).map_err(e("download act"))?;
-        side.synchronize().map_err(e("sync"))?;
-        let mut ev = vec![0.0f32; n * d];
-        on_cpu.par_iter().zip(gv.par_chunks(ff).zip(ev.par_chunks_mut(d))).for_each(|(&(ex, _), (a, o))| {
-            let dm = m.expert(ex)[2];
-            crate::quant::matmul_card_order(mat(dm), dm.rows, dm.cols, a, 1, o);
-        });
-        for (&(_, slot), y) in on_cpu.iter().zip(ev.chunks(d)) {
-            self.stream.memcpy_htod(y, &mut slots.slice_mut(slot * d..(slot + 1) * d)).map_err(e("upload expert out"))?;
+        if outs.is_empty() {
+            return Ok((waits, uploads));
         }
-        Ok(())
+        // cu is free: side was waited for above, and the next layer reuses it only after this
+        // stream's next wait, which follows these copies.
+        self.stream.memcpy_htod(&ev, &mut cu.slice_mut(0..outs.len() * d)).map_err(e("upload expert outs"))?;
+        uploads += 1;
+        for (i, &slot) in outs.iter().enumerate() {
+            self.stream.memcpy_dtod(&cu.slice(i * d..(i + 1) * d), &mut slots.slice_mut(slot * d..(slot + 1) * d)).map_err(e("expert out to its slot"))?;
+        }
+        Ok((waits, uploads))
     }
 
     /// The experts `cpu` marks, over their rows of `h` (`b` rows), in the card's arithmetic: gate and
@@ -7585,7 +7830,7 @@ impl Gpu {
         let runs = att_runs(st.cap) as i32;
         let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, &self.f.attn_partial_h) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
         let stream = self.stream_parts(st).map(|p| p as i32);
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, slots, slot_w, route_ids, tables, part, kc, vc, pos: p, next, am_v, am_i, .. } = st;
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, slots, slot_w, route_ids, tables, part, kc, vc, pos: p, next, am_v, am_i, planar, .. } = st;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let yarn = yarn_args(c.yarn.as_ref());
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
@@ -7620,7 +7865,10 @@ impl Gpu {
         // G24: the dropped layer is skipped, and after_layer hands on to the next that runs.
         for (li, l) in self.layers.iter().enumerate().skip(start).filter(|(li, _)| self.runs(*li)) {
             self.matvec_group(h, &mut [(&l.q, &mut *q), (&l.k, &mut *k), (&l.v, &mut *v)])?;
-            {
+            if let Some(pl) = planar.as_mut() {
+                // WB04: the position goes into the planes, and attention reads them.
+                pl.step(self, li, l, q, k, v, att, part, p)?;
+            } else {
                 let cfg = LaunchConfig { grid_dim: ((nh + nkv) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let (kcl, vcl) = (&mut kc[li], &mut vc[li]);
                 let mut b = self.stream.launch_builder(store_f);
@@ -7631,7 +7879,8 @@ impl Gpu {
                 // cap*kvd values and the position is below cap; hd ≤ 256 was checked at placement.
                 unsafe { b.launch(cfg) }.map_err(e("qk_rope_store"))?;
             }
-            if let Some(ps) = stream {
+            if planar.is_some() {
+            } else if let Some(ps) = stream {
                 // G25: P splits a KV head, each one streaming block; then one combine in split order.
                 let cfg = LaunchConfig { grid_dim: (nkv as u32, ps as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.attn_stream_h);
@@ -7749,18 +7998,18 @@ impl Gpu {
         let mut cache = self.cache.lock().unwrap();
         let mut hv = vec![0.0f32; c.d_model];
         let mut ids = vec![0i32; m.used];
+        // The choices and h come back under one wait: h is read on the host only by an expert the CPU
+        // may run, and which those are is known only from the choices, so waiting for the choices
+        // first and then for h would idle the card twice a layer.
         self.stream.memcpy_dtoh(&route_ids.slice(0..m.used), &mut ids).map_err(e("download chosen experts"))?;
+        self.stream.memcpy_dtoh(&*h, &mut hv).map_err(e("download h"))?;
         self.stream.synchronize().map_err(e("sync"))?;
+        cache.stats.host_waits += 1;
         // The choices the span's routed kernels already ran: those of experts the card held in the
         // layer's routed format when its table was last written, which is cache.mats as it stands now (`write_tables`).
         let card = self.card_routes(m.used);
         let r = cache.routed();
         let ran: Vec<bool> = ids.iter().map(|&x| card && cache.mats.get(&(li, x as usize)).is_some_and(|(ms, _)| card_routable(ms, r))).collect();
-        // h is read on the host only by an expert the CPU may run.
-        if !ran.iter().all(|&r| r) {
-            self.stream.memcpy_dtoh(&*h, &mut hv).map_err(e("download h"))?;
-            self.stream.synchronize().map_err(e("sync"))?;
-        }
         // Every chosen expert's output goes, unweighted, to the slot of its rank in the
         // router's order, whether the card or the CPU ran it, and moe_reduce sums the slots
         // in that order: which experts sit where does not reach the sum's bits.
@@ -7832,7 +8081,9 @@ impl Gpu {
             for (i, r) in rx.try_iter() {
                 gu[i] = r;
             }
-            self.decode_cpu_experts(side, &on_cpu, gu, &hv, m, file, slots, cg, cu)?;
+            let (waits, uploads) = self.decode_cpu_experts(side, &on_cpu, gu, &hv, m, file, slots, cg, cu)?;
+            cache.stats.host_waits += waits;
+            cache.stats.host_uploads += uploads;
             cache.ran_on_cpu(on_cpu.len() as u64, t.elapsed().as_nanos() as u64);
         }
         Ok(())
@@ -7853,6 +8104,11 @@ pub(crate) fn card_shared() -> std::sync::RwLockReadGuard<'static, ()> {
 pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
     CARD.write().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[path = "gpu_planar.rs"]
+mod planar;
+/// The highest warp level whose decode read gears the card runs over a planar cache.
+pub const PLANAR_READ_TO: u8 = planar::READ_TO;
 
 #[cfg(test)]
 mod tests {
@@ -7908,15 +8164,16 @@ mod tests {
     /// asked for 6, 9 or 10 never attends in int8 there and its level-3 gear is absent.
     #[test]
     fn the_prompt_length_int8_gate_counts_only_at_the_level_it_names() {
-        use super::int8_prompt_named;
+        use super::int8_prompt_from;
+        assert_eq!(int8_prompt_from(Some(28), 16, 8, 3), Some(3072), "the 3060, level 3");
+        assert_eq!(int8_prompt_from(Some(82), 16, 8, 3), Some(4096), "the 3090, level 3");
         for sms in [28, 82] {
-            assert!(int8_prompt_named(Some(sms), 16, 8, 3), "{sms} SMs, level 3");
             for level in [1, 2, 4, 6, 9, 10] {
-                assert!(!int8_prompt_named(Some(sms), 16, 8, level), "{sms} SMs, level {level}");
+                assert_eq!(int8_prompt_from(Some(sms), 16, 8, level), None, "{sms} SMs, level {level}");
             }
         }
-        assert!(!int8_prompt_named(Some(28), 32, 4, 3), "the 30B's heads are not named");
-        assert!(!int8_prompt_named(None, 16, 8, 3), "a card whose multiprocessors cannot be read");
+        assert_eq!(int8_prompt_from(Some(28), 32, 4, 3), None, "the 30B's heads are not named");
+        assert_eq!(int8_prompt_from(None, 16, 8, 3), None, "a card whose multiprocessors cannot be read");
     }
 
     /// WARP_GEARBOX's rerouting arms: none to level 3, 1% at 4 and 5, 3% at 6, 6% at 7 and 8, and
@@ -11271,7 +11528,8 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
 
     #[test]
     fn a_warp_prompt_attends_in_int8_only_where_int8_was_measured_to_win() {
-        use super::int8_prompt_attn as int8;
+        // A prompt of `prompt` tokens attends in int8 from the length the table names.
+        let int8 = |sms: Option<usize>, h: usize, kv: usize, level: u8, prompt: usize| super::int8_prompt_from(sms, h, kv, level).is_some_and(|from| prompt >= from);
         // The 0.6B (16 query heads on 8) on a 3060 (28 multiprocessors): level 3 from ~3k tokens.
         assert!(int8(Some(28), 16, 8, 3, 3072), "the 3060, level 3, ~3k tokens");
         assert!(int8(Some(28), 16, 8, 3, 16_000), "the 3060, level 3, a long prompt");
@@ -11375,6 +11633,24 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
                 assert_eq!(c.stats.asked_bytes, want, "{order}: the stats name another budget");
             }
         }
+    }
+
+    #[test]
+    fn a_budget_cut_by_a_full_card_reopens_to_what_was_asked_or_to_what_now_fits() {
+        // 100 bytes of 4-bit experts, none asked: the card ran out at 60 held.
+        let full = || ExpertCache { q4_total: 100, held: 60, budget: 60, ..Default::default() };
+        let mut c = full();
+        assert_eq!(c.unheld_q4(), Some(40));
+        c.reopen(None);
+        assert_eq!(c.budget, 100);
+        let mut c = full();
+        c.reopen(Some(10));
+        assert_eq!(c.budget, 70, "ten more bytes fit");
+        let mut c = ExpertCache { asked: 80, ..full() };
+        assert_eq!(c.unheld_q4(), Some(20));
+        c.reopen(Some(1000));
+        assert_eq!(c.budget, 80, "never past what the run asked");
+        assert_eq!(ExpertCache { held: 60, budget: 60, ..Default::default() }.unheld_q4(), None, "no 4-bit gear");
     }
 
     #[test]

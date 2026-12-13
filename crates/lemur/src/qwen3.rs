@@ -298,11 +298,49 @@ pub struct Session {
     pub pos: usize,
     cap: usize,
     lens: (usize, usize),
+    /// WB04: a layer's planar int8 cache once `Qwen3::make_planar` made it, in place of `cache`'s;
+    /// empty for a session never made planar.
+    planar: Vec<Option<crate::planar::Planes>>,
+    /// The gears the planar layers' decode reads run at (`read_gears`); None reads both planes for
+    /// every key.
+    read: Option<PlanarRead>,
 }
 
+/// A session's decode read over its planar layers (`planar_read`): the warp level whose gears it
+/// runs, each layer's kept rankings, and what the reads did.
+struct PlanarRead {
+    level: u8,
+    audit: bool,
+    kept: Vec<crate::planar_read::Kept>,
+    tally: crate::planar_read::Tally,
+}
+
+/// The highest warp level whose decode read gears a session runs.
+const READ_GEARS_TO: u8 = 6;
+
 impl Session {
+    /// Decode reads this session's planar layers with warp `level`'s gears (`planar_read::Read::at`);
+    /// with `audit`, each read is also held to the full int8 read.
+    pub fn read_gears(&mut self, level: u8, audit: bool) {
+        self.read = Some(PlanarRead { level: level.min(READ_GEARS_TO), audit, kept: Vec::new(), tally: Default::default() });
+    }
+
+    /// What the planar layers' decode reads did, where `read_gears` asked for a gear that ran.
+    pub fn read_tally(&self) -> Option<crate::planar_read::Ran> {
+        let layers = self.planar.iter().flatten().count();
+        self.read.as_ref().filter(|r| r.tally.heads > 0).map(|r| crate::planar_read::Ran { level: r.level, layers, card: 0, tally: r.tally.clone() })
+    }
+
+    /// Whether layer `li` decodes from a planar cache.
+    fn is_planar(&self, li: usize) -> bool {
+        self.planar.get(li).is_some_and(Option::is_some)
+    }
+
     /// Layer `li`'s cache, allocated if no CPU layer has run there yet.
     fn reserve(&mut self, li: usize) {
+        if self.is_planar(li) {
+            return;
+        }
         match &mut self.cache {
             Cache::F32 { k, v } => reserve(k, v, li, self.lens),
             Cache::F16 { k, v } => reserve(k, v, li, self.lens),
@@ -311,9 +349,73 @@ impl Session {
 
     /// Bytes of KV cache this session holds in RAM.
     pub fn cache_bytes(&self) -> usize {
-        match &self.cache {
+        let float: usize = match &self.cache {
             Cache::F32 { k, v } => k.iter().chain(v).map(|c| c.len() * 4).sum(),
             Cache::F16 { k, v } => k.iter().chain(v).map(|c| c.len() * 2).sum(),
+        };
+        float + self.planar.iter().flatten().map(crate::planar::Planes::bytes).sum::<usize>()
+    }
+
+    /// What the cache stores.
+    pub fn kv_type(&self) -> KvType {
+        match self.cache {
+            Cache::F32 { .. } => KvType::F32,
+            Cache::F16 { .. } => KvType::F16,
+        }
+    }
+
+    /// Layer `li`'s K and V for positions `0..n`, position-major (`kvd` elements a position, heads of
+    /// `hd`), each element's little-endian bytes: `kv_file`'s layout. None where no CPU layer ran.
+    pub fn layer_bytes(&self, li: usize, n: usize, kvd: usize, hd: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        match &self.cache {
+            Cache::F32 { k, v } => layer_out(&k[li], &v[li], n, kvd, hd),
+            Cache::F16 { k, v } => layer_out(&k[li], &v[li], n, kvd, hd),
+        }
+    }
+
+    /// Set layer `li`'s K and V for positions `0..n` from `layer_bytes`' layout, making its cache.
+    pub fn set_layer_bytes(&mut self, li: usize, n: usize, kvd: usize, hd: usize, kb: &[u8], vb: &[u8]) {
+        self.reserve(li);
+        match &mut self.cache {
+            Cache::F32 { k, v } => layer_in(&mut k[li], &mut v[li], n, kvd, hd, kb, vb),
+            Cache::F16 { k, v } => layer_in(&mut k[li], &mut v[li], n, kvd, hd, kb, vb),
+        }
+    }
+}
+
+/// K's index of element `e` of position `p` in the blocked layout (`k_cache_len`).
+fn k_at(p: usize, e: usize, kvd: usize) -> usize {
+    p / STEPS * kvd * STEPS + e * STEPS + p % STEPS
+}
+
+/// V's index of element `e` (head `e / hd`, lane `e % hd`) of position `p`: each head's values for
+/// every position the cache holds, `cap` of them, one after the other (`prep_and_put_chunk`).
+fn v_at(p: usize, e: usize, hd: usize, cap: usize) -> usize {
+    (e / hd * cap + p) * hd + e % hd
+}
+
+fn layer_out<E: KvElem>(k: &[E], v: &[E], n: usize, kvd: usize, hd: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    if k.is_empty() {
+        return None;
+    }
+    let cap = v.len() / kvd;
+    let (mut kb, mut vb) = (Vec::with_capacity(n * kvd * E::BYTES), Vec::with_capacity(n * kvd * E::BYTES));
+    for p in 0..n {
+        for e in 0..kvd {
+            k[k_at(p, e, kvd)].put_le(&mut kb);
+            v[v_at(p, e, hd, cap)].put_le(&mut vb);
+        }
+    }
+    Some((kb, vb))
+}
+
+fn layer_in<E: KvElem>(k: &mut [E], v: &mut [E], n: usize, kvd: usize, hd: usize, kb: &[u8], vb: &[u8]) {
+    let (b, cap) = (E::BYTES, v.len() / kvd);
+    for p in 0..n {
+        for e in 0..kvd {
+            let i = (p * kvd + e) * b;
+            k[k_at(p, e, kvd)] = E::from_le(&kb[i..i + b]);
+            v[v_at(p, e, hd, cap)] = E::from_le(&vb[i..i + b]);
         }
     }
 }
@@ -333,6 +435,12 @@ pub(crate) trait KvElem: Copy + Send + Sync + 'static {
     fn widen_into(src: &[Self], dst: &mut [f32]);
     /// `src` itself where it is f16: what a chunk's attention reads in place, widening as it loads.
     fn as_f16(src: &[Self]) -> Option<&[f16]>;
+    /// Bytes an element.
+    const BYTES: usize;
+    /// The element's little-endian bytes, appended to `out`.
+    fn put_le(self, out: &mut Vec<u8>);
+    /// An element from `BYTES` little-endian bytes.
+    fn from_le(b: &[u8]) -> Self;
 }
 
 impl KvElem for f32 {
@@ -353,6 +461,13 @@ impl KvElem for f32 {
     }
     fn as_f16(_: &[f32]) -> Option<&[f16]> {
         None
+    }
+    const BYTES: usize = 4;
+    fn put_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bits().to_le_bytes());
+    }
+    fn from_le(b: &[u8]) -> f32 {
+        f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 }
 
@@ -383,6 +498,13 @@ impl KvElem for f16 {
     }
     fn as_f16(src: &[f16]) -> Option<&[f16]> {
         Some(src)
+    }
+    const BYTES: usize = 2;
+    fn put_le(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bits().to_le_bytes());
+    }
+    fn from_le(b: &[u8]) -> f16 {
+        f16::from_bits(u16::from_le_bytes([b[0], b[1]]))
     }
 }
 
@@ -478,7 +600,7 @@ impl Qwen3 {
             KvType::F32 => Cache::F32 { k: vec![Vec::new(); n], v: vec![Vec::new(); n] },
             KvType::F16 => Cache::F16 { k: vec![Vec::new(); n], v: vec![Vec::new(); n] },
         };
-        Session { cache, pos: 0, cap, lens: (k_cache_len(cap, kvd), cap * kvd) }
+        Session { cache, pos: 0, cap, lens: (k_cache_len(cap, kvd), cap * kvd), planar: Vec::new(), read: None }
     }
 
     /// The weight matrices a plan of `n` SSD layers leaves on the SSD: the last `n` layers.
@@ -650,9 +772,23 @@ impl Qwen3 {
             let p = Prep { qn: &qn, kn: &kn, rope: &rope, eps: c.eps };
             let (heads, team) = (Heads { hd, nh, nkv }, crate::threads::active_team());
             s.reserve(li);
-            match &mut s.cache {
-                Cache::F32 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
-                Cache::F16 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
+            if let Some(pl) = s.planar.get_mut(li).and_then(Option::as_mut) {
+                // WB04: the position joins the planes, and attention reads them.
+                prep_only(&mut q, &mut k, &p, hd);
+                pl.put(pos, &k, &v);
+                let scale = 1.0 / (hd as f32).sqrt();
+                match s.read.as_mut().and_then(|r| crate::planar_read::Read::at(r.level, li).map(|g| (r, g))) {
+                    Some((r, gears)) => {
+                        r.kept.resize_with(c.n_layer, Default::default);
+                        pl.read(&q, pos + 1, nh, scale, &gears, &mut r.kept[li], r.audit, &mut r.tally, &mut att);
+                    }
+                    None => pl.attend(&q, pos + 1, nh, scale, &mut att),
+                }
+            } else {
+                match &mut s.cache {
+                    Cache::F32 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
+                    Cache::F16 { k: kc, v: vc } => put_and_attend(&mut q, &mut k, &v, &p, &mut kc[li], &mut vc[li], pos, heads, &mut att, team),
+                }
             }
             let atts = sparse(li, Site::O, &att);
             mv(l.o, atts.as_deref().unwrap_or(&att), &mut h)?;
@@ -717,6 +853,60 @@ impl Qwen3 {
         h
     }
 
+    /// WB04: turn `s`'s cache, as the prompt left it, into the planar int8 cache (`planar::Planes`),
+    /// layer by layer, and free the float cache: every later token decodes from the planes. K's
+    /// centre and scales are fitted to the prompt's own keys. A layer the card holds has no cache here.
+    pub fn make_planar(&self, s: &mut Session, gears: crate::planar::Gears) -> crate::planar::Made {
+        let (hd, nkv, n, cap) = (self.cfg.head_dim, self.cfg.n_kv, s.pos, s.cap);
+        fn of<E: KvElem>(li: usize, kc: &[E], vc: &[E], shape: (usize, usize, usize, usize), gears: crate::planar::Gears) -> crate::planar::Planes {
+            let (hd, nkv, n, cap) = shape;
+            let kvd = nkv * hd;
+            let (mut buf, mut k, mut v) = (Vec::new(), vec![0.0f32; kvd], vec![0.0f32; kvd]);
+            let mut key = |pos: usize, k: &mut [f32]| {
+                let block = E::widen(&kc[pos / STEPS * kvd * STEPS..(pos / STEPS + 1) * kvd * STEPS], &mut buf);
+                k.iter_mut().enumerate().for_each(|(e, x)| *x = block[e * STEPS + pos % STEPS]);
+            };
+            let mut fit = crate::planar::KFit::new(hd, nkv, gears.rotate);
+            for pos in 0..n {
+                key(pos, &mut k);
+                fit.mean(&k);
+            }
+            fit.centred();
+            for pos in 0..n {
+                key(pos, &mut k);
+                fit.peak(&k);
+            }
+            let mut planes = crate::planar::Planes::new(li, hd, nkv, cap, gears, fit.scales());
+            let vcap = vc.len() / kvd;
+            for pos in 0..n {
+                key(pos, &mut k);
+                for kvh in 0..nkv {
+                    E::widen_into(&vc[(kvh * vcap + pos) * hd..(kvh * vcap + pos + 1) * hd], &mut v[kvh * hd..(kvh + 1) * hd]);
+                }
+                planes.put(pos, &k, &v);
+            }
+            planes
+        }
+        let mut made = crate::planar::Made::default();
+        s.planar.resize_with(self.cfg.n_layer, || None);
+        for li in 0..self.cfg.n_layer {
+            let (planes, replaced) = match &mut s.cache {
+                Cache::F32 { k, v } if !k[li].is_empty() => {
+                    let p = of(li, &k[li], &v[li], (hd, nkv, n, cap), gears);
+                    (p, 4 * (std::mem::take(&mut k[li]).len() + std::mem::take(&mut v[li]).len()))
+                }
+                Cache::F16 { k, v } if !k[li].is_empty() => {
+                    let p = of(li, &k[li], &v[li], (hd, nkv, n, cap), gears);
+                    (p, 2 * (std::mem::take(&mut k[li]).len() + std::mem::take(&mut v[li]).len()))
+                }
+                _ => continue,
+            };
+            made.add(&planes, replaced as u64);
+            s.planar[li] = Some(planes);
+        }
+        made
+    }
+
     /// The logits of the hidden state `x` that leaves the last layer.
     fn head_logits(&self, file: &[u8], x: &[f32]) -> Vec<f32> {
         let h = self.head_input(file, x);
@@ -764,6 +954,9 @@ impl Qwen3 {
         }
         if s.pos + tokens.len() > s.cap {
             return Err(format!("context full at {} tokens", s.cap));
+        }
+        if !s.planar.is_empty() {
+            return Err("prefill: this session's cache is planar (written once after its prompt); a second prompt needs a new session".into());
         }
         // Equal chunks of at most `chunk`, as `prefill_gpu` reads them: 535 tokens in chunks of 64
         // are nine of 59 or 60, all read in 8 bits, not eight of 64 and a 23-token tail under
@@ -924,30 +1117,31 @@ impl Qwen3 {
             return Err(format!("context full at {} tokens", s.cap));
         }
         let d = self.cfg.d_model;
-        let mut next = 0;
         // Equal chunks of at most `chunk`: 535 tokens read as 268 + 267, not 512 and a 23-token tail
         // below GEMM_MIN that runs decode's per-row sums.
         let parts = tokens.len().div_ceil(chunk.max(1));
+        let mut chunks = Vec::with_capacity(parts);
+        let mut pos = s.pos;
+        for part in tokens.chunks(tokens.len().div_ceil(parts)) {
+            chunks.push((pos, part));
+            pos += part.len();
+        }
+        // A tied head on the card holds the embeddings: send the ids, not the rows.
+        let embeds = |part: &[u32]| {
+            let mut xs = vec![0.0f32; part.len() * d];
+            for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
+                quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
+            }
+            xs
+        };
+        let embeds: Option<crate::gpu::ChunkEmbeds> = if self.head_is_q8_embed() { None } else { Some(&embeds) };
         // The chunks are one prompt, read in order: the card carries what each leaves for the next.
         gpu.prompt_open(s.pos + tokens.len());
-        let read = (|| -> Result<(), String> {
-            for part in tokens.chunks(tokens.len().div_ceil(parts)) {
-                // A tied head on the card holds the embeddings: send the ids, not the rows.
-                next = if self.head_is_q8_embed() {
-                    gpu.prefill(crate::gpu::PromptRows::Tokens(part), s.pos, part.len(), self, file)?
-                } else {
-                    let mut xs = vec![0.0f32; part.len() * d];
-                    for (&t, x) in part.iter().zip(xs.chunks_exact_mut(d)) {
-                        quant::dequant(self.embed.dtype, self.embed.row(file, t as usize), x);
-                    }
-                    gpu.prefill(crate::gpu::PromptRows::Embeds(&xs), s.pos, part.len(), self, file)?
-                };
-                s.pos += part.len();
-            }
-            Ok(())
-        })();
+        let read = gpu.prefill_chunks(&chunks, embeds, self, file);
         gpu.prompt_close();
-        read.map(|_| next)
+        let next = read?;
+        s.pos += tokens.len();
+        Ok(next)
     }
 
     /// Greedy tokens after `history`, starting with `next`, handed to `take` one at a time until it
@@ -1744,6 +1938,15 @@ fn prep_and_put<E: KvElem>(q: &mut [f32], k: &mut [f32], v: &[f32], p: &Prep, kc
             team.run(tasks.len(), &|i| one(tasks[i].lock().unwrap_or_else(|p| p.into_inner()).take().expect("each task runs once")));
         }
         None => tasks.collect::<Vec<_>>().into_par_iter().for_each(one),
+    }
+}
+
+/// Norm and rotate one position's queries `q` and keys `k` (heads of `hd`) as `prep_and_put` does,
+/// storing nothing: a planar cache takes the keys itself.
+fn prep_only(q: &mut [f32], k: &mut [f32], p: &Prep, hd: usize) {
+    for (h, w) in q.chunks_exact_mut(hd).map(|h| (h, p.qn)).chain(k.chunks_exact_mut(hd).map(|h| (h, p.kn))) {
+        rmsnorm_inplace(h, w, p.eps);
+        rope_apply(h, p.rope);
     }
 }
 
@@ -3644,6 +3847,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_decode_layer_whose_experts_run_on_the_cpu_waits_for_the_card_twice_and_uploads_twice_and_keeps_its_bits() {
+        let _card = crate::gpu::card_shared();
+        // BS-03: at 121k on the 30B a decode token spends ~13 ms with the card idle between layers,
+        // the host waiting on readbacks and making small uploads. A MoE layer whose experts the CPU
+        // runs needs two waits — the choices with h, and swiglu's activations — and two uploads —
+        // gate and up, and the experts' outputs — however many experts the CPU ran. The logits are
+        // the bits the card gives running every expert itself.
+        let mut rnd = xorshift(0x0b53_0003_0002_0001);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 64, 128, 128);
+        let moe_layers = 2u64;
+        let tokens: Vec<u32> = (0..40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        const DECODED: usize = 16;
+        let run = |vram: u64| {
+            let gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            gpu.cache_experts(vram, None).unwrap();
+            gpu.begin(96).unwrap();
+            let mut s = net.session(96, KvType::F32);
+            let mut next = net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            gpu.prompt_done(tokens.len());
+            let mut out = Vec::new();
+            for _ in 0..DECODED {
+                next = net.next_token(&file, Some(&gpu), &mut s, next).unwrap();
+                out.push(next);
+            }
+            let (l, _, _) = gpu.on_card(tokens.len() + DECODED).unwrap();
+            let d = gpu.decode_expert_stats().expect("the prompt is done");
+            println!("vram {vram}: decode {} chosen, {} on the CPU; {} waits, {} uploads", d.chosen, d.on_cpu, d.host_waits, d.host_uploads);
+            Some((out, l.iter().map(|x| x.to_bits()).collect::<Vec<u32>>(), d))
+        };
+        let Some((card_out, card_bits, _)) = run(u64::MAX / 2) else { return println!("SKIPPED — no GPU to place the model on") };
+        let (cpu_out, cpu_bits, d) = run(0).unwrap();
+        assert!(d.on_cpu >= d.chosen / 2, "only {} of {} decode choices ran on the CPU, so its round trip is not under test", d.on_cpu, d.chosen);
+        let steps = DECODED as u64 * moe_layers;
+        assert!(d.host_waits <= 2 * steps, "{} waits for the card over {steps} MoE layer steps: more than two a layer", d.host_waits);
+        assert!(d.host_uploads <= 2 * steps, "{} uploads over {steps} MoE layer steps: more than two a layer", d.host_uploads);
+        assert_eq!(cpu_out, card_out, "the decoded tokens differ when decode's experts run on the CPU");
+        assert!(cpu_bits == card_bits, "the last logits differ when decode's experts run on the CPU");
+    }
+
+    #[test]
     fn a_short_prompt_reads_to_the_same_bits_whether_its_rarely_chosen_experts_run_on_the_cpu_or_the_card() {
         let _card = crate::gpu::card_shared();
         // 64 experts, two chosen a row, 128 rows: an expert few rows choose runs on the CPU once the
@@ -3680,6 +3923,45 @@ pub(crate) mod tests {
         assert_eq!(runs[1].0, runs[0].0, "the next token");
         assert!(runs[1].1 == runs[0].1, "the last logits differ when rarely chosen experts run on the CPU");
         assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "the cache differs when rarely chosen experts run on the CPU");
+    }
+
+    #[test]
+    fn a_prompt_read_as_a_wavefront_overlaps_the_cpus_experts_with_the_next_chunk_to_the_same_bits() {
+        let _card = crate::gpu::card_shared();
+        // BS-07: while the CPU runs one chunk's few-row experts, the card works on the next chunk's
+        // earlier layers, whose keys and values the first chunk has already stored. Four chunks of 64,
+        // some experts on the CPU (prompt_begins); the logits and the cache are the same bits read as
+        // a wavefront or a chunk at a time, and the wavefront overlaps at least one CPU wait.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0007);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 64, 128, 128);
+        let tokens: Vec<u32> = (0..256).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let mut runs = Vec::new();
+        for wave in [false, true] {
+            let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.set_wavefront(wave);
+            gpu.cache_experts(0, None).unwrap();
+            gpu.begin(384).unwrap();
+            gpu.prompt_begins(tokens.len());
+            let mut s = net.session(384, KvType::F32);
+            let got = net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+            let st = gpu.expert_stats();
+            println!("wavefront {wave}: {} choices on the CPU, {} CPU waits overlapped", st.on_cpu, st.overlapped);
+            assert!(st.on_cpu > 0, "no expert ran on the CPU, so there is nothing to overlap");
+            if wave {
+                assert!(st.overlapped > 0, "the wavefront overlapped no CPU wait with the next chunk's card work");
+            } else {
+                assert_eq!(st.overlapped, 0, "a chunk at a time overlapped a CPU wait");
+            }
+            let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            runs.push((got, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>()));
+        }
+        assert_eq!(runs[1].0, runs[0].0, "the next token");
+        assert!(runs[1].1 == runs[0].1, "the last logits differ read as a wavefront");
+        assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "the cache differs read as a wavefront");
     }
 
     #[test]
@@ -5627,6 +5909,38 @@ pub(crate) mod tests {
                         };
                         assert!(same, "{what}: the cache differs from running every row");
                     }
+                }
+            }
+        }
+    }
+
+    /// WB02: a session's cache taken out as bytes and put into a fresh session at position k reads
+    /// the rest of the prompt to the bits of the session that kept reading, dense (packed) and with
+    /// experts, both cache types, for a remainder under GEMM_MIN and one over it.
+    #[test]
+    fn a_cache_moved_to_a_fresh_session_reads_the_rest_of_the_prompt_to_the_same_bits() {
+        let mut rnd = xorshift(0x5a7e_d0c5_0000_0002);
+        let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for moe in [&[false, false][..], &[false, true][..]] {
+            let (net, file) = tiny_qwen3(&mut rnd, moe);
+            let packs = if net.moe_layers().is_empty() { net.pack_for_cpu(&file) } else { None };
+            let (hd, kvd) = (net.cfg.head_dim, net.cfg.n_kv * net.cfg.head_dim);
+            let tokens: Vec<u32> = (0..77).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            for kv in [KvType::F32, KvType::F16] {
+                for k in [37, 70] {
+                    let mut kept = net.session(96, kv);
+                    net.prefill_packed(&file, &mut kept, &tokens[..k], 64, packs.as_ref()).unwrap();
+                    // A session of another length: its caches are laid out for another cap.
+                    let mut moved = net.session(88, kv);
+                    for li in 0..net.cfg.n_layer {
+                        let (kb, vb) = kept.layer_bytes(li, k, kvd, hd).expect("a CPU layer holds its cache");
+                        moved.set_layer_bytes(li, k, kvd, hd, &kb, &vb);
+                    }
+                    moved.pos = k;
+                    let want = net.prefill_packed(&file, &mut kept, &tokens[k..], 64, packs.as_ref()).unwrap();
+                    let got = net.prefill_packed(&file, &mut moved, &tokens[k..], 64, packs.as_ref()).unwrap();
+                    let at = bits(&got).iter().zip(bits(&want)).position(|(a, b)| *a != b);
+                    assert!(at.is_none(), "moe {moe:?}, {kv:?}, moved at {k}: the rest's logits differ, first at {at:?}");
                 }
             }
         }

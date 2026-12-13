@@ -406,7 +406,7 @@ declared as unblocking, with what they unblock.
 - **expected gain:** attention 9.9 → 5.2 ms (arith, near set ASSUMED 5%). Decode 61 tok/s resident.
 - **integrity hazard and check:** a key whose coarse score is wrong by more than the guard band is
   read at 4 bits when it mattered. Audit: on sampled (layer, head, step) the true int8 mass of the
-  near set must be ≥ 1 − 3e-3 in 99.9% of samples, and the output within 2e-2 of the largest
+  near set must be ≥ 1 − eps (the level's own, printed beside the count) in 99.9% of samples, and the output within 2e-2 of the largest
   component of the full int8 output.
 - **falsifier:** WB03(a) puts the near set for 1 − 1e-3 above 50% of pages (then the read is not
   smaller than level 3's), or needles at depth under 12 of 12.

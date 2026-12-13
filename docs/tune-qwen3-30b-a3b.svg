@@ -2,7 +2,7 @@
 <rect width="1292" height="396" fill="#0d0b26"/>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
 <text x="24" y="34" font-size="18" font-weight="700" fill="#ff3f7a" letter-spacing="1.5">LEMUR TUNE · Qwen3-30B-A3B-Q8_0.gguf</text>
-<text x="24" y="54" font-size="11" fill="#b9a7e8">GPU 0: RTX 3090 24 GB (of 2 in the machine) · 32 CPU threads · lemur e0a1f59 · 128 tokens × 3 runs each, after a warm-up</text>
+<text x="24" y="54" font-size="11" fill="#b9a7e8">RTX 3090 24 GB · 32 CPU threads · lemur e0a1f59 · 128 tokens × 3 runs each, after a warm-up</text>
 <text x="24" y="80" font-size="10" fill="#8f7fc4">where each layer lived, then the head</text>
 <text x="592" y="80" font-size="10" fill="#8f7fc4">decode tok/s (median, and the spread of runs)</text>
 <text x="962" y="80" font-size="10" fill="#8f7fc4">peak VRAM · SSD per token · flags</text>

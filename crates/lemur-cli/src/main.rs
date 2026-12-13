@@ -16,6 +16,9 @@ const EXIT_NO_VRAM: u8 = 7;
 const EXIT_BAD_PLACEMENT: u8 = 8;
 /// The prompt and the answer it may grow do not fit the context asked for, or the model's.
 const EXIT_TOO_LONG: u8 = 9;
+/// --kv-load names a file that cannot give this run its answer: not a saved cache, damaged, or
+/// saved under another build, model, level, placement or setting.
+const EXIT_CACHE_REFUSED: u8 = 10;
 
 #[derive(Parser)]
 #[command(name = "lemur", version, about = "An LLM runtime that places every tensor on purpose")]
@@ -70,6 +73,62 @@ fn warp_on_line(level: u8, at: WarpAt) -> String {
         }
     };
     format!("lemur: --warp-speed is on, level {level}: cheaper arithmetic ({gears}), and the text can differ from the default's")
+}
+
+/// The run's line, from warp level 3, on the prompt length its long-document gears engage at.
+fn planar_from_line(from: usize) -> String {
+    format!("lemur: --warp-speed: a prompt of {from} tokens or more decodes from a planar int8 cache, written once after the prompt (--warp-planar-from)")
+}
+
+/// The run's lines once a prompt's cache went planar: what it holds in place of what, and, when
+/// `audit` (LEMUR_WARP_AUDIT), the figures the sense rail reads.
+fn planar_ran_lines(m: &lemur::planar::Made, audit: bool) -> Vec<String> {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let mut out = vec![format!(
+        "lemur: --warp-speed: planar int8 cache ran: {} positions of {} layers in {:.3} GiB in place of {:.3} GiB, clip rate {:.1e}",
+        m.positions, m.layers, gib(m.bytes), gib(m.replaced), m.clip_rate()
+    )];
+    use lemur::planar::Resident;
+    let mib = |b: u64| b >> 20;
+    let resident = m.resident.map(|r| match r {
+        Resident::All { margin } => ("all", mib(margin), format!("ran: every 4-bit expert is admitted beside both planes of the cache, {} MiB over", mib(margin))),
+        Resident::HighPlane { margin } => (
+            "high_plane",
+            mib(margin),
+            format!("ran: the cache's low planes were freed to admit every 4-bit expert, {} MiB over; decode reads the high planes alone, which is level 8's loss", mib(margin)),
+        ),
+        Resident::Short { experts } => (
+            "short",
+            mib(experts),
+            format!("did not fit: {} MiB more of 4-bit experts are admitted beside both planes of the cache, and the rest stay on the CPU", mib(experts)),
+        ),
+    });
+    if let Some((_, _, said)) = &resident {
+        out.push(format!("lemur: --warp-speed: resident long-document mode {said}"));
+    }
+    if audit {
+        out.push(format!("lemur: warp audit: gear=wb04 clip_rate={:e} values={} hash={:016x}", m.clip_rate(), m.values, m.hash));
+        if let Some((mode, mib, _)) = &resident {
+            out.push(format!("lemur: warp audit: gear=wb05 mode={mode} mib={mib}"));
+        }
+    }
+    out
+}
+
+/// Says what the long-document gears did to the prompt just read, if any ran.
+fn planar_report(model: &lemur::Model) {
+    let audit = std::env::var_os("LEMUR_WARP_AUDIT").is_some();
+    if let Some(m) = model.planar_ran() {
+        for line in planar_ran_lines(&m, audit) {
+            eprintln!("{line}");
+        }
+    }
+    if let Some(r) = model.planar_read_ran() {
+        eprintln!("{}", r.line());
+        if audit {
+            r.audit_lines().iter().for_each(|l| eprintln!("{l}"));
+        }
+    }
 }
 
 /// The run's line on level 8's projections when --warp-q4h does not ask for the sidecar's 4-bit rows:
@@ -239,6 +298,56 @@ enum Cmd {
     /// when it does not fit the context. Takes `run`'s flags but --prompt, and sizes the context from
     /// them; each answer is the one `lemur run` gives its prompt alone.
     Chat(ChatArgs),
+    /// The attention census of a document (WB03): read a LEMUR_DUMP_ATTN dump on the CPU and write,
+    /// as one JSON object on stdout, per layer how much of the document holds the weight, how well
+    /// each page ranker finds it and what a page mean costs; and on stderr each kill line of
+    /// docs/part-b/design-warp.md, fired or not, one a line.
+    Census(CensusArgs),
+}
+
+#[derive(clap::Args)]
+struct CensusArgs {
+    /// The directory a run wrote with LEMUR_DUMP_ATTN set.
+    #[arg(long)]
+    dump: PathBuf,
+    /// Read every Nth layer (1: all of them).
+    #[arg(long, default_value_t = 1)]
+    layer_step: usize,
+    /// The last rows of each query tile read as queries; the last tile's are the document's end.
+    #[arg(long)]
+    rows: Option<usize>,
+}
+
+/// `lemur census`: the census of a dump, each layer said on stderr as it ends.
+fn census_cmd(a: &CensusArgs) -> ExitCode {
+    let opts = match lemur::census::Dump::open(&a.dump) {
+        Ok(d) => {
+            let mut o = lemur::census::Opts::for_dump(&d);
+            o.layer_step = a.layer_step.max(1);
+            if let Some(r) = a.rows {
+                o.rows = r.max(1);
+            }
+            o
+        }
+        Err(e) => {
+            eprintln!("lemur: census {}: {e}", a.dump.display());
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    let t = std::time::Instant::now();
+    let v = match lemur::census::census(&a.dump, Some(opts), |l| eprintln!("lemur: census: layer {} read, {:.0} s", l.layer, t.elapsed().as_secs_f64())) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("lemur: census {}: {e}", a.dump.display());
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    for k in v["kill_lines"].as_array().into_iter().flatten() {
+        let fired = if k["fired"].as_bool() == Some(true) { "FIRED" } else { "holds" };
+        eprintln!("lemur: census: {} {fired} — {} {}", k["item"].as_str().unwrap_or("?"), k["line"].as_str().unwrap_or("?"), k["value"]);
+    }
+    println!("{v}");
+    ExitCode::SUCCESS
 }
 
 #[derive(clap::Args)]
@@ -383,6 +492,17 @@ struct RunArgs {
     /// it is held to the same text on a fixed prompt, and to finding every needle.
     #[arg(long)]
     kv_f32: bool,
+    /// After reading the prompt, write its attention cache, its tokens and the token it picked next
+    /// to this file (2 bytes a value with the default cache: 11 GiB for 121,700 tokens on the 30B),
+    /// so a later run can start from it with --kv-load.
+    #[arg(long, value_name = "PATH")]
+    kv_save: Option<PathBuf>,
+    /// Start from a cache --kv-save wrote: the positions the prompt shares with the saved one are
+    /// taken from the file and only the rest is read, with the answer a run reading all of it gives.
+    /// Refused in one line if the file was saved under another model, build, warp level, cache type
+    /// or placement.
+    #[arg(long, value_name = "PATH")]
+    kv_load: Option<PathBuf>,
     /// Draft and verify: with the whole model on the card, each step drafts the tokens that followed
     /// the answer's last few where they occurred before and verifies them in one pass, keeping what
     /// that pass picks, which is what one token at a time picks: the text is the same either way, and
@@ -429,6 +549,11 @@ struct RunArgs {
     /// timing the two on a card not yet measured. LEMUR_WARP_INT8_ATTN=1 is the same.
     #[arg(long = "warp-int8-attn")]
     warp_int8_attn: bool,
+    /// From --warp-speed=3: the prompt length, in tokens, from which the attention cache is
+    /// rewritten once after the prompt as planar int8 (half the bytes) and decode reads that.
+    /// Default 32768. A shorter prompt, and any run without --warp-speed, is unchanged.
+    #[arg(long = "warp-planar-from", value_name = "TOKENS")]
+    warp_planar_from: Option<usize>,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -506,6 +631,7 @@ fn main() -> ExitCode {
         Cmd::Tune(args) => tune_cmd(&args),
         Cmd::WarpPack(args) => warp_pack_cmd(&args),
         Cmd::Chat(args) => chat_cmd(&args),
+        Cmd::Census(args) => census_cmd(&args),
     }
 }
 
@@ -623,6 +749,7 @@ fn chat_cmd(c: &ChatArgs) -> ExitCode {
         }
         let _ = writeln!(out, "{}", serde_json::json!({ "prompt": p, "answer": answer }));
         let _ = out.flush();
+        planar_report(&model);
         if let Some(f) = first {
             let moved = model.expert_stats().zip(before).map(|(now, then)| now.since(&then));
             // stderr is unbuffered: the line is out before the next prompt is read.
@@ -860,6 +987,39 @@ fn demand(m: &lemur::Model, prompt: usize, positions: usize, kv_f32: bool) -> tu
     }
 }
 
+/// Free MiB a refusal's advice leaves unused beyond the check's own margin: 5% of the card's free
+/// memory, and at least 256 MiB. A person told "it fits --max-tokens N" runs N next, and a card's
+/// free memory moves in between (a desktop's compositor or browser, a test binary exiting, a
+/// neighbour's server): advice at the edge itself was refused again on a 12 GiB desktop card 5
+/// tokens short ("fits 44532", then "fits 44527"), and on a 24 GiB 3090 3 070 tokens short, its free
+/// memory down 0.65 GiB of 23.5 between the two runs ("fits 103872", then "fits 100802").
+fn advice_reserve_mib(free_mib: f64) -> f64 {
+    (free_mib / 20.0).max(256.0)
+}
+/// The advised length is a multiple of this many tokens: advice, not a measurement of the edge.
+const ADVICE_STEP: usize = 256;
+
+/// The --max-tokens a refusal names: the longest answer, up to `hi`, that the run's own check
+/// `fits(tokens, free_mib)` accepts with advice_reserve_mib less free memory than the card has now,
+/// rounded down to a whole ADVICE_STEP; `hi` itself, unrounded, when it fits with the reserve; 0 for
+/// none.
+fn advised_tokens(fits: impl Fn(usize, f64) -> bool, free_mib: f64, hi: usize) -> usize {
+    let ok = |t: usize| t > 0 && fits(t, free_mib - advice_reserve_mib(free_mib));
+    if ok(hi) {
+        return hi;
+    }
+    let (mut lo, mut hi) = (0usize, hi);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if ok(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo >= ADVICE_STEP { lo / ADVICE_STEP * ADVICE_STEP } else { lo }
+}
+
 /// Err with the refusal when `place` puts layers on a card that cannot hold them with the KV cache
 /// the prompt and --max-tokens reserve: checked against the card's free MiB now, so another process
 /// on it counts, before the weights load. The refusal names the --max-tokens that fits at this
@@ -871,7 +1031,8 @@ fn demand(m: &lemur::Model, prompt: usize, positions: usize, kv_f32: bool) -> tu
 /// the start. Measured on the 30B at --vram 48 --vram-experts 21 on a 24 GB card: main answers at
 /// every --max-tokens to 120 000, where counting the 21 GiB refused from 10 758. On the 0.6B, which
 /// has no experts, main runs out of memory at --kv-f32 --max-tokens 105 965 and answers at 104 795,
-/// the length this test names with the fit's margin.
+/// the edge this test finds with the fit's margin; the refusal names a length advice_reserve_mib and up
+/// to one ADVICE_STEP below that edge, so following it still fits after the card's free memory moves.
 /// No card, or no layer on one: Ok, as the CPU's RAM is not checked here.
 fn fits_card(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> Result<(), String> {
     if place.vram == 0 {
@@ -887,32 +1048,22 @@ fn fits_card(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> Result<()
     };
     // The one test: the refusal below and every length it names. With the fit's margin: on the 0.6B
     // --kv-f32 the sum without it named 105 965, which main's alloc KV cache could not hold.
-    let fits = |tokens: usize, kv_f32: bool| need(tokens, kv_f32) + tune::FIT_MARGIN_MIB <= free_mib;
-    if fits(a.max_tokens, a.kv_f32) {
+    // The advice asks it of less free memory than the card has (advised_tokens).
+    let fits = |tokens: usize, kv_f32: bool, free: f64| need(tokens, kv_f32) + tune::FIT_MARGIN_MIB <= free;
+    if fits(a.max_tokens, a.kv_f32, free_mib) {
         return Ok(());
     }
-    let asked = need(a.max_tokens, a.kv_f32);
-    // The longest answer, up to `hi` tokens, the test accepts; 0 for none.
-    let longest = |kv_f32: bool, hi: usize| {
-        let ok = |t: usize| t > 0 && fits(t, kv_f32);
-        let (mut lo, mut hi) = (0usize, hi);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if ok(mid) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    };
+    // What the check compared, margin included, so the sentence's need is over its free.
+    let asked = need(a.max_tokens, a.kv_f32) + tune::FIT_MARGIN_MIB;
+    let longest = |kv_f32: bool, hi: usize| advised_tokens(|t, free| fits(t, kv_f32, free), free_mib, hi);
     let cache = if a.kv_f32 { "--kv-f32 and " } else { "" };
     let what = format!(
-        "{cache}--max-tokens {} need {:.1} GiB on card {device} for {} positions of KV cache beside this placement's {} layers, and it has {:.1} GiB free",
+        "{cache}--max-tokens {} need {:.1} GiB on card {device} for {} positions of KV cache beside this placement's {} layers and a {:.2} GiB margin, and it has {:.1} GiB free",
         a.max_tokens,
         asked / 1024.0,
         prompt + a.max_tokens,
         place.vram,
+        tune::FIT_MARGIN_MIB / 1024.0,
         free_mib / 1024.0
     );
     let fits = longest(a.kv_f32, a.max_tokens.saturating_sub(1));
@@ -933,6 +1084,18 @@ fn fits_card(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> Result<()
 /// The expert budget a run uses, in GiB: the flag's, else its placement's.
 fn experts_gib(a: &RunArgs, place: tune::Placement) -> f64 {
     a.vram_experts.unwrap_or(f64::from(place.experts_gib))
+}
+
+/// The expert budget a saved cache names. In STRICT the CPU runs an expert to the card's bits, so
+/// where experts sit cannot change the answer: the budget is named as asked ("auto" when fitted),
+/// and a fit that drifts with free VRAM still finds its cache. Under warp the card's experts may be
+/// 4-bit and the CPU's Q8_0, so the budget the run used is named.
+fn experts_named(warp: bool, typed: Option<f64>, fitted: f64) -> String {
+    match (warp, typed) {
+        (true, _) => typed.unwrap_or(fitted).to_string(),
+        (false, Some(t)) => t.to_string(),
+        (false, None) => "auto".to_string(),
+    }
 }
 
 fn tune_cmd(a: &TuneArgs) -> ExitCode {
@@ -1147,12 +1310,49 @@ fn fits_context(a: &RunArgs, m: Option<&lemur::Model>) -> Result<(), String> {
     }
 }
 
+/// What a saved cache's numbers depend on in this run beyond what the library sees (WB02), by name:
+/// the build, every flag and setting that shapes the arithmetic or the placement as the run resolves
+/// it, and the gears' switches and the card in the environment.
+fn kv_named(a: &RunArgs, place: tune::Placement) -> Vec<(String, String)> {
+    let set = |b: bool| if b { "set" } else { "unset" }.to_string();
+    let or_unset = |v: Option<String>| v.unwrap_or_else(|| "unset".to_string());
+    let warped = a.warp_speed.as_ref().is_some_and(|w| w.0 > 0) || std::env::vars().any(|(k, _)| k.starts_with("LEMUR_WARP"));
+    let mut id: Vec<(String, String)> = [
+        ("build", env!("LEMUR_SHA").to_string()),
+        ("--warp-speed", or_unset(a.warp_speed.map(|w| w.0.to_string()))),
+        ("--vram", place.vram.to_string()),
+        ("--ssd", place.ssd.to_string()),
+        ("--vram-experts", experts_named(warped, a.vram_experts, f64::from(place.experts_gib))),
+        ("--vram-head", set(a.vram_head)),
+        ("--ctx", or_unset(a.ctx.map(|c| c.to_string()))),
+        ("--raw", set(a.raw)),
+        ("--prompt-chunk", or_unset(a.prompt_chunk.map(|n| n.to_string()))),
+        ("--warp-a16", set(a.warp_a16)),
+        ("--warp-q4h", set(a.warp_q4h)),
+        ("--warp-teal", set(a.warp_teal)),
+        ("--warp-q4h-experts", set(a.warp_q4h_experts)),
+        ("--warp-clip", set(a.warp_clip)),
+        ("--warp-int8-attn", set(a.warp_int8_attn)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| k.starts_with("LEMUR_WARP") || k == "LEMUR_GPU" || k == "CUDA_VISIBLE_DEVICES").collect();
+    env.sort();
+    id.extend(env.into_iter().map(|(k, v)| (format!("${k}"), v)));
+    id
+}
+
 fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
     let model = match placed(a, place) {
         Ok(m) => m,
         Err(code) => return code,
     };
     let ids = prompt_ids(&model, a);
+    if let Err(e) = model.kv_load_check() {
+        eprintln!("lemur: {e}");
+        return ExitCode::from(EXIT_CACHE_REFUSED);
+    }
     let mut out = std::io::stdout().lock();
     if a.frames {
         let _ = out.write_all(&[lemur_trace::READY]);
@@ -1175,15 +1375,20 @@ fn run(a: &RunArgs, place: tune::Placement) -> ExitCode {
         let _ = out.flush();
     });
     let _ = writeln!(out);
+    for line in model.kv_file_notes() {
+        eprintln!("{line}");
+    }
     if let Some(f) = first {
         eprintln!("{}", timing_line(f - ready, &decode_text(f, last, n)));
     }
+    planar_report(&model);
     expert_report(&model);
     match r {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("lemur: {e}");
-            ExitCode::from(EXIT_RUN_FAILED)
+            // A saved cache found damaged while it loads is a refusal of the file, not a failed run.
+            ExitCode::from(if e.starts_with("--kv-load ") { EXIT_CACHE_REFUSED } else { EXIT_RUN_FAILED })
         }
     }
 }
@@ -1202,6 +1407,7 @@ fn score(a: &RunArgs, place: tune::Placement, text: &str, top_k: Option<usize>) 
             return ExitCode::from(EXIT_RUN_FAILED);
         }
     };
+    planar_report(&model);
     let nll: f64 = -scored.iter().map(|p| p.logprob).sum::<f64>();
     let n = scored.len();
     let positions: Vec<serde_json::Value> = scored
@@ -1308,6 +1514,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
     if a.kv_f32 {
         model.set_kv(lemur::qwen3::KvType::F32);
     }
+    model.set_kv_file(a.kv_save.clone(), a.kv_load.clone(), kv_named(a, place));
     model.set_speculate(speculates(a));
     if a.draft_model.is_some() && !speculates(a) {
         eprintln!("lemur: --draft-model does not draft with --no-speculate: decoding one token at a time");
@@ -1333,6 +1540,12 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                     WarpAt::Cpu { rows, int8_scores }
                 };
                 eprintln!("{}", warp_on_line(level, at));
+                if let Some(n) = a.warp_planar_from {
+                    model.set_warp_planar_from(n);
+                }
+                if let Some(from) = model.warp_planar_from() {
+                    eprintln!("{}", planar_from_line(from));
+                }
             }
             Ok(false) => eprintln!("lemur: --warp-speed does nothing here: it needs a model wholly in VRAM on a card with int8 tensor cores"),
             Err(e) => {
@@ -1493,14 +1706,16 @@ fn expert_report(model: &lemur::Model) {
     }
     if let Some(s) = model.decode_expert_stats() {
         eprintln!(
-            "lemur: experts in decode — chosen {}, in VRAM {}, copied in {}, on the CPU {}; uploaded {} ({} MiB), evicted {}",
+            "lemur: experts in decode — chosen {}, in VRAM {}, copied in {}, on the CPU {}; uploaded {} ({} MiB), evicted {}; host waits {}, host uploads {}",
             s.chosen,
             s.in_vram,
             s.copied_in,
             s.on_cpu,
             s.uploaded,
             s.uploaded_bytes >> 20,
-            s.evicted
+            s.evicted,
+            s.host_waits,
+            s.host_uploads
         );
     }
     if let Err(e) = model.save_expert_uses() {
@@ -1556,6 +1771,12 @@ fn traced(a: &RunArgs, place: tune::Placement, learns: Option<&std::path::Path>,
     }
     if a.kv_f32 {
         cmd.arg("--kv-f32");
+    }
+    if let Some(p) = &a.kv_save {
+        cmd.arg("--kv-save").arg(p);
+    }
+    if let Some(p) = &a.kv_load {
+        cmd.arg("--kv-load").arg(p);
     }
     if a.speculate {
         cmd.arg("--speculate");
@@ -1618,6 +1839,64 @@ fn serde_json_string(r: &lemur_trace::Report) -> String {
 mod tests {
     use super::*;
     use lemur::warp_held;
+
+    /// A person told "it fits --max-tokens N" runs N next, and the card's free memory has moved by
+    /// then. For every card size and cache cost, the length advised passes the same check that
+    /// produced it with advice_reserve_mib less free memory, is a whole ADVICE_STEP, and gives up no
+    /// more than the reserve and one step below the edge.
+    #[test]
+    fn the_length_a_refusal_advises_still_fits_after_the_free_memory_drops_by_the_reserve() {
+        // The 0.6B: 28 layers, KV f16 112 KiB and f32 224 KiB a position; the 30B: 96 KiB f16.
+        for per_kib in [96.0, 112.0, 224.0] {
+            let per = per_kib / 1024.0;
+            let fits = |t: usize, free: f64| 900.0 + t as f64 * per + tune::FIT_MARGIN_MIB <= free;
+            let mut free = 2048.0;
+            while free < 49_152.0 {
+                let t = advised_tokens(fits, free, 1 << 20);
+                let reserve = advice_reserve_mib(free);
+                assert!(t > 0, "{free} MiB free, {per_kib} KiB a position: nothing advised");
+                assert!(fits(t, free - reserve), "{free} MiB free, {per_kib} KiB a position: {t} advised, refused once the free memory drops by {reserve} MiB");
+                assert_eq!(t % ADVICE_STEP, 0, "{free} MiB free: {t} advised is not a whole {ADVICE_STEP}-token step");
+                let edge = ((free - 900.0 - tune::FIT_MARGIN_MIB) / per) as usize;
+                let reserve_tokens = (reserve / per).ceil() as usize;
+                assert!(t + ADVICE_STEP + reserve_tokens >= edge, "{free} MiB free: {t} advised, the edge is {edge}");
+                free += 337.0;
+            }
+        }
+        // The two drifts seen: 5 tokens of f32 cache on a 12 GiB desktop card with 10.9 GiB free, and
+        // 0.65 GiB on a 3090 with 23.5 GiB free.
+        assert!(advice_reserve_mib(10.9 * 1024.0) >= 5.0 * 224.0 / 1024.0);
+        assert!(advice_reserve_mib(23.5 * 1024.0) >= 0.65 * 1024.0);
+        // A length that fits with the reserve to spare is advised as it is, not rounded down.
+        let fits = |t: usize, free: f64| t as f64 * 0.1 + tune::FIT_MARGIN_MIB <= free;
+        assert_eq!(advised_tokens(fits, 24_000.0, 60_508), 60_508);
+    }
+
+    #[test]
+    fn the_planar_lines_say_which_way_the_resident_ledger_went() {
+        use lemur::planar::{Made, Resident};
+        let made = |resident| Made { layers: 48, positions: 121_700, bytes: 6 << 30, replaced: 11 << 30, values: 1, resident, ..Default::default() };
+        assert_eq!(planar_ran_lines(&made(None), true).len(), 2, "no ledger read, no resident line");
+        let all = planar_ran_lines(&made(Some(Resident::All { margin: 640 << 20 })), true);
+        assert_eq!(all[1], "lemur: --warp-speed: resident long-document mode ran: every 4-bit expert is admitted beside both planes of the cache, 640 MiB over");
+        assert_eq!(all[3], "lemur: warp audit: gear=wb05 mode=all mib=640");
+        let hi = planar_ran_lines(&made(Some(Resident::HighPlane { margin: 3000 << 20 })), false);
+        assert_eq!(hi[1], "lemur: --warp-speed: resident long-document mode ran: the cache's low planes were freed to admit every 4-bit expert, 3000 MiB over; decode reads the high planes alone, which is level 8's loss");
+        let short = planar_ran_lines(&made(Some(Resident::Short { experts: 2048 << 20 })), true);
+        assert_eq!(short[1], "lemur: --warp-speed: resident long-document mode did not fit: 2048 MiB more of 4-bit experts are admitted beside both planes of the cache, and the rest stay on the CPU");
+        assert_eq!(short[3], "lemur: warp audit: gear=wb05 mode=short mib=2048");
+    }
+
+    #[test]
+    fn a_saved_cache_names_the_expert_budget_only_where_it_changes_the_answer() {
+        // The 30B on a 3090 fitted 18 GiB of experts on the save and 19 on the next run, free VRAM
+        // having moved. In STRICT the CPU runs an expert to the card's bits, so where experts sit
+        // cannot change the answer: the same flags must name the same cache. Under --warp-speed the
+        // card's experts may be 4-bit and the CPU's Q8_0, so the budget run decides the answer.
+        assert_eq!(experts_named(false, None, 18.0), experts_named(false, None, 19.0), "STRICT refuses its own cache when the fit drifts");
+        assert_ne!(experts_named(false, Some(18.0), 18.0), experts_named(false, None, 18.0), "a budget asked for is not the one fitted");
+        assert_ne!(experts_named(true, None, 18.0), experts_named(true, None, 19.0), "under warp a different expert budget is a different answer");
+    }
 
     #[test]
     fn the_warp_banner_names_int8_attention_only_where_the_prompt_attends_in_int8() {

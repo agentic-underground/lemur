@@ -27,17 +27,17 @@ def warmup(c):
 
 
 def gpu_line(machine, cands):
-    """The cards the candidates were SEEN on (gpus_used, from NVML), never merely the cards present."""
+    """The cards the candidates were SEEN on (gpus_used, from NVML), by model and memory: never a card's
+    index, nor how many other cards the machine holds."""
     gpus = machine.get("gpus", [])
     if not gpus:
         return "no GPU"
     if not all("gpus_used" in c for c in cands):
-        return f"GPUs used not recorded (machine has {len(gpus)})"
+        return "GPUs used not recorded"
     used = sorted({i for c in cands for i in c["gpus_used"]})
     if not used:
-        return f"no GPU used (machine has {len(gpus)})"
-    names = [f'GPU {i}: {gpus[i]["name"]} {round(gpus[i]["vram_mib"] / 1024)} GB' for i in used]
-    return " + ".join(names) + (f" (of {len(gpus)} in the machine)" if len(used) < len(gpus) else "")
+        return "no GPU used"
+    return " + ".join(f'{gpus[i]["name"]} {round(gpus[i]["vram_mib"] / 1024)} GB' for i in used)
 
 
 def main(path):

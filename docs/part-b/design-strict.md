@@ -228,7 +228,7 @@ INV-1-INV-20 are in `scope-strict.md` section 2. Changes and additions:
 
 ## 7. LANE ITEMS
 
-Proof for every STRICT item unless it says otherwise: **GPU-1 run from ready against previous main,
+Proof for every STRICT item unless it says otherwise: **One RTX 3090 run from ready against previous main,
 wide_text 0/25 changed plus the long needle set identical.** Order is the order to take them.
 
 ### BS-01 · Stream decode attention becomes the default (G25 under the text rule)
