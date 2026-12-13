@@ -917,8 +917,59 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
 // before any is used, so the cache streams instead of waiting a row at a time; a warp scores its
 // positions against all G heads at once; and a thread sums one dimension of V for heads jh, jh + 2,
 // ..., as attn_partial_t's stride of 256 hands them out, each value of V read from shared once.
+// BS-14: where kslots is not null, rows of the first `packed` tiles whose slot is packed come from
+// the slots instead (kvp_read8), the same bits.
+
+// BS-14's slot of a full tile of 64 positions by one 128-wide KV head (kv_pack::to_slot's bytes).
+#define KVP_ROWS_AT 128
+#define KVP_COUNT_AT 256
+#define KVP_WORDS_AT 272
+#define KVP_ESCAPES_AT (KVP_WORDS_AT + 64 * 128 / 16 * 7 * 4)
+#define KVP_ROOM 384
+#define KVP_SLOT (KVP_ESCAPES_AT + 2 * KVP_ROOM)
+// The f16 bits of columns cc..cc+7 of row r of a packed slot, as one 16-byte load would give them.
+// Every lane of the warp calls it (the escape index is a scan across the 16 lanes of a row's
+// half-warp); only lanes with `pk` read the slot, and only their result is meant.
+__device__ __forceinline__ uint4 kvp_read8(const unsigned char* slot, int r, int cc, bool pk) {
+    unsigned short code[8];
+    int ne = 0;
+    if (pk) {
+        const unsigned* words = (const unsigned*)(slot + KVP_WORDS_AT);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            int idx = r * 128 + cc + k, bit = 14 * (idx & 15), w = (idx >> 4) * 7 + (bit >> 5), s = bit & 31;
+            unsigned v = words[w] >> s;
+            if (s > 18) v |= words[w + 1] << (32 - s);
+            code[k] = (unsigned short)(v & 0x3fffu);
+            ne += ((code[k] >> 10) & 7) == 7;
+        }
+    }
+    int x = ne, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int d = 1; d < 16; d <<= 1) {
+        int y = __shfl_up_sync(0xffffffffu, x, d, 16);
+        if ((lane & 15) >= d) x += y;
+    }
+    unsigned short out[8];
+    if (pk) {
+        int e = ((const unsigned short*)(slot + KVP_ROWS_AT))[r] + x - ne;
+        const unsigned short* esc = (const unsigned short*)(slot + KVP_ESCAPES_AT);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            unsigned off = (code[k] >> 10) & 7;
+            out[k] = off == 7 ? esc[e++] : (unsigned short)((code[k] >> 13) << 15 | (slot[cc + k] + off) << 10 | (code[k] & 0x3ffu));
+        }
+    }
+    uint4 v4;
+    v4.x = pk ? (unsigned)out[0] | (unsigned)out[1] << 16 : 0u;
+    v4.y = pk ? (unsigned)out[2] | (unsigned)out[3] << 16 : 0u;
+    v4.z = pk ? (unsigned)out[4] | (unsigned)out[5] << 16 : 0u;
+    v4.w = pk ? (unsigned)out[6] | (unsigned)out[7] << 16 : 0u;
+    return v4;
+}
 __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
-                                                  int nh, int nkv, const int* posp, float scale, int S) {
+                                                  int nh, int nkv, const int* posp, float scale, int S,
+                                                  const unsigned char* kslots = nullptr, const unsigned char* vslots = nullptr, int packed = 0) {
     __shared__ __align__(16) unsigned short ks[ATT_RUN_LONG * 128];
     __shared__ __align__(16) unsigned short vs[ATT_RUN_LONG * 128];
     __shared__ float sc[8][ATT_RUN_LONG];
@@ -935,7 +986,22 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
 #pragma unroll
     for (int u = 0; u < 4; u++) {
         int i = threadIdx.x + 256 * u, t = i >> 4;
-        if (t < L) {
+        if (kslots) {
+            // A tile's slot is read where it is below `packed` and packed; else the f16 row.
+            int p = t0 + t, T = p >> 6;
+            bool in = t < L && T < packed;
+            const unsigned char* ksl = in ? kslots + ((size_t)T * nkv + kvh) * KVP_SLOT : nullptr;
+            const unsigned char* vsl = in ? vslots + ((size_t)T * nkv + kvh) * KVP_SLOT : nullptr;
+            bool kp = in && ((const unsigned short*)(ksl + KVP_COUNT_AT))[1] != 0;
+            bool vp = in && ((const unsigned short*)(vsl + KVP_COUNT_AT))[1] != 0;
+            uint4 kx = kvp_read8(ksl, p & 63, (i & 15) * 8, kp);
+            uint4 vx = kvp_read8(vsl, p & 63, (i & 15) * 8, vp);
+            if (t < L) {
+                size_t o = (size_t)p * kvd + kvh * hd + (i & 15) * 8;
+                kr4[u] = kp ? kx : *(const uint4*)&kc[o];
+                vr4[u] = vp ? vx : *(const uint4*)&vc[o];
+            }
+        } else if (t < L) {
             size_t o = (size_t)(t0 + t) * kvd + kvh * hd + (i & 15) * 8;
             kr4[u] = *(const uint4*)&kc[o];
             vr4[u] = *(const uint4*)&vc[o];
@@ -1701,6 +1767,104 @@ extern "C" __global__ void moe_gate_up_q4h(const float* x, float* act, int rows,
     float g = q4h_dot(p.g[k], xs, rows, cols, row, lane);
     float u = q4h_dot(p.u[k], xs, rows, cols, row, lane);
     if (lane == 0) act[(size_t)k * rows + row] = LX_DIV(g, 1.0f + LX_EXP(-g)) * u;
+}
+
+// BS-14: kv_pack's slot of a full tile of 64 positions by one 128-wide KV head (kv_pack::to_slot's
+// bytes), or its packed flag left 0 where its escapes overflow the slot's room. One block of 128 a
+// (tile, KV head); tiles tile0.. of an f16 cache of kvd halves a position. kept[(tile, head)] is 1
+// where the tile stays f16, else 0.
+// One tile of one KV head into its slot, by a block of 128 threads (one a column): `tile` is the
+// head's first value at the tile's row 0, `keep` its keep byte (1: the escapes overflowed).
+__device__ void kvp_pack(unsigned char* slot, unsigned char* keep, const unsigned short* tile, int kvd) {
+    __shared__ unsigned short codes[128];
+    __shared__ int wt[4];
+    int c = threadIdx.x, lane = c & 31, w = c >> 5;
+    const unsigned short* col = tile + c;
+    // The column's base: the lowest of the windows of 7 exponents that hold the most of it.
+    int count[32];
+#pragma unroll
+    for (int e = 0; e < 32; e++) count[e] = 0;
+    for (int r = 0; r < 64; r++) count[(col[(size_t)r * kvd] >> 10) & 31]++;
+    int base = 0, most = 0;
+    for (int b = 0; b <= 25; b++) {
+        int held = 0;
+        for (int e = b; e < b + 7; e++) held += count[e];
+        if (held > most) { base = b; most = held; }
+    }
+    slot[c] = (unsigned char)base;
+    int seen = 0;
+    for (int r = 0; r < 64; r++) {
+        unsigned short v = col[(size_t)r * kvd];
+        unsigned off = (unsigned)(((v >> 10) & 31) - base) & 0xffffu;
+        bool esc = off >= 7;
+        codes[c] = (unsigned short)((v >> 15) << 13 | (esc ? 7u : off) << 10 | (v & 0x3ffu));
+        unsigned ball = __ballot_sync(0xffffffffu, esc);
+        if (lane == 0) wt[w] = __popc(ball);
+        __syncthreads();
+        int before = seen + __popc(ball & ((1u << lane) - 1));
+        for (int u = 0; u < w; u++) before += wt[u];
+        if (esc && before < KVP_ROOM) ((unsigned short*)(slot + KVP_ESCAPES_AT))[before] = v;
+        if (c == 0) ((unsigned short*)(slot + KVP_ROWS_AT))[r] = (unsigned short)seen;
+        // Eight groups of 16 codes a row, 7 words each: word ww of group g holds bits 32ww.. of
+        // the group's 224, code j at bit 14j.
+        if (c < 56) {
+            int g = c / 7, ww = c % 7;
+            unsigned word = 0;
+            for (int j = 0; j < 16; j++) {
+                int s = 14 * j - 32 * ww;
+                unsigned code = codes[16 * g + j];
+                if (s >= 0 && s < 32) word |= code << s;
+                else if (s < 0 && s > -14) word |= code >> -s;
+            }
+            ((unsigned*)(slot + KVP_WORDS_AT))[(r * 8 + g) * 7 + ww] = word;
+        }
+        seen += wt[0] + wt[1] + wt[2] + wt[3];
+        __syncthreads();
+    }
+    for (int i = seen + c; i < KVP_ROOM; i += 128) ((unsigned short*)(slot + KVP_ESCAPES_AT))[i] = 0;
+    if (c < 8) ((unsigned short*)(slot + KVP_COUNT_AT))[c] = c == 0 ? (unsigned short)seen : c == 1 ? (seen <= KVP_ROOM) : 0;
+    if (c == 0) *keep = seen > KVP_ROOM;
+}
+
+extern "C" __global__ void kv_pack_tiles(unsigned char* slots, unsigned char* kept, const unsigned short* cache, int kvd, int tile0) {
+    size_t j = (size_t)blockIdx.x * gridDim.y + blockIdx.y;
+    kvp_pack(slots + j * KVP_SLOT, kept + j, cache + (size_t)(tile0 + blockIdx.x) * 64 * kvd + blockIdx.y * 128, kvd);
+}
+
+// BS-14, in decode (inside its graphs, so the position is read on the card): the tile that position
+// *posp completes is packed into its slot (slots and kept from tile 0 of this half-layer). With
+// `bump`, the first layer's call first moves *packed past the tile the position before completed,
+// when every tile below it is packed (else a prompt is pending and leaves *packed to prompt_done).
+extern "C" __global__ void kv_pack_fill(unsigned char* slots, unsigned char* kept, const unsigned short* cache, int kvd, const int* posp, int* packed, int bump) {
+    int pos = *posp;
+    if (bump && blockIdx.y == 0 && threadIdx.x == 0 && pos > 0 && (pos & 63) == 0 && *packed == (pos >> 6) - 1) *packed = pos >> 6;
+    if (((pos + 1) & 63) != 0) return;
+    size_t j = (size_t)(((pos + 1) >> 6) - 1) * gridDim.y + blockIdx.y;
+    kvp_pack(slots + j * KVP_SLOT, kept + j, cache + (size_t)(((pos + 1) >> 6) - 1) * 64 * kvd + blockIdx.y * 128, kvd);
+}
+
+// BS-14: the f16 rows of tiles tile0.. written back from their slots, where the slot is packed (a
+// tile that stayed f16 is left as it is). One block of 256 a (tile, KV head): 16 rows of 16 lanes
+// a pass, four passes.
+extern "C" __global__ void kv_unpack_tiles(unsigned short* cache, const unsigned char* slots, int kvd, int tile0) {
+    const unsigned char* slot = slots + ((size_t)blockIdx.x * gridDim.y + blockIdx.y) * KVP_SLOT;
+    bool pk = ((const unsigned short*)(slot + KVP_COUNT_AT))[1] != 0;
+    int cc = (threadIdx.x & 15) * 8;
+#pragma unroll
+    for (int pass = 0; pass < 4; pass++) {
+        int r = pass * 16 + (threadIdx.x >> 4);
+        uint4 v = kvp_read8(slot, r, cc, pk);
+        if (pk) *(uint4*)&cache[((size_t)(tile0 + blockIdx.x) * 64 + r) * kvd + blockIdx.y * 128 + cc] = v;
+    }
+}
+
+// BS-14: attn_partial_h over a cache whose first *packedp tiles are read from their slots (kslots,
+// vslots: kv_pack_tiles' layout from tile 0) where their keep byte was 0. The same partials, bit
+// for bit, as attn_partial_h over the f16 the slots were packed from.
+extern "C" __global__ void attn_partial_hp(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                           int nh, int nkv, int hd, const int* posp, float scale, int S,
+                                           const unsigned char* kslots, const unsigned char* vslots, const int* packedp) {
+    attn_partial_h128(part, q, kc, vc, nh, nkv, posp, scale, S, kslots, vslots, *packedp);
 }
 "#);
 
@@ -3993,6 +4157,10 @@ fn load_kernels_in(ctx: &Arc<CudaContext>, fast: bool, dir: Option<&std::path::P
         attn_flash_h: k("attn_flash_h")?,
         attn_stream_h: k("attn_stream_h")?,
         attn_stream_combine: k("attn_stream_combine")?,
+        kv_pack_tiles: k("kv_pack_tiles")?,
+        kv_unpack_tiles: k("kv_unpack_tiles")?,
+        kv_pack_fill: k("kv_pack_fill")?,
+        attn_partial_hp: k("attn_partial_hp")?,
     };
     Ok((kernels, tally))
 }
@@ -4091,6 +4259,12 @@ struct Kernels {
     /// G25: warp's decode attention over an f16 cache, and its combine (`Gpu::stream_parts`).
     attn_stream_h: CudaFunction,
     attn_stream_combine: CudaFunction,
+    /// BS-14: full tiles of an f16 cache into kv_pack's slots.
+    kv_pack_tiles: CudaFunction,
+    kv_unpack_tiles: CudaFunction,
+    kv_pack_fill: CudaFunction,
+    /// BS-14: attn_partial_h reading the packed tiles from their slots.
+    attn_partial_hp: CudaFunction,
 }
 
 struct Q4Kernels {
@@ -4134,6 +4308,10 @@ struct ExpertCache {
     /// Every 4-bit expert's bytes with the 4-bit gear ([`Gpu::experts_q4`]); 0 without it.
     q4_total: u64,
     held: u64,
+    /// BS-14: bytes a packed cache lent the budget while decode reads it packed, and the experts
+    /// admitted while it was lent, oldest first, with their bytes.
+    lent: u64,
+    on_loan: Vec<((usize, usize), u64)>,
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
     /// This run's choices of each expert; what earlier runs chose is `carried`.
     uses: Vec<u32>,
@@ -4307,6 +4485,23 @@ fn prefetch_set(scores: &mut [f32], ne: usize, used: usize, resident: impl Fn(us
 /// The CPU's experts' outputs on the card, one block of rows an expert, and where each block starts.
 type CpuExpertsOut = (CudaSlice<f32>, HashMap<usize, usize>);
 
+/// What packing an f16 cache for decode has done since `begin` (BS-14), counted in tiles of one
+/// layer's K or V for one KV head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KvPackStats {
+    /// Tiles packed: at a prompt's end, and as decode filled them.
+    pub packed: u64,
+    /// Tiles whose escapes overflowed their room, kept f16 whole.
+    pub kept_f16: u64,
+    /// Tiles unpacked back to f16 at a prompt's start.
+    pub unpacked: u64,
+    /// The f16 cache's bytes unmapped now: whole segments every tile of which is packed.
+    pub freed_bytes: u64,
+    /// The packed store's bytes mapped now. What decode gains is `freed_bytes - slot_bytes`, which
+    /// a cache of a few segments rounds to nothing and a long one does not.
+    pub slot_bytes: u64,
+}
+
 /// What the expert cache did with this run's choices. Every choice is exactly one of `in_vram`,
 /// `copied_in`, `for_a_chunk` (a prompt copied it to the card for its chunk only) or `on_cpu`;
 /// `evicted` made room for a copy. `held` experts, `held_bytes` of VRAM, are resident now.
@@ -4439,7 +4634,10 @@ impl ExpertCache {
     /// The budget is what was asked, never more than the 4-bit gear's experts can fill; with no
     /// budget asked the 4-bit gear holds them all. In whichever order the two were set.
     fn limit(&mut self) {
-        self.budget = expert_limit(self.asked, self.q4_total);
+        // A loan (BS-14) adds to a budget, and gives none to a run that keeps no experts on the card.
+        let base = expert_limit(self.asked, self.q4_total);
+        let lent = if base == 0 { 0 } else { base.saturating_add(self.lent) };
+        self.budget = if self.q4_total > 0 { lent.min(self.q4_total) } else { lent };
         self.stats.asked_bytes = self.budget;
     }
 
@@ -4447,6 +4645,34 @@ impl ExpertCache {
     /// 4-bit gear.
     fn unheld_q4(&self) -> Option<u64> {
         (self.q4_total > 0).then(|| expert_limit(self.asked, self.q4_total).saturating_sub(self.held))
+    }
+
+    /// BS-14: `bytes` the packed cache freed, lent to the experts while decode reads it packed.
+    fn lend(&mut self, bytes: u64) {
+        self.lent = bytes;
+        self.limit();
+    }
+
+    /// BS-14: the experts to evict, newest on loan first, before the loan is taken back.
+    fn reclaim_plan(&self) -> Vec<(usize, usize)> {
+        let base = expert_limit(self.asked, self.q4_total);
+        let mut held = self.held;
+        let mut out = Vec::new();
+        for &(k, bytes) in self.on_loan.iter().rev() {
+            if held <= base {
+                break;
+            }
+            held = held.saturating_sub(bytes);
+            out.push(k);
+        }
+        out
+    }
+
+    /// BS-14: the loan taken back.
+    fn unlend(&mut self) {
+        self.lent = 0;
+        self.on_loan.clear();
+        self.limit();
     }
 
     /// WB05: the budget back to what was asked, which running out of room had cut to what was held;
@@ -4552,6 +4778,9 @@ impl ExpertCache {
             ring.copy.join(stream).map_err(e("warm wait"))?;
             let landed = ring.fill(file, m.expert(ex), &mut mats, arena.as_deref())?;
             self.held += bytes;
+            if self.lent > 0 {
+                self.on_loan.push(((li, ex), bytes));
+            }
             self.stats.uploaded += 1;
             self.stats.uploaded_bytes += bytes;
             self.stats.warm += 1;
@@ -4674,6 +4903,9 @@ impl ExpertCache {
         self.mats.insert((li, ex), (mats, bytes));
         self.changed.insert(li);
         self.held += bytes;
+        if self.lent > 0 {
+            self.on_loan.push(((li, ex), bytes));
+        }
         if self.defer {
             self.pending.push((li, ex));
         }
@@ -4691,6 +4923,7 @@ impl ExpertCache {
         let (_, bytes) = self.mats.remove(&k).expect("a resident");
         self.changed.insert(k.0);
         self.held -= bytes;
+        self.on_loan.retain(|&(l, _)| l != k);
         self.stats.evicted += 1;
     }
 
@@ -5041,6 +5274,43 @@ struct State {
     /// as the context grew held 1.39-1.46x its arithmetic at its peak (each step allocated the
     /// larger copy beside the smaller), and a run fitted to 1x ran out of memory growing.
     cap: usize,
+    /// BS-14 (`kv_pack`): each layer's K then V range, whose views are `kc` and `vc`; empty when
+    /// the cache is plain allocations.
+    regions: Vec<crate::kv_region::KvRegion>,
+    /// BS-14: the furthest position a prompt has written (`prompt_close`).
+    written: usize,
+    /// BS-14: each layer's K then V slots (kv_pack::SLOT_BYTES a tile and KV head), mapped as
+    /// tiles are packed, their views, and a keep byte a slot (1: the tile stayed f16).
+    kv_slots: Vec<crate::kv_region::KvRegion>,
+    slot_views: Vec<CudaSlice<u8>>,
+    kept: Option<CudaSlice<u8>>,
+    /// Tiles from position 0 with slots written.
+    packed_tiles: usize,
+    /// Tiles decode reads from their slots (attn_partial_hp), on the card: 0 while the f16 is whole.
+    packed_dev: CudaSlice<i32>,
+    /// BS-14: a prompt's end published packed tiles that the next prompt must take back to f16.
+    slots_live: bool,
+    kv_stats: KvPackStats,
+}
+
+/// BS-14 by default only where a layer's K range spans this many segments. A slot holds a tile in
+/// 15,376 bytes against the f16's 16,384, so packing frees about one segment in sixteen, and costs
+/// a whole segment of slots rounded up plus the open tail segment it cannot free: at 48 it frees
+/// one or two segments a range, and below about 32 it frees nothing net or costs.
+pub const KV_PACK_SEGMENTS: usize = 48;
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A region's view is given back, not freed: the region frees its range after this.
+        if !self.regions.is_empty() {
+            for v in self.kc.drain(..).chain(self.vc.drain(..)) {
+                crate::kv_region::KvRegion::forget(v);
+            }
+        }
+        for v in self.slot_views.drain(..) {
+            crate::kv_region::KvRegion::forget(v);
+        }
+    }
 }
 
 struct Graph(CudaGraph);
@@ -5341,6 +5611,9 @@ pub struct Gpu {
     warp: u8,
     /// A model with experts decodes its host-free spans as graphs (`moe_graph`); on unless turned off.
     moe_graph: bool,
+    /// BS-14: an f16 cache is packed for decode where a layer's K range spans at least this many of
+    /// the card's segments; never with None. `set_kv_pack`.
+    kv_pack: Option<usize>,
     /// G19's static scales (`static_scales`), by layer: before Q/K/V, and before a dense gate/up.
     clip: Vec<[Option<f32>; 2]>,
     /// `q4h_a16`: the rotated 4-bit projections multiply every chunk one f32 column at a time.
@@ -5624,6 +5897,168 @@ impl Gpu {
         self.wavefront = on;
     }
 
+    /// BS-14: whether an f16 cache is packed for decode (`kv_pack`): at `prompt_done` its full tiles
+    /// are packed ([`crate::kv_pack`]) and their f16 freed, decode packs each tile it fills, and the
+    /// next `prompt_begins` unpacks them, so the prompt's readers see f16. The same bits either way.
+    /// Takes effect at the next `begin`. On packs every f16 cache with heads of 128; by default only
+    /// one of [`KV_PACK_SEGMENTS`] segments a layer or more, where packing frees more than it costs.
+    pub fn set_kv_pack(&mut self, on: bool) {
+        self.kv_pack = on.then_some(0);
+    }
+
+    /// Positions of an f16 cache in one segment of the card's memory: what packing gives back at a
+    /// time.
+    pub fn kv_segment_positions(&self) -> Result<usize, String> {
+        let row = 2 * self.cfg.n_kv * self.cfg.head_dim;
+        Ok(crate::kv_region::KvRegion::granularity(&self.stream)? / row)
+    }
+
+    /// What packing the cache has done since `begin`.
+    pub fn kv_pack_stats(&self) -> KvPackStats {
+        let mut guard = self.state.lock().unwrap();
+        let Some(st) = guard.as_mut() else { return KvPackStats::default() };
+        if let Err(why) = self.sync_packed(st) {
+            eprintln!("lemur: the cache's packing counts are not read: {why}");
+        }
+        st.kv_stats
+    }
+
+    /// The tiles decode packed as it filled them (kv_pack_fill moves the card's count) counted on the
+    /// host: the host's packed count follows the card's.
+    fn sync_packed(&self, st: &mut State) -> Result<(), String> {
+        let Some(kept) = st.kept.as_ref() else { return Ok(()) };
+        let dev = self.stream.clone_dtoh(&st.packed_dev).map_err(e("read the packed count"))?[0].max(0) as usize;
+        let from = st.packed_tiles;
+        if dev <= from {
+            return Ok(());
+        }
+        let (nkv, tcap, n) = (self.cfg.n_kv, st.cap.div_ceil(crate::kv_pack::TILE_ROWS), 2 * self.layers.len());
+        let flags = self.stream.clone_dtoh(kept).map_err(e("read the keep bytes"))?;
+        let stayed: u64 = (0..n).map(|i| flags[(i * tcap + from) * nkv..(i * tcap + dev) * nkv].iter().map(|&k| k as u64).sum::<u64>()).sum();
+        st.kv_stats.kept_f16 += stayed;
+        st.kv_stats.packed += (n * (dev - from) * nkv) as u64 - stayed;
+        st.packed_tiles = dev;
+        Ok(())
+    }
+
+    /// Packs the full tiles a prompt has written that have no slot yet, every layer's K and V, and
+    /// counts which packed and which stayed f16. The f16 stays mapped: decode reads it.
+    fn pack_cache(&self, st: &mut State) -> Result<(), String> {
+        use crate::kv_pack::{SLOT_BYTES, TILE_ROWS};
+        let (nkv, hd, nl) = (self.cfg.n_kv, self.cfg.head_dim, self.layers.len());
+        self.sync_packed(st)?;
+        let (from, tiles, tcap) = (st.packed_tiles, st.written / TILE_ROWS, st.cap.div_ceil(TILE_ROWS));
+        // Decode reads slots only through attn_partial_hp: not under warp's streamed attention, nor
+        // a planar cache (WB04), which keep the f16 whole.
+        if st.kv_slots.is_empty() || self.stream_parts(st).is_some() || st.planar.is_some() {
+            return Ok(());
+        }
+        let ge = |what: &str| { let what = what.to_string(); move |err: cudarc::driver::DriverError| format!("GPU: {what}: {err:?}") };
+        let State { kv_slots, slot_views, kept, kc, vc, regions, packed_dev, .. } = st;
+        let kept = kept.as_mut().expect("made with the slots");
+        if tiles > from {
+            let (kvd, tile0) = ((nkv * hd) as i32, from as i32);
+            let cfg = LaunchConfig { grid_dim: ((tiles - from) as u32, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+            for i in 0..2 * nl {
+                let (lo, hi) = (from * nkv * SLOT_BYTES, tiles * nkv * SLOT_BYTES);
+                kv_slots[i].map_bytes(lo, hi)?;
+                let cache = if i < nl { &kc[i] } else { &vc[i - nl] };
+                let mut sv = slot_views[i].slice_mut(lo..hi);
+                let mut kv = kept.slice_mut((i * tcap + from) * nkv..(i * tcap + tiles) * nkv);
+                let mut b = self.stream.launch_builder(&self.f.kv_pack_tiles);
+                b.arg(&mut sv).arg(&mut kv).arg(cache).arg(&kvd).arg(&tile0);
+                // SAFETY: the cache holds cap ≥ tiles * 64 positions of kvd halves, heads of 128;
+                // the slots from..tiles are mapped above, and the keep bytes hold tcap * nkv a half-layer.
+                unsafe { b.launch(cfg) }.map_err(ge("kv_pack_tiles"))?;
+            }
+        }
+        let flags = self.stream.clone_dtoh(&*kept).map_err(ge("read the keep bytes"))?;
+        if tiles > from {
+            let stayed: u64 = (0..2 * nl).map(|i| flags[(i * tcap + from) * nkv..(i * tcap + tiles) * nkv].iter().map(|&k| k as u64).sum::<u64>()).sum();
+            st.kv_stats.kept_f16 += stayed;
+            st.kv_stats.packed += (2 * nl * (tiles - from) * nkv) as u64 - stayed;
+        }
+        let tiles = tiles.max(from);
+        // Decode reads the slots from here, then the f16 under them goes: a whole segment, every
+        // tile of which is below the packed count and packed.
+        self.stream.memcpy_htod(&[tiles as i32], packed_dev).map_err(ge("publish the packed count"))?;
+        let tps = regions[0].segment_bytes() / (2 * nkv * hd * TILE_ROWS);
+        for (i, r) in regions.iter_mut().enumerate() {
+            for s in 0..r.segments() {
+                let (t0, t1) = (s * tps, (s + 1) * tps);
+                if t1 <= tiles && r.is_mapped(s) && flags[(i * tcap + t0) * nkv..(i * tcap + t1) * nkv].iter().all(|&k| k == 0) {
+                    r.unmap(s)?;
+                }
+            }
+        }
+        st.packed_tiles = tiles;
+        st.slots_live = true;
+        self.count_bytes(st);
+        // What the slots did not take back goes to the experts until the next prompt (ensure_f16).
+        self.cache.lock().unwrap().lend(st.kv_stats.freed_bytes.saturating_sub(st.kv_stats.slot_bytes));
+        Ok(())
+    }
+
+    fn count_bytes(&self, st: &mut State) {
+        st.kv_stats.freed_bytes = st.regions.iter().map(|r| (r.segments() * r.segment_bytes() - r.mapped_bytes()) as u64).sum();
+        st.kv_stats.slot_bytes = st.kv_slots.iter().map(|r| r.mapped_bytes() as u64).sum();
+    }
+
+    /// The f16 cache whole again before anything but decode reads or writes it: each segment
+    /// `pack_cache` freed is mapped and its tiles unpacked from their slots, and decode reads f16
+    /// until the next `prompt_done`. Slots of tiles below `pos0` stay good (a prompt writes from
+    /// `pos0` on), so that one packs only the tiles past them.
+    fn ensure_f16(&self, st: &mut State, pos0: usize) -> Result<(), String> {
+        use crate::kv_pack::{SLOT_BYTES, TILE_ROWS};
+        // A prompt's later chunks (a wavefront's among them) find nothing published since its first,
+        // and pass without a sync; a write from position 0 (a loaded cache) always takes the slots back.
+        if st.kv_slots.is_empty() || (!st.slots_live && pos0 > 0) {
+            return Ok(());
+        }
+        st.slots_live = false;
+        self.sync_packed(st)?;
+        // The experts that came in on the freed bytes' loan go first, newest first, so the f16 has
+        // its memory back before it is mapped.
+        {
+            let mut c = self.cache.lock().unwrap();
+            if c.lent > 0 {
+                for k in c.reclaim_plan() {
+                    c.evict(k);
+                }
+                c.unlend();
+                // Their frees are stream-ordered: the pool hands the memory back at a sync.
+                self.stream.synchronize().map_err(e("sync after the loan's experts"))?;
+            }
+        }
+        let ge = |what: &str| { let what = what.to_string(); move |err: cudarc::driver::DriverError| format!("GPU: {what}: {err:?}") };
+        let (nkv, hd, nl) = (self.cfg.n_kv, self.cfg.head_dim, self.layers.len());
+        let tps = st.regions[0].segment_bytes() / (2 * nkv * hd * TILE_ROWS);
+        let kvd = (nkv * hd) as i32;
+        let State { regions, slot_views, kc, vc, packed_dev, kv_stats, .. } = st;
+        for (i, r) in regions.iter_mut().enumerate() {
+            for s in 0..r.segments() {
+                if r.is_mapped(s) {
+                    continue;
+                }
+                r.map(s)?;
+                let cache = if i < nl { &mut kc[i] } else { &mut vc[i - nl] };
+                let sv = slot_views[i].slice(s * tps * nkv * SLOT_BYTES..(s + 1) * tps * nkv * SLOT_BYTES);
+                let tile0 = (s * tps) as i32;
+                let mut b = self.stream.launch_builder(&self.f.kv_unpack_tiles);
+                b.arg(cache).arg(&sv).arg(&kvd).arg(&tile0);
+                let cfg = LaunchConfig { grid_dim: (tps as u32, nkv as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                // SAFETY: the segment is mapped above and holds tps whole tiles of kvd halves, every one
+                // packed (else pack_cache kept it mapped); their slots are mapped and written.
+                unsafe { b.launch(cfg) }.map_err(ge("kv_unpack_tiles"))?;
+                kv_stats.unpacked += (tps * nkv) as u64;
+            }
+        }
+        self.stream.memcpy_htod(&[0i32], packed_dev).map_err(ge("clear the packed count"))?;
+        st.packed_tiles = st.packed_tiles.min(pos0 / TILE_ROWS);
+        self.count_bytes(st);
+        Ok(())
+    }
+
     /// How many host-free spans of the decode step are held as graphs: a MoE layer count plus one
     /// once a token has run with `moe_graph` on, else 0.
     pub fn moe_graph_spans(&self) -> usize {
@@ -5801,7 +6236,7 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        let gpu = Gpu { stored_from: std::sync::atomic::AtomicUsize::new(usize::MAX), stored_cap: std::sync::atomic::AtomicU64::new(u64::MAX), stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), guess_host: Mutex::new(Vec::new()), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true, wavefront: true };
+        let gpu = Gpu { stored_from: std::sync::atomic::AtomicUsize::new(usize::MAX), stored_cap: std::sync::atomic::AtomicU64::new(u64::MAX), stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), guess_host: Mutex::new(Vec::new()), placed_bytes: placed, warp: 0, moe_graph: true, kv_pack: Some(KV_PACK_SEGMENTS), clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true, wavefront: true };
         // Pin the staging ring while loading: cuMemHostAlloc is slow, and made on the first prompt it
         // would be paid inside that prompt's time to its first token.
         let first_moe = net.layers.iter().take(gpu.layers.len()).find_map(|l| if let crate::qwen3::Ffn::Moe(m) = &l.ffn { Some(m) } else { None });
@@ -5960,6 +6395,15 @@ impl Gpu {
         }
         c.at_decode = Some(c.stats);
         c.warm_due = warm_per_token() > 0;
+        drop(c);
+        // BS-14: the prompt's full tiles packed for decode. A failure leaves the cache f16, correct.
+        if self.kv_pack.is_some() {
+            if let Some(st) = self.state.lock().unwrap().as_mut() {
+                if let Err(why) = self.pack_cache(st) {
+                    eprintln!("lemur: the cache stays f16 for decode: {why}");
+                }
+            }
+        }
     }
 
     /// Start copying expert `ex` of layer `li` to the card before the prompt reaches its layer, if
@@ -6018,13 +6462,44 @@ impl Gpu {
         let guard = self.state.lock().unwrap();
         let st = guard.as_ref().ok_or("GPU: cache read before begin")?;
         let words = n * self.cfg.n_kv * self.cfg.head_dim * if st.kv16 { 1 } else { 2 };
-        let get = |s: &CudaSlice<u16>| -> Result<Vec<u8>, String> {
+        let (nkv, kvd, nl) = (self.cfg.n_kv, self.cfg.n_kv * self.cfg.head_dim, self.layers.len());
+        // BS-14: a segment decode freed is read from its tiles' slots, unpacked here, so a save
+        // taken while decode reads the cache packed is the f16 it was packed from.
+        let get = |half: usize, s: &CudaSlice<u16>| -> Result<Vec<u8>, String> {
+            use crate::kv_pack::{from_slot, unpack_tile, SLOT_BYTES, TILE_ROWS};
             let mut w = vec![0u16; words];
-            self.stream.memcpy_dtoh(&s.slice(0..words), &mut w).map_err(e("download the cache"))?;
+            match st.regions.get(half * nl + li) {
+                Some(r) => {
+                    let sp = r.segment_bytes() / (2 * kvd);
+                    for seg in 0..r.segments() {
+                        let (p0, p1) = (seg * sp, ((seg + 1) * sp).min(n));
+                        if p0 >= p1 {
+                            break;
+                        }
+                        if r.is_mapped(seg) {
+                            self.stream.memcpy_dtoh(&s.slice(p0 * kvd..p1 * kvd), &mut w[p0 * kvd..p1 * kvd]).map_err(e("download the cache"))?;
+                            continue;
+                        }
+                        for t in p0 / TILE_ROWS..p1.div_ceil(TILE_ROWS) {
+                            for h in 0..nkv {
+                                let mut slot = vec![0u8; SLOT_BYTES];
+                                let at = (t * nkv + h) * SLOT_BYTES;
+                                self.stream.memcpy_dtoh(&st.slot_views[half * nl + li].slice(at..at + SLOT_BYTES), &mut slot).map_err(e("download a slot"))?;
+                                self.stream.synchronize().map_err(e("sync"))?;
+                                let tile = unpack_tile(&from_slot(&slot).ok_or("GPU: a freed segment holds a tile with no packed slot")?);
+                                for (row, vals) in tile.chunks_exact(128).enumerate().filter(|(row, _)| t * TILE_ROWS + row < n) {
+                                    w[(t * TILE_ROWS + row) * kvd + h * 128..][..128].copy_from_slice(vals);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => self.stream.memcpy_dtoh(&s.slice(0..words), &mut w).map_err(e("download the cache"))?,
+            }
             self.stream.synchronize().map_err(e("sync"))?;
             Ok(w.iter().flat_map(|x| x.to_le_bytes()).collect())
         };
-        Ok((get(&st.kc[li])?, get(&st.vc[li])?))
+        Ok((get(0, &st.kc[li])?, get(1, &st.vc[li])?))
     }
 
     /// Write layer `li`'s K and V for positions `0..n` from `kv_layer_bytes`' layout.
@@ -6036,6 +6511,8 @@ impl Gpu {
             return Err(format!("layer {li}: {} and {} bytes of cache, {n} positions are {}", kb.len(), vb.len(), 2 * words));
         }
         let to_words = |b: &[u8]| -> Vec<u16> { b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
+        // BS-14: the rows written must be mapped, and no slot below them is good any longer.
+        self.ensure_f16(st, 0)?;
         let State { kc, vc, .. } = st;
         self.stream.memcpy_htod(&to_words(kb), &mut kc[li].slice_mut(0..words)).map_err(e("upload the cache"))?;
         self.stream.memcpy_htod(&to_words(vb), &mut vc[li].slice_mut(0..words)).map_err(e("upload the cache"))?;
@@ -6095,6 +6572,33 @@ impl Gpu {
         let words = kvd * if kv16 { 1 } else { 2 };
         let zw = |n: usize| self.stream.alloc_zeros::<u16>(n.max(1)).map_err(e("alloc KV cache"));
         let used = self.cache.lock().unwrap().used;
+        // BS-14: an f16 cache to be packed for decode is a range a layer, mapped a segment at a time.
+        let pays = match self.kv_pack {
+            Some(segments) if kv16 => 2 * cap * words >= segments * crate::kv_region::KvRegion::granularity(&self.stream)?,
+            _ => false,
+        };
+        let regions: Vec<crate::kv_region::KvRegion> = if pays {
+            (0..2 * self.layers.len()).map(|_| crate::kv_region::KvRegion::new(&self.stream, cap * words)).collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        // Its slots are reserved now, nothing mapped, so decode reads through them (attn_partial_hp)
+        // from its first step, the graphs it captures included. Heads of 128 only.
+        let (tcap, slot_bytes) = (cap.div_ceil(crate::kv_pack::TILE_ROWS), cap.div_ceil(crate::kv_pack::TILE_ROWS) * self.cfg.n_kv * crate::kv_pack::SLOT_BYTES);
+        let kv_slots: Vec<crate::kv_region::KvRegion> = if !regions.is_empty() && self.cfg.head_dim == 128 {
+            (0..2 * self.layers.len()).map(|_| crate::kv_region::KvRegion::reserve(&self.stream, slot_bytes)).collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        let slot_views: Vec<CudaSlice<u8>> = kv_slots.iter().map(|r| r.view::<u8>(slot_bytes)).collect();
+        let kept = if kv_slots.is_empty() { None } else { Some(self.stream.alloc_zeros::<u8>(2 * self.layers.len() * tcap * self.cfg.n_kv).map_err(e("alloc the cache's keep bytes"))?) };
+        let views = |half: usize| -> Result<Vec<CudaSlice<u16>>, String> {
+            if regions.is_empty() {
+                (0..self.layers.len()).map(|_| zw(cap * words)).collect()
+            } else {
+                Ok(regions[half * self.layers.len()..(half + 1) * self.layers.len()].iter().map(|r| r.view(cap * words)).collect())
+            }
+        };
         let st = State {
             x: z(c.d_model)?,
             h: z(c.d_model)?,
@@ -6122,8 +6626,8 @@ impl Gpu {
             cu: z(if self.experts > 0 { used.max(1) * c.d_ff.max(c.d_model) } else { 1 })?,
             side: if self.experts > 0 { Some(self.stream.fork().map_err(e("fork the CPU experts' stream"))?) } else { None },
             part: z(decode_part_floats(c, cap))?,
-            kc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
-            vc: (0..self.layers.len()).map(|_| zw(cap * words)).collect::<Result<_, _>>()?,
+            kc: views(0)?,
+            vc: views(1)?,
             kv16,
             carry_sums: Vec::new(),
             carry_maxes: Vec::new(),
@@ -6139,6 +6643,15 @@ impl Gpu {
             stored: None,
             stored_refused: None,
             cap,
+            regions,
+            written: 0,
+            kv_slots,
+            slot_views,
+            kept,
+            packed_tiles: 0,
+            packed_dev: self.stream.alloc_zeros::<i32>(1).map_err(e("alloc the packed count"))?,
+            slots_live: false,
+            kv_stats: KvPackStats::default(),
         };
         *self.state.lock().unwrap() = Some(st);
         Ok(())
@@ -6562,9 +7075,14 @@ impl Gpu {
         let logits = get(&st.logits, self.cfg.vocab)?;
         // A cache's words as f32: one f16 each, or an f32 in two, low word first.
         let kv16 = st.kv16;
+        // Only positions 0..n are read, so on_card(0) works while decode has segments of a BS-14
+        // cache unmapped; read the cache itself after a prompt, when ensure_f16 has mapped it whole.
         let cache = |s: &CudaSlice<u16>| -> Result<Vec<f32>, String> {
-            let mut w = vec![0u16; s.len()];
-            self.stream.memcpy_dtoh(s, &mut w).map_err(e("download"))?;
+            let words = (n * kvd * if kv16 { 1 } else { 2 }).min(s.len());
+            let mut w = vec![0u16; words];
+            if words > 0 {
+                self.stream.memcpy_dtoh(&s.slice(0..words), &mut w).map_err(e("download"))?;
+            }
             self.stream.synchronize().map_err(e("sync"))?;
             let mut v: Vec<f32> = if kv16 {
                 w.iter().map(|&h| half::f16::from_bits(h).to_f32()).collect()
@@ -6882,6 +7400,8 @@ impl Gpu {
         if pos0 + b > st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
+        // BS-14: a prompt (and a verify) reads and writes f16 only.
+        self.ensure_f16(st, pos0)?;
         let runs = att_runs(st.cap) as i32;
         // A verify (`every`) attends as decode does, never in flash tiles: its tokens are decode's.
         let n = ChunkFloats::of_rows(c, self.experts, net.moe_layers().first().map_or(0, |m| m.used), b, st.cap, !every);
@@ -7740,6 +8260,7 @@ impl Gpu {
     /// Ends what `prompt_open` began: every chunk after this is a prompt of its own, walked from 0.
     pub fn prompt_close(&self) {
         if let Some(st) = self.state.lock().unwrap().as_mut() {
+            st.written = st.written.max(st.prompt_end.unwrap_or(0));
             st.prompt_end = None;
             st.carry_top = None;
         }
@@ -8146,6 +8667,14 @@ impl Gpu {
         }
         self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
         self.stream.memcpy_htod(&[pos as i32], &mut st.pos).map_err(e("upload position"))?;
+        // BS-14: the slot of a tile this position completes is mapped before decode packs it there.
+        if !st.kv_slots.is_empty() && (pos + 1) % crate::kv_pack::TILE_ROWS == 0 {
+            let t = (pos + 1) / crate::kv_pack::TILE_ROWS - 1;
+            let at = |t: usize| t * c.n_kv * crate::kv_pack::SLOT_BYTES;
+            for r in st.kv_slots.iter_mut() {
+                r.map_bytes(at(t), at(t + 1))?;
+            }
+        }
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
         if self.experts == 0 {
             // A dense forward has no host step inside it: capture it once, then replay it each token,
@@ -8244,7 +8773,13 @@ impl Gpu {
         let runs = att_runs(st.cap) as i32;
         let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, &self.f.attn_partial_h) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
         let stream = self.stream_parts(st).map(|p| p as i32);
-        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, slots, slot_w, route_ids, tables, part, kc, vc, pos: p, next, am_v, am_i, planar, .. } = st;
+        let tcap = st.cap.div_ceil(crate::kv_pack::TILE_ROWS);
+        let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, slots, slot_w, route_ids, tables, part, kc, vc, pos: p, next, am_v, am_i, planar, slot_views, packed_dev, kept, .. } = st;
+        // BS-14: decode reads packed tiles from their slots wherever there are slots to read, and
+        // packs each tile it fills (kv_pack_fill).
+        let hp = !slot_views.is_empty();
+        let nl = self.layers.len();
+        let first = self.first_run();
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let yarn = yarn_args(c.yarn.as_ref());
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
@@ -8308,11 +8843,31 @@ impl Gpu {
                 // SAFETY: part holds nh*ps entries, every one written above; att holds nh*128 floats.
                 unsafe { b.launch(cfg) }.map_err(e("attn_stream_combine"))?;
             } else {
+                if hp {
+                    let kept = kept.as_mut().expect("made with the slots");
+                    let kvd = nkv * hd;
+                    for half in 0..2 {
+                        let i = half * nl + li;
+                        let bump = i32::from(half == 0 && Some(li) == first);
+                        let cache = if half == 0 { &kc[li] } else { &vc[li] };
+                        let mut kv = kept.slice_mut(i * tcap * nkv as usize..(i + 1) * tcap * nkv as usize);
+                        let mut b = self.stream.launch_builder(&self.f.kv_pack_fill);
+                        b.arg(&mut slot_views[i]).arg(&mut kv).arg(cache).arg(&kvd).arg(&*p).arg(&mut *packed_dev).arg(&bump);
+                        // SAFETY: the cache holds cap * kvd halves, heads of 128; the slot of the tile the
+                        // position completes is mapped (forward maps it first); keep bytes hold tcap * nkv.
+                        unsafe { b.launch(LaunchConfig { grid_dim: (1, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("kv_pack_fill"))?;
+                    }
+                }
                 let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-                let mut b = self.stream.launch_builder(partial_f);
+                let mut b = self.stream.launch_builder(if hp { &self.f.attn_partial_hp } else { partial_f });
                 b.arg(&mut *part).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&hd).arg(&*p).arg(&scale).arg(&runs);
+                if hp {
+                    b.arg(&slot_views[li]).arg(&slot_views[nl + li]).arg(&*packed_dev);
+                }
                 // SAFETY: the caches hold cap*kvd values and the position is below cap; part holds
                 // nh*att_runs(cap) ≥ nh*runs runs of hd+2; nh/nkv ≤ 8 and hd ≤ 256 were checked at placement.
+                // With slots (heads of 128, 256 threads): every tile below *packed_dev has its slot
+                // mapped and written, and the f16 of any other tile is mapped (pack_cache).
                 unsafe { b.launch(cfg) }.map_err(e("attn_partial"))?;
                 let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
                 let mut b = self.stream.launch_builder(&self.f.attn_combine);
@@ -10932,6 +11487,199 @@ extern "C" __global__ void i2f_exact_probe(float* out, int lo, int n) {
     }
 
     #[test]
+    fn a_tile_packed_on_the_card_has_the_bytes_of_the_cpus_slot() {
+        // Three tiles of two 128-wide KV heads. Each column sits in a few exponents, with some values
+        // far outside them and some raw bit patterns (NaN, infinities, subnormals); the third tile of
+        // head 1 carries 400 far values, more than a slot's room, and keeps its packed flag 0.
+        use crate::kv_pack::{pack_tile, to_slot, SLOT_BYTES, SLOT_COUNT_AT, TILE_ROWS};
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let (nkv, tiles, skip) = (2usize, 3usize, 1usize);
+        let kvd = nkv * 128;
+        let mut seed = 0x0b51_4000_0000_0c0du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let rows = (skip + tiles) * TILE_ROWS;
+        let mut cache: Vec<u16> = (0..rows * kvd)
+            .map(|i| {
+                let centre = 8 + (i % kvd) as u64 % 13;
+                let r = rnd();
+                match r % 200 {
+                    0 => r as u16 >> 3,
+                    1..=4 => ((r >> 8) % 2) as u16 * 0x8000 | ((centre + 9) as u16) << 10 | (r >> 20) as u16 & 0x3ff,
+                    _ => ((r >> 8) % 2) as u16 * 0x8000 | ((centre + (r >> 12) % 5) as u16) << 10 | (r >> 20) as u16 & 0x3ff,
+                }
+            })
+            .collect();
+        let at = |t: usize, h: usize, r: usize, c: usize| ((skip + t) * TILE_ROWS + r) * kvd + h * 128 + c;
+        for i in 0..400 {
+            let k = i * 21 % (TILE_ROWS * 128);
+            let j = at(2, 1, k / 128, k % 128);
+            cache[j] = 30 << 10 | i as u16;
+        }
+        let tile = |t: usize, h: usize| -> Vec<u16> { (0..TILE_ROWS * 128).map(|i| cache[at(t, h, i / 128, i % 128)]).collect() };
+
+        let stream = ctx.new_stream().unwrap();
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let pack = module.load_function("kv_pack_tiles").unwrap();
+        let dc = stream.clone_htod(&cache).unwrap();
+        let mut slots = stream.alloc_zeros::<u8>(tiles * nkv * SLOT_BYTES).unwrap();
+        // Each (tile, head)'s keep byte starts at 7, so a kernel that writes none is seen.
+        let mut kept = stream.clone_htod(&vec![7u8; tiles * nkv]).unwrap();
+        let (kvd_i, tile0) = (kvd as i32, skip as i32);
+        let mut l = stream.launch_builder(&pack);
+        l.arg(&mut slots).arg(&mut kept).arg(&dc).arg(&kvd_i).arg(&tile0);
+        let cfg = LaunchConfig { grid_dim: (tiles as u32, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: the cache holds (skip + tiles) * 64 positions of kvd halves; slots holds tiles * nkv slots.
+        unsafe { l.launch(cfg) }.unwrap();
+        let got = stream.clone_dtoh(&slots).unwrap();
+        let mut packed = 0;
+        for t in 0..tiles {
+            for h in 0..nkv {
+                let slot = &got[(t * nkv + h) * SLOT_BYTES..][..SLOT_BYTES];
+                match to_slot(&pack_tile(&tile(t, h), TILE_ROWS, 128)) {
+                    Some(want) => {
+                        let at = slot.iter().zip(&want).position(|(g, w)| g != w);
+                        assert!(at.is_none(), "tile {t} head {h}: byte {} is {} on the card, {} in to_slot", at.unwrap(), slot[at.unwrap()], want[at.unwrap()]);
+                        packed += 1;
+                    }
+                    None => assert_eq!(&slot[SLOT_COUNT_AT + 2..][..2], &[0, 0], "tile {t} head {h} overflows and stays f16"),
+                }
+            }
+        }
+        assert_eq!(packed, tiles * nkv - 1, "every tile but the overflowing one packs");
+        let want: Vec<u8> = (0..tiles * nkv).map(|i| u8::from(i == 2 * nkv + 1)).collect();
+        assert_eq!(stream.clone_dtoh(&kept).unwrap(), want, "each tile's keep byte: 1 where it stays f16");
+    }
+
+    #[test]
+    fn a_cache_unpacked_on_the_card_has_the_bits_it_was_packed_from() {
+        // Four tiles of two heads packed, the packed rows wiped, then unpacked: every value is its
+        // old bits again. Tile 3 of head 0 overflows its slot, so it stays f16 and is never wiped.
+        use crate::kv_pack::{SLOT_BYTES, TILE_ROWS};
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let (nkv, tiles) = (2usize, 4usize);
+        let kvd = nkv * 128;
+        let mut seed = 0x0b51_4000_0000_0a9bu64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut cache: Vec<u16> = (0..tiles * TILE_ROWS * kvd).map(|_| { let r = rnd(); if r % 97 == 0 { r as u16 >> 2 } else { ((r >> 8) % 2) as u16 * 0x8000 | (10 + (r >> 12) % 6) as u16 * 1024 | (r >> 20) as u16 & 0x3ff } }).collect();
+        for i in 0..400usize {
+            let k = i * 21 % (TILE_ROWS * 128);
+            cache[(3 * TILE_ROWS + k / 128) * kvd + k % 128] = 30 << 10 | i as u16;
+        }
+        let stream = ctx.new_stream().unwrap();
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let (pack, unpack) = (module.load_function("kv_pack_tiles").unwrap(), module.load_function("kv_unpack_tiles").unwrap());
+        let mut dc = stream.clone_htod(&cache).unwrap();
+        let mut slots = stream.alloc_zeros::<u8>(tiles * nkv * SLOT_BYTES).unwrap();
+        let mut kept = stream.alloc_zeros::<u8>(tiles * nkv).unwrap();
+        let (kvd_i, zero) = (kvd as i32, 0i32);
+        let cfg = |threads: u32| LaunchConfig { grid_dim: (tiles as u32, nkv as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+        let mut l = stream.launch_builder(&pack);
+        l.arg(&mut slots).arg(&mut kept).arg(&dc).arg(&kvd_i).arg(&zero);
+        // SAFETY: the cache holds tiles * 64 positions of kvd halves; slots and keep bytes tiles * nkv.
+        unsafe { l.launch(cfg(128)) }.unwrap();
+        let kept = stream.clone_dtoh(&kept).unwrap();
+        assert_eq!(kept, [0, 0, 0, 0, 0, 0, 1, 0], "tile 3 of head 0 alone stays f16");
+        let mut wiped = cache.clone();
+        for (j, _) in kept.iter().enumerate().filter(|(_, &k)| k == 0) {
+            let (t, h) = (j / nkv, j % nkv);
+            for r in 0..TILE_ROWS {
+                wiped[(t * TILE_ROWS + r) * kvd + h * 128..][..128].fill(0);
+            }
+        }
+        stream.memcpy_htod(&wiped, &mut dc).unwrap();
+        let mut l = stream.launch_builder(&unpack);
+        l.arg(&mut dc).arg(&slots).arg(&kvd_i).arg(&zero);
+        // SAFETY: as above; the slots were written by kv_pack_tiles.
+        unsafe { l.launch(cfg(256)) }.unwrap();
+        let got = stream.clone_dtoh(&dc).unwrap();
+        let at = got.iter().zip(&cache).position(|(g, w)| g != w);
+        assert!(at.is_none(), "value {} is {:#06x} after unpacking, {:#06x} before packing", at.unwrap(), got[at.unwrap()], cache[at.unwrap()]);
+    }
+
+    #[test]
+    fn decode_attention_over_packed_tiles_has_the_bits_of_the_f16_cache() {
+        // attn_partial_hp over a cache whose full tiles are packed and whose f16 rows there are
+        // poisoned with NaN, against attn_partial_h over the clean cache: the same partials, bit for
+        // bit, with short runs (400 positions) and long ones (1,100), and the open tile read as f16.
+        use crate::kv_pack::{SLOT_BYTES, TILE_ROWS};
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let (nh, nkv, hd, cap) = (8usize, 2usize, 128usize, 1152usize);
+        let kvd = nkv * hd;
+        let mut seed = 0x0b51_4000_0000_dec0u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut half = || -> u16 {
+            let r = rnd();
+            let e = if r % 50 == 0 { 3 + (r >> 8) % 5 } else { 11 + (r >> 8) % 5 };
+            ((r >> 16) % 2) as u16 * 0x8000 | (e as u16) << 10 | ((r >> 20) as u16 & 0x3ff)
+        };
+        let (kh, vh): (Vec<u16>, Vec<u16>) = ((0..cap * kvd).map(|_| half()).collect(), (0..cap * kvd).map(|_| half()).collect());
+        let q: Vec<f32> = (0..nh * hd).map(|i| ((i * 37 % 101) as f32 - 50.0) / 64.0).collect();
+
+        let stream = ctx.new_stream().unwrap();
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let (plain, packed, pack) = (module.load_function("attn_partial_h").unwrap(), module.load_function("attn_partial_hp").unwrap(), module.load_function("kv_pack_tiles").unwrap());
+        let dq = stream.clone_htod(&q).unwrap();
+        let (kc, vc) = (stream.clone_htod(&kh).unwrap(), stream.clone_htod(&vh).unwrap());
+        let tcap = cap / TILE_ROWS;
+        let (mut ks, mut vs) = (stream.alloc_zeros::<u8>(tcap * nkv * SLOT_BYTES).unwrap(), stream.alloc_zeros::<u8>(tcap * nkv * SLOT_BYTES).unwrap());
+        let mut kept = stream.alloc_zeros::<u8>(tcap * nkv).unwrap();
+        let (kvd_i, zero) = (kvd as i32, 0i32);
+        for (slots, cache) in [(&mut ks, &kc), (&mut vs, &vc)] {
+            let mut l = stream.launch_builder(&pack);
+            l.arg(&mut *slots).arg(&mut kept).arg(cache).arg(&kvd_i).arg(&zero);
+            // SAFETY: the cache holds tcap tiles of kvd halves, slots and keep bytes tcap * nkv each.
+            unsafe { l.launch(LaunchConfig { grid_dim: (tcap as u32, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        }
+        assert!(stream.clone_dtoh(&kept).unwrap().iter().all(|&k| k == 0), "every tile of this cache packs");
+        let (nh_i, nkv_i, hd_i, scale) = (nh as i32, nkv as i32, hd as i32, 1.0f32 / (hd as f32).sqrt());
+        for n in [400usize, 1100] {
+            let tiles = n / TILE_ROWS;
+            let runs = super::att_runs(cap);
+            let pos = stream.clone_htod(&[n as i32 - 1]).unwrap();
+            let runs_i = runs as i32;
+            let cfg = LaunchConfig { grid_dim: (nkv as u32, runs as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let mut want = stream.alloc_zeros::<f32>(nh * runs * (hd + 2)).unwrap();
+            let mut l = stream.launch_builder(&plain);
+            l.arg(&mut want).arg(&dq).arg(&kc).arg(&vc).arg(&nh_i).arg(&nkv_i).arg(&hd_i).arg(&pos).arg(&scale).arg(&runs_i);
+            // SAFETY: caches of cap * kvd halves, the position below cap, part nh * runs runs of hd + 2.
+            unsafe { l.launch(cfg) }.unwrap();
+            // The packed tiles' f16 rows poisoned: a reader that takes them gives NaN.
+            let poisoned = |c: &[u16]| { let mut c = c.to_vec(); c[..tiles * TILE_ROWS * kvd].fill(0x7e00); stream.clone_htod(&c).unwrap() };
+            let (pk, pv) = (poisoned(&kh), poisoned(&vh));
+            let packedp = stream.clone_htod(&[tiles as i32]).unwrap();
+            let mut got = stream.alloc_zeros::<f32>(nh * runs * (hd + 2)).unwrap();
+            let mut l = stream.launch_builder(&packed);
+            l.arg(&mut got).arg(&dq).arg(&pk).arg(&pv).arg(&nh_i).arg(&nkv_i).arg(&hd_i).arg(&pos).arg(&scale).arg(&runs_i).arg(&ks).arg(&vs).arg(&packedp);
+            // SAFETY: as above; the slots hold every tile below tiles, packed.
+            unsafe { l.launch(cfg) }.unwrap();
+            let (want, got) = (stream.clone_dtoh(&want).unwrap(), stream.clone_dtoh(&got).unwrap());
+            let at = want.iter().zip(&got).position(|(w, g)| w.to_bits() != g.to_bits());
+            assert!(at.is_none(), "n {n}: partial {} is {} over the packed cache, {} over f16", at.unwrap(), got[at.unwrap()], want[at.unwrap()]);
+        }
+    }
+
+    #[test]
     fn a_prompt_embedded_on_the_card_has_the_bits_of_the_cpus_dequant() {
         use cudarc::driver::{LaunchConfig, PushKernelArg};
         let _card = super::card_shared();
@@ -12067,6 +12815,28 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         c.reopen(Some(1000));
         assert_eq!(c.budget, 80, "never past what the run asked");
         assert_eq!(ExpertCache { held: 60, budget: 60, ..Default::default() }.unheld_q4(), None, "no 4-bit gear");
+    }
+
+    #[test]
+    fn a_cache_packed_for_decode_lends_its_freed_bytes_to_the_experts_and_takes_them_back() {
+        // BS-14: asked 100, the cache lends 50 while decode reads it packed; three experts land on
+        // the loan. Before the next prompt maps the f16 back, the newest go until 100 is held again.
+        let mut c = ExpertCache { asked: 100, held: 90, ..Default::default() };
+        c.limit();
+        c.lend(50);
+        assert_eq!((c.budget, c.stats.asked_bytes), (150, 150), "the loan raises the budget");
+        c.on_loan = vec![((0, 1), 20), ((1, 2), 25), ((2, 3), 15)];
+        c.held = 150;
+        assert_eq!(c.reclaim_plan(), vec![(2, 3), (1, 2), (0, 1)], "from the newest until 100 is held");
+        c.held = 120;
+        c.on_loan.truncate(2);
+        assert_eq!(c.reclaim_plan(), vec![(1, 2)], "one is enough");
+        c.unlend();
+        assert_eq!((c.budget, c.lent, c.on_loan.len()), (100, 0, 0), "the budget is what was asked again");
+        let mut c = ExpertCache { q4_total: 120, ..Default::default() };
+        c.limit();
+        c.lend(50);
+        assert_eq!(c.budget, 120, "never past every 4-bit expert");
     }
 
     #[test]

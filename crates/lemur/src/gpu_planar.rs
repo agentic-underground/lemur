@@ -946,6 +946,9 @@ impl Gpu {
         if !shape || gears.rotate || n == 0 || self.layers.is_empty() {
             return Ok(None);
         }
+        // BS-14: the planes are written from the whole f16 cache, so what the prompt's end packed
+        // and freed is mapped and unpacked first.
+        self.ensure_f16(st, 0)?;
         let kern = Kern::load(self.stream.context(), self.fast_math, true)?;
         let (cap, nkv) = (st.cap, c.n_kv);
         let mut made = Made { positions: n, ..Default::default() };
@@ -965,9 +968,33 @@ impl Gpu {
                 made.hash = made.hash.rotate_left(7) ^ l.hash(&self.stream, n, cap, nkv)?;
             }
             // The layer's float cache goes as soon as its planes hold it: the card never holds both whole.
-            st.kc[li] = self.stream.alloc_zeros::<u16>(1).map_err(e("alloc KV cache"))?;
-            st.vc[li] = self.stream.alloc_zeros::<u16>(1).map_err(e("alloc KV cache"))?;
+            if st.regions.is_empty() {
+                st.kc[li] = self.stream.alloc_zeros::<u16>(1).map_err(e("alloc KV cache"))?;
+                st.vc[li] = self.stream.alloc_zeros::<u16>(1).map_err(e("alloc KV cache"))?;
+            } else {
+                // BS-14: a view of the layer's range is given back, never freed as a slice, and the
+                // range's memory unmapped; the view left in its place is given back when the state drops.
+                let nl = self.layers.len();
+                for (half, r) in [li, nl + li].into_iter().enumerate() {
+                    let fresh = st.regions[r].view::<u16>(1);
+                    let old = std::mem::replace(if half == 0 { &mut st.kc[li] } else { &mut st.vc[li] }, fresh);
+                    crate::kv_region::KvRegion::forget(old);
+                    for s in 0..st.regions[r].segments() {
+                        st.regions[r].unmap(s)?;
+                    }
+                }
+            }
             layers.push(l);
+        }
+        // Decode stores into and reads the planes from here: the slots are not read again.
+        if !st.kv_slots.is_empty() {
+            for v in st.slot_views.drain(..) {
+                crate::kv_region::KvRegion::forget(v);
+            }
+            st.kv_slots.clear();
+            st.kept = None;
+            st.packed_tiles = 0;
+            st.slots_live = false;
         }
         // A graph captured while the prompt was read launches the float cache's kernels.
         st.graph = None;

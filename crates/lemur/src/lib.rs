@@ -11,6 +11,8 @@ pub mod clip;
 pub mod head_sketch;
 pub mod kernel_cache;
 pub mod kv_file;
+pub mod kv_pack;
+pub mod kv_region;
 pub mod layer_drop;
 pub mod lda;
 pub mod planar;

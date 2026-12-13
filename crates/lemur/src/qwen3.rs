@@ -4539,6 +4539,212 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn decode_packs_each_tile_it_fills_and_decodes_to_the_same_bits() {
+        let _card = crate::gpu::card_alone();
+        // BS-14: a prompt one segment and 104 positions long leaves tile 65 open at 40 rows; 100
+        // decoded tokens fill it and tile 66, which decode packs as each fills: two more tiles of
+        // every layer's K and V. The tokens and the last logits are the f16 cache's bits.
+        let mut rnd = xorshift(0x0b51_4000_0000_0f11);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        net.cfg.ctx_max = cap;
+        let mut runs = Vec::new();
+        for pack in [false, true] {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
+            gpu.set_kv_pack(pack);
+            gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            gpu.begin_kv(cap, true).unwrap();
+            let mut s = net.session(cap, KvType::F16);
+            let mut history = prompt.clone();
+            gpu.prompt_begins(prompt.len());
+            let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+            gpu.prompt_done(prompt.len());
+            let at_prompt = gpu.kv_pack_stats();
+            let mut tokens = Vec::new();
+            net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |t| {
+                tokens.push(t);
+                tokens.len() < 100
+            })
+            .unwrap();
+            let after = gpu.kv_pack_stats();
+            if pack {
+                let per_tile = 2 * net.cfg.n_layer as u64 * net.cfg.n_kv as u64;
+                assert_eq!(after.packed + after.kept_f16, at_prompt.packed + at_prompt.kept_f16 + 2 * per_tile, "decode filled two tiles and packed {:?} -> {:?}", at_prompt, after);
+            }
+            let logits = gpu.on_card(0).unwrap().0.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            runs.push((tokens, logits, s.pos));
+        }
+        assert_eq!(runs[1].2, runs[0].2, "the runs ended at different positions");
+        assert_eq!(runs[1].0, runs[0].0, "the packed cache decoded other tokens");
+        assert!(runs[1].1 == runs[0].1, "the last logits are not the f16 cache's bits");
+    }
+
+    #[test]
+    fn a_cache_saved_while_decode_reads_it_packed_is_the_f16_it_was_packed_from() {
+        let _card = crate::gpu::card_alone();
+        // BS-14 and WB02: a prompt one segment and 104 positions long packs and frees its first
+        // segment; ten decoded tokens later every layer is read for a save. The bytes are the
+        // same as those of the same run with the cache left f16.
+        let mut rnd = xorshift(0x0b51_4000_0000_0a02);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        net.cfg.ctx_max = cap;
+        let mut saves = Vec::new();
+        for pack in [false, true] {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
+            gpu.set_kv_pack(pack);
+            gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            gpu.begin_kv(cap, true).unwrap();
+            let mut s = net.session(cap, KvType::F16);
+            let mut history = prompt.clone();
+            gpu.prompt_begins(prompt.len());
+            let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+            gpu.prompt_done(prompt.len());
+            let mut n = 0;
+            net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |_| {
+                n += 1;
+                n <= 10
+            })
+            .unwrap();
+            if pack {
+                assert!(gpu.kv_pack_stats().freed_bytes > 0, "nothing was freed: {:?}", gpu.kv_pack_stats());
+            }
+            saves.push((0..net.cfg.n_layer).map(|li| gpu.kv_layer_bytes(li, s.pos).unwrap()).collect::<Vec<_>>());
+        }
+        for (li, (f16, packed)) in saves[0].iter().zip(&saves[1]).enumerate() {
+            assert!(f16 == packed, "layer {li}: the save read through the packed cache differs from the f16 one");
+        }
+    }
+
+    #[test]
+    fn a_cache_packed_for_decode_is_rewritten_planar_with_the_bits_of_the_f16_one() {
+        let _card = crate::gpu::card_alone();
+        // BS-14 and WB04: a prompt one segment and 104 positions long packs and frees its first
+        // segment at its end; the planar cache is then written from it, as `lemur run
+        // --warp-planar-from` does, and ten tokens decode from the planes. The planes' bytes and
+        // the tokens are those of the same run with the cache left f16.
+        let mut rnd = xorshift(0x0b51_4000_0000_0b04);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        net.cfg.ctx_max = cap;
+        let mut runs = Vec::new();
+        for pack in [false, true] {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
+            gpu.set_kv_pack(pack);
+            gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            gpu.begin_kv(cap, true).unwrap();
+            let mut s = net.session(cap, KvType::F16);
+            let mut history = prompt.clone();
+            gpu.prompt_begins(prompt.len());
+            let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+            gpu.prompt_done(prompt.len());
+            if pack {
+                assert!(gpu.kv_pack_stats().freed_bytes > 0, "nothing was freed: {:?}", gpu.kv_pack_stats());
+            }
+            let made = gpu.make_planar(prompt.len(), crate::planar::Gears::default(), true).unwrap().expect("a planar cache");
+            let mut tokens = Vec::new();
+            net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |t| {
+                tokens.push(t);
+                tokens.len() < 10
+            })
+            .unwrap();
+            runs.push((made.hash, made.layers, tokens));
+        }
+        assert_eq!(runs[1].1, runs[0].1, "a different number of planar layers");
+        assert_eq!(runs[1].0, runs[0].0, "the planes written from the packed cache differ from the f16 one's");
+        assert_eq!(runs[1].2, runs[0].2, "decode from the planes made other tokens");
+    }
+
+    #[test]
+    fn a_cache_packed_for_decode_reads_two_prompts_and_their_decodes_to_the_same_bits() {
+        let _card = crate::gpu::card_alone();
+        // BS-14: an f16 cache packed for decode against the same cache left f16. Memory is given back
+        // a segment at a time (the card's granularity: 4,096 positions of this model's 256 halves at
+        // 2 MiB), so prompt one runs 104 positions past the first segment: its end packs that
+        // segment whole and frees it, and leaves its last tile open, which its 60 decoded tokens
+        // fill. Prompt two (100 tokens) starts with packed tiles behind it, which prompt_begins
+        // unpacks; its 60 decoded tokens fill another tile. The tokens, every step's last logits,
+        // and prompt two's keys and values on the card are the same bits.
+        let mut rnd = xorshift(0x0b51_4000_0000_0014);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let first: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let second: Vec<u32> = (0..100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        // The tiny model's native context (2,048) is shorter than one segment.
+        net.cfg.ctx_max = cap;
+        let mut runs = Vec::new();
+        for pack in [false, true] {
+            let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.set_kv_pack(pack);
+            gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            gpu.begin_kv(cap, true).unwrap();
+            let mut s = net.session(cap, KvType::F16);
+            let mut history = Vec::new();
+            let (mut tokens, mut logits) = (Vec::new(), Vec::new());
+            let mut after_first = None;
+            let mut kv = None;
+            for (prompt, decode) in [(&first, 60), (&second, 60)] {
+                gpu.prompt_begins(prompt.len());
+                let next = net.prefill_gpu(&file, &gpu, &mut s, prompt, 64).unwrap();
+                history.extend_from_slice(prompt);
+                if prompt.len() == second.len() {
+                    // Every tile of prompt two's cache is f16 again here, the unpacked ones included.
+                    kv = Some(gpu.on_card(s.pos).unwrap());
+                }
+                gpu.prompt_done(prompt.len());
+                let mut n = 0;
+                net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |t| {
+                    tokens.push(t);
+                    n += 1;
+                    n <= decode
+                })
+                .unwrap();
+                logits.push(gpu.on_card(0).unwrap().0.iter().map(|x| x.to_bits()).collect::<Vec<u32>>());
+                after_first.get_or_insert(gpu.kv_pack_stats());
+            }
+            let (st1, st) = (after_first.unwrap(), gpu.kv_pack_stats());
+            println!("kv_pack {pack}: after prompt one and its decode {st1:?}; at the end {st:?}");
+            if pack {
+                assert!(st1.packed > 0 && st1.freed_bytes > 0, "prompt one's decode read no packed tile: {st1:?}");
+                assert!(st.unpacked > 0, "prompt two began with no packed tile unpacked: {st:?}");
+                assert!(st.packed > st1.packed, "prompt two's decode packed no tile: {st:?}");
+            } else {
+                assert_eq!(st, crate::gpu::KvPackStats::default(), "an f16 cache left f16 packed something");
+            }
+            let (_, k, v) = kv.unwrap();
+            let bits = |m: &[Vec<f32>]| m.iter().map(|l| l.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()).collect::<Vec<_>>();
+            runs.push((tokens, logits, bits(&k), bits(&v), s.pos));
+        }
+        let (a, b) = (&runs[0], &runs[1]);
+        assert_eq!(b.4, a.4, "the runs ended at different positions");
+        assert_eq!(b.0, a.0, "the packed cache decoded other tokens");
+        assert!(b.1 == a.1, "the packed cache's last logits are not the f16 cache's bits");
+        assert!(b.2 == a.2 && b.3 == a.3, "prompt two's keys or values on the card are not the f16 cache's bits");
+    }
+
+    #[test]
     fn a_speculated_strict_decode_leaves_the_bits_of_one_token_at_a_time() {
         let _card = crate::gpu::card_alone();
         // G21 STRICT: a verify of k rows (below GEMM_MIN) is k one-row steps to the bit, with the
