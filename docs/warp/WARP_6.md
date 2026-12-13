@@ -58,6 +58,8 @@ The rail's placement: --vram 48 --vram-experts 8 --experts-file none on TUNE's m
 
 It replaces an earlier verdict, at build `0afac1b`: `AGREE 96.94% (teacher-forced) · PPL +0.543% ± 0.389% SE over 17841 tokens, judged at 1.645 SE: +1.183% (bar +6.00%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 3 of 65 · FAIL (failed: degenerate) · excused first-token near-tie: n07 (0.03 nats) · excused first-token near-tie: n08 (0.44 nats) · excused first-token near-tie: n09 (0.12 nats) · excused first-token near-tie: n10 (0.14 nats)`
 
+Why it fails is under investigation: 2 rails with some of its gears held off have not yet reported.
+
 ## What it switches on
 
 lemur's banner, verbatim:
@@ -70,6 +72,12 @@ lemur's banner, verbatim:
 On the 30B the prompt's attention stays in half precision; lemur's 8-bit attention runs only where it was measured to win, which so far is the 0.6B, or when asked with --warp-int8-attn.
 
 lemur's banner from build 17a398e names only the gears that run; these examples were captured at ea8b244.
+
+## On this model
+
+On the 30B at level 6 the prompt attends in f16 on the card's tensor cores: no int8 attention scores and no integer exp2 softmax (level 6's W-L6a gear is not in force for this model). int8 prompt attention engages only where INT8_PROMPT_WINS lists the card, model and level, and it lists level 3 for 16 query / 8 KV heads only (the 30B has 32/4); decode never asks for int8 attention. Measured at build `4bc2834`, with switches used only for measurement.
+
+On the pages' example placement (--vram 48 --vram-experts 8) the 30B at level 6 runs its experts in 4 bits on the card until the 8 GiB budget is full, then runs the rest on the CPU as Q8_0: a mixed placement. Decode experts on the CPU: colours 0, race prompt_of(30) 4001, n04 12581. Measured at build `4bc2834`, with switches used only for measurement.
 
 ## Over these examples
 
