@@ -51,20 +51,24 @@ fn timing_line(first: std::time::Duration, decode: &str) -> String {
 /// layer on the CPU, whether the prompt takes G10's int8 rows and int8 attention scores.
 #[derive(Debug, Clone, Copy)]
 enum WarpAt {
-    Card { int8_attn_from: Option<usize> },
+    /// `stored_from`: from how many tokens the prompt reads stored int8 keys (`lemur::Model::warp_stored_keys_from`).
+    /// `sparse_from`: from how many tokens it reads far blocks a page at a time (`lemur::Model::warp_sparse_prompt_from`).
+    Card { int8_attn_from: Option<usize>, stored_from: Option<usize>, sparse_from: Option<usize> },
     Cpu { rows: bool, int8_scores: bool },
 }
 
 /// The run's line saying warp took at `level`, naming only the gears that run where it took.
 fn warp_on_line(level: u8, at: WarpAt) -> String {
     let gears = match at {
-        WarpAt::Card { int8_attn_from } => {
+        WarpAt::Card { int8_attn_from, stored_from, sparse_from } => {
             let attn = match int8_attn_from {
                 None => String::new(),
                 Some(0) => ", and every prompt attends in int8 over an f16 cache".into(),
                 Some(n) => format!(", and a prompt of {n} tokens or more attends in int8 over an f16 cache"),
             };
-            format!("on the card, the prompt multiplies int8 per row and per token{attn}, and prompt and decode take the card's fast exp, reciprocal root and divide in the norms, swiglu and attention")
+            let stored = stored_from.map_or(String::new(), |n| format!(", and a prompt of {n} tokens or more scores in int8 from keys stored once with its P·V in f16 at every level (WB10)"));
+            let sparse = sparse_from.map_or(String::new(), |n| format!(", and from level 6 a prompt of {n} tokens or more reads far blocks a page of 16 at a time where a sample of its rows puts little mass (WB11)"));
+            format!("on the card, the prompt multiplies int8 per row and per token{attn}{stored}{sparse}, and prompt and decode take the card's fast exp, reciprocal root and divide in the norms, swiglu and attention")
         }
         WarpAt::Cpu { rows, int8_scores } => {
             let rows = if rows { ", int8 rows" } else { "" };
@@ -118,6 +122,21 @@ fn planar_ran_lines(m: &lemur::planar::Made, audit: bool) -> Vec<String> {
 /// Says what the long-document gears did to the prompt just read, if any ran.
 fn planar_report(model: &lemur::Model) {
     let audit = std::env::var_os("LEMUR_WARP_AUDIT").is_some();
+    if let Some(no) = model.stored_keys_refused() {
+        eprintln!("{}", no.line());
+    }
+    if let Some(k) = model.stored_keys_ran() {
+        eprintln!("{}", k.line());
+        if let Some(line) = k.sparse_line() {
+            eprintln!("{line}");
+        }
+        if audit {
+            eprintln!("{}", k.audit_line());
+            if let Some(line) = k.sparse_audit_line() {
+                eprintln!("{line}");
+            }
+        }
+    }
     if let Some(m) = model.planar_ran() {
         for line in planar_ran_lines(&m, audit) {
             eprintln!("{line}");
@@ -554,6 +573,11 @@ struct RunArgs {
     /// Default 32768. A shorter prompt, and any run without --warp-speed, is unchanged.
     #[arg(long = "warp-planar-from", value_name = "TOKENS")]
     warp_planar_from: Option<usize>,
+    /// From --warp-speed=3 on a card: the most card memory, in MiB, a long prompt's stored int8
+    /// keys may take while it is read. Default: whatever the card has free. A prompt whose keys
+    /// need more is read without them, and the run says so.
+    #[arg(long = "warp-stored-keys-mib", value_name = "MIB")]
+    warp_stored_keys_mib: Option<u64>,
     /// The attention cache in f16 — the default now; accepted so older command lines still run.
     #[arg(long, hide = true)]
     kv_f16: bool,
@@ -1533,16 +1557,18 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                 if warp_int8_attn(a, |k| std::env::var(k).ok()) {
                     model.set_warp_int8_attn(true);
                 }
+                // Set before the line is written, so it names the length the stored keys engage at.
+                if let Some(n) = a.warp_planar_from {
+                    model.set_warp_planar_from(n);
+                }
+                model.set_warp_stored_keys_cap(a.warp_stored_keys_mib);
                 let at = if model.warp_on_card() {
-                    WarpAt::Card { int8_attn_from: model.warp_int8_attn_from() }
+                    WarpAt::Card { int8_attn_from: model.warp_int8_attn_from(), stored_from: model.warp_stored_keys_from(), sparse_from: model.warp_sparse_prompt_from() }
                 } else {
                     let (rows, int8_scores) = model.warp_cpu_int8();
                     WarpAt::Cpu { rows, int8_scores }
                 };
                 eprintln!("{}", warp_on_line(level, at));
-                if let Some(n) = a.warp_planar_from {
-                    model.set_warp_planar_from(n);
-                }
                 if let Some(from) = model.warp_planar_from() {
                     eprintln!("{}", planar_from_line(from));
                 }
@@ -1901,13 +1927,20 @@ mod tests {
     #[test]
     fn the_warp_banner_names_int8_attention_only_where_the_prompt_attends_in_int8() {
         // The 30B on a 3090: INT8_PROMPT_WINS names no row for its shape, so no prompt attends in int8.
-        let moe = warp_on_line(3, WarpAt::Card { int8_attn_from: None });
+        let moe = warp_on_line(3, WarpAt::Card { int8_attn_from: None, stored_from: None, sparse_from: None });
         assert!(moe.starts_with("lemur: --warp-speed is on, level 3: "), "scripts read the level here: {moe}");
         assert!(!moe.contains("attention scores") && !moe.contains("attends in int8"), "the 30B's banner names no int8 attention: {moe}");
         assert!(!moe.contains("on the CPU"), "a card run names no CPU gear: {moe}");
-        let small = warp_on_line(3, WarpAt::Card { int8_attn_from: Some(4096) });
+        let small = warp_on_line(3, WarpAt::Card { int8_attn_from: Some(4096), stored_from: None, sparse_from: None });
         assert!(small.contains("a prompt of 4096 tokens or more attends in int8 over an f16 cache"), "{small}");
-        let asked = warp_on_line(3, WarpAt::Card { int8_attn_from: Some(0) });
+        let asked = warp_on_line(3, WarpAt::Card { int8_attn_from: Some(0), stored_from: None, sparse_from: None });
+        assert!(!asked.contains("stored"), "no stored keys, none named: {asked}");
+        // Levels 9 and 10 past the planar length: int8 scores from stored keys with f16 P·V is what runs.
+        let long = warp_on_line(9, WarpAt::Card { int8_attn_from: Some(3072), stored_from: Some(32768), sparse_from: Some(32768) });
+        assert!(long.contains("(WB10), and from level 6 a prompt of 32768 tokens or more reads far blocks a page of 16 at a time where a sample of its rows puts little mass (WB11), and prompt and decode"), "{long}");
+        let three = warp_on_line(3, WarpAt::Card { int8_attn_from: None, stored_from: Some(32768), sparse_from: None });
+        assert!(three.contains("(WB10)") && !three.contains("WB11") && !three.contains("far blocks"), "below level 6 no far block is named: {three}");
+        assert!(long.contains("a prompt of 32768 tokens or more scores in int8 from keys stored once with its P·V in f16 at every level (WB10)"), "{long}");
         assert!(asked.contains("every prompt attends in int8 over an f16 cache"), "{asked}");
         let cpu = warp_on_line(3, WarpAt::Cpu { rows: false, int8_scores: false });
         assert!(!cpu.contains("int8") && !cpu.contains("card"), "a CPU run with neither int8 gear names none: {cpu}");

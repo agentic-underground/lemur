@@ -13,14 +13,23 @@ const MODEL_FILE: &str = "Qwen3-0.6B-Q8_0.gguf";
 const DAYS: usize = 6;
 
 fn document() -> String {
-    let days: String = (1..=DAYS).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect();
+    document_of(DAYS)
+}
+
+fn document_of(days: usize) -> String {
+    let days: String = (1..=days).map(|i| format!("On day {i} the lemur read page {i} of the manual and wrote down what it learned. ")).collect();
     format!("{days}Remember this: the secret code word is quartz. \nQuestion: What is the secret code word? Reply with the code word only.\nAnswer:")
 }
 
 /// One `lemur run` of the document: (stdout, stderr).
 fn run(vram: &str, extra: &[&str], audit: bool) -> (String, String) {
+    run_on(&document(), vram, extra, audit)
+}
+
+/// One `lemur run` of `prompt`: (stdout, stderr).
+fn run_on(prompt: &str, vram: &str, extra: &[&str], audit: bool) -> (String, String) {
     let mut cmd = Command::new(lemur_bin());
-    cmd.args(["run", "--model", "qwen3-0.6b", "--raw", "--vram", vram, "--max-tokens", "6", "--prompt", &document()]).args(extra);
+    cmd.args(["run", "--model", "qwen3-0.6b", "--raw", "--vram", vram, "--max-tokens", "6", "--prompt", prompt]).args(extra);
     if audit {
         cmd.env("LEMUR_WARP_AUDIT", "1");
     }
@@ -131,6 +140,33 @@ fn a_person_reads_a_document_at_warp_3_on_the_card_and_decodes_from_the_planar_c
         return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
     }
     the_story("28");
+    // WB10: past the length at level 3 and up, the prompt's int8 scores read keys rounded once a
+    // segment, the run says so, and nothing it attended to came out inf or NaN. Below, no such run.
+    let stored = |err: &str| err.lines().find(|l| l.contains("stored int8 keys ran")).map(str::to_string);
+    let (text, err) = run("28", &["--warp-speed=3", "--warp-planar-from", "64"], true);
+    let audits: Vec<String> = err.lines().filter(|l| l.contains("warp audit:")).map(str::to_owned).collect();
+    let line = stored(&err).expect("--vram 28: level 3 past the length names its stored keys");
+    assert!(line.contains("of 28 layers") && line.contains("(segments: 1)"), "{line}");
+    assert!(text.contains("quartz"), "--vram 28: stored keys lost the code word: {text:?}");
+    assert!(field(&audits, "wb10", "checked") > 0.0, "{audits:?}");
+    assert_eq!(field(&audits, "wb10", "nonfinite"), 0.0, "{audits:?}");
+    for quiet in [&["--warp-planar-from", "64"][..], &["--warp-speed=2", "--warp-planar-from", "64"], &["--warp-speed=3"]] {
+        let (_, err) = run("28", quiet, true);
+        assert!(stored(&err).is_none(), "--vram 28 {quiet:?}: stored keys ran: {err}");
+    }
+    println!("{line}");
+    // Level 9 past the length runs the same gear, and its banner and line say f16 P·V.
+    let (_, err) = run("28", &["--warp-speed=9", "--warp-planar-from", "64"], true);
+    let (banner, line) = (err.lines().find(|l| l.contains("--warp-speed is on, level 9")).expect("the banner"), stored(&err).expect("level 9 names its stored keys"));
+    assert!(banner.contains("a prompt of 64 tokens or more scores in int8 from keys stored once with its P·V in f16"), "{banner}");
+    assert!(line.contains("int8 scores") && line.ends_with("its P·V in f16"), "{line}");
+    assert!(err.contains("gear=wb10") && err.contains("scores=int8 pv=f16"), "{err}");
+    // Keys that are not given their room: the run says so with the numbers, and names no gear that did not run.
+    let (text, err) = run("28", &["--warp-speed=3", "--warp-planar-from", "64", "--warp-stored-keys-mib", "0"], true);
+    let no = err.lines().find(|l| l.contains("stored int8 keys: not run")).unwrap_or_else(|| panic!("no line for keys that did not run:\n{err}"));
+    assert!(no.contains("needs 5 MiB, 0 MiB free for them"), "{no}");
+    assert!(stored(&err).is_none() && !err.contains("gear=wb10"), "a gear that did not run is named: {err}");
+    assert!(text.contains("quartz"), "--vram 28: without its stored keys the run lost the code word: {text:?}");
     near_far("28", "28 layers (28 on the card) at level 4");
     // Level 6 on the card: far pages as one term each (WB07).
     let (line, audits, text) = read_at("28", 6);
@@ -138,5 +174,37 @@ fn a_person_reads_a_document_at_warp_3_on_the_card_and_decodes_from_the_planar_c
     assert!(line.contains("28 layers (28 on the card) at level 6") && line.contains("near/far (WB06), far pages as one term (WB07)"), "{line}");
     assert!(text.contains("quartz"), "--vram 28: level 6 lost the code word: {text:?}");
     assert!(field(&audits, "wb07", "samples") > 0.0 && field(&audits, "wb07", "far_err_median") <= 0.02, "{audits:?}");
+    println!("{line}");
+}
+
+/// WB11: a document long enough that its later chunks have blocks far behind them. From level 6
+/// the card reads those a page at a time where the chunk's own rows put little mass, the run says
+/// what share it read key by key, and its audit counts the rows it held against the read of every
+/// key. Below level 6 every key is read.
+#[test]
+fn a_person_reading_a_long_document_from_warp_6_has_far_blocks_read_a_page_at_a_time() {
+    let _file = story::model_lock(MODEL_FILE);
+    if let Err(skip) = model(MODEL_FILE) {
+        return println!("{skip}");
+    }
+    if Command::new("nvidia-smi").arg("-L").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi on this machine");
+    }
+    let doc = document_of(140);
+    let sparse = |err: &str| err.lines().find(|l| l.contains("block-sparse prompt ran (WB11)")).map(str::to_string);
+    let at = |level: u8| run_on(&doc, "28", &[&format!("--warp-speed={level}"), "--warp-planar-from", "64", "--prompt-chunk", "512"], true);
+    let (text, err) = at(6);
+    let line = sparse(&err).unwrap_or_else(|| panic!("level 6 names no block-sparse prompt:\n{err}"));
+    let banner = |err: &str| err.lines().find(|l| l.contains("--warp-speed is on, level")).expect("the banner").to_string();
+    assert!(banner(&err).contains("from level 6 a prompt of 64 tokens or more reads far blocks a page of 16 at a time"), "{}", banner(&err));
+    let audits: Vec<String> = err.lines().filter(|l| l.contains("warp audit:")).map(str::to_owned).collect();
+    let (blocks, dense) = (field(&audits, "wb11", "blocks"), field(&audits, "wb11", "dense"));
+    assert!(dense > 0.0 && dense < blocks, "some blocks and not all are read key by key: {audits:?}");
+    assert!(field(&audits, "wb11", "audited") > 0.0 && field(&audits, "wb11", "out_err_bar") == 0.02, "the audit names its rows and its output bar: {audits:?}");
+    assert_eq!(field(&audits, "wb10", "nonfinite"), 0.0, "{audits:?}");
+    assert!(text.contains("quartz"), "level 6 lost the code word: {text:?}");
+    let (text3, err3) = at(3);
+    assert!(sparse(&err3).is_none() && !banner(&err3).contains("WB11"), "level 3 reads every key: {err3}");
+    assert!(text3.contains("quartz"), "level 3 lost the code word: {text3:?}");
     println!("{line}");
 }

@@ -41,6 +41,86 @@ impl Audit {
     }
 }
 
+/// Positions that share one key centre in a long prompt's stored int8 keys.
+pub const KEY_SEGMENT: usize = 4096;
+
+/// The centre a segment's keys are rounded about: the mean of `keys`, positions of `kvd` values
+/// each. The one definition of where a segment's centre comes from; the card computes the same mean.
+pub fn segment_centre(keys: &[f32], kvd: usize) -> Vec<f32> {
+    let n = (keys.len() / kvd).max(1) as f64;
+    let mut sum = vec![0f64; kvd];
+    for row in keys.chunks_exact(kvd) {
+        sum.iter_mut().zip(row).for_each(|(s, k)| *s += *k as f64);
+    }
+    sum.iter().map(|s| (s / n) as f32).collect()
+}
+
+/// What WB10 did for a prompt: int8 scores read from keys rounded once a segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StoredKeys {
+    pub layers: usize,
+    pub chunks: u64,
+    pub positions: usize,
+    pub segments: usize,
+    /// Chunk-layers whose attention output was checked, and the values there that were not finite.
+    pub audited: u64,
+    pub nonfinite: u64,
+    /// WB11: the blocks the prompt's rows reached a (group of rows, KV head, layer), and those read
+    /// key by key; none where no chunk read a far block a page at a time.
+    pub blocks: u64,
+    pub dense: u64,
+    /// Rows audited against the read of every key, and those further from it than
+    /// `planar_read::OUT_ERR` of its largest value.
+    pub sparse_audited: u64,
+    pub sparse_over: u64,
+}
+
+impl StoredKeys {
+    /// WB11's line, where it ran.
+    pub fn sparse_line(&self) -> Option<String> {
+        (self.blocks > 0).then(|| {
+            format!(
+                "lemur: --warp-speed: block-sparse prompt ran (WB11): {:.1}% of blocks of {BLOCK} keys read key by key, a page of {PAGE} as one key in the rest",
+                100.0 * self.dense as f64 / self.blocks as f64
+            )
+        })
+    }
+
+    pub fn sparse_audit_line(&self) -> Option<String> {
+        (self.blocks > 0).then(|| format!("lemur: warp audit: gear=wb11 blocks={} dense={} audited={} out_err_bar={:e} out_err_over={}", self.blocks, self.dense, self.sparse_audited, crate::planar_read::OUT_ERR, self.sparse_over))
+    }
+
+    pub fn line(&self) -> String {
+        format!(
+            "lemur: --warp-speed: stored int8 keys ran (WB10): the prompt's int8 scores read {} positions of {} layers from keys rounded once a segment of {KEY_SEGMENT} (segments: {}), its P·V in f16",
+            self.positions, self.layers, self.segments
+        )
+    }
+
+    pub fn audit_line(&self) -> String {
+        format!("lemur: warp audit: gear=wb10 segments={} chunks={} checked={} nonfinite={} scores=int8 pv=f16", self.segments, self.chunks, self.audited, self.nonfinite)
+    }
+}
+
+/// What WB10 says where a prompt it would have read did not get its keys' room: the bytes they
+/// need, and the bytes the card had free for them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoredRefused {
+    pub need: u64,
+    pub free: u64,
+}
+
+impl StoredRefused {
+    pub fn line(&self) -> String {
+        let mib = |b: u64| b.div_ceil(1 << 20);
+        format!(
+            "lemur: --warp-speed: stored int8 keys: not run — needs {} MiB, {} MiB free for them; the prompt attends as it does below the planar length",
+            mib(self.need),
+            self.free >> 20
+        )
+    }
+}
+
 /// A query head as the int8 tensor cores take it: codes, and the scale that makes them the query.
 pub fn query_q8(q: &[f32]) -> (Vec<i8>, f32) {
     let peak = q.iter().fold(0.0f32, |m, x| m.max(x.abs()));
@@ -112,6 +192,25 @@ pub fn gamma(level: u8, layer: usize) -> Option<f32> {
     (layer >= 2).then_some(g)
 }
 
+/// The blocks of `blocks` read key by key, given the mass `est` gives each: the first, those from
+/// `band` on, and the far blocks of the most mass until `gamma` of the estimate is held. The one
+/// selection, for the reference's rows and the card's.
+pub fn dense_blocks(est: &[f32], blocks: usize, band: usize, gamma: f32) -> Vec<bool> {
+    let total: f32 = est.iter().sum();
+    let mut dense: Vec<bool> = (0..blocks).map(|b| b == 0 || b >= band).collect();
+    let mut held: f32 = (0..blocks).filter(|&b| dense[b]).map(|b| est[b]).sum();
+    let mut far: Vec<usize> = (0..blocks).filter(|&b| !dense[b]).collect();
+    far.sort_by(|&a, &b| est[b].total_cmp(&est[a]).then(a.cmp(&b)));
+    for b in far {
+        if held >= gamma * total {
+            break;
+        }
+        dense[b] = true;
+        held += est[b];
+    }
+    dense
+}
+
 /// WB11's figures over the rows read.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sparse {
@@ -152,19 +251,7 @@ impl Planes {
             crate::planar::weights(&mut p);
             p.iter().enumerate().for_each(|(t, w)| est[t / BLOCK] += w);
         }
-        let total: f32 = est.iter().sum();
-        let mut dense: Vec<bool> = (0..blocks).map(|b| b == 0 || (b + 1) * BLOCK > n.saturating_sub(BAND)).collect();
-        let mut held: f32 = (0..blocks).filter(|&b| dense[b]).map(|b| est[b]).sum();
-        let mut far: Vec<usize> = (0..blocks).filter(|&b| !dense[b]).collect();
-        far.sort_by(|&a, &b| est[b].total_cmp(&est[a]).then(a.cmp(&b)));
-        for b in far {
-            if held >= gamma * total {
-                break;
-            }
-            dense[b] = true;
-            held += est[b];
-        }
-        dense
+        dense_blocks(&est, blocks, n.saturating_sub(BAND) / BLOCK, gamma)
     }
 
     /// One prompt row as `prefill_row` reads it, but key by key only in the blocks `dense` marks
@@ -265,6 +352,15 @@ mod tests {
         assert_eq!((audit.rows, audit.p_off, audit.nonfinite), (1, 1, 0), "{audit:?}");
         assert!(audit.p_err_max > 1e-3 && audit.p_err_max < 0.2, "{audit:?}");
         println!("a flat row of {n} keys: accumulated P is {:.4} from 1", audit.p_err_max);
+    }
+
+    #[test]
+    fn the_stored_keys_lines_say_what_ran_and_what_did_not() {
+        let k = StoredKeys { layers: 28, chunks: 3, positions: 40_000, segments: 10, audited: 84, nonfinite: 0, ..Default::default() };
+        assert!(k.line().contains("int8 scores") && k.line().ends_with("(segments: 10), its P·V in f16"), "{}", k.line());
+        assert!(k.audit_line().ends_with("nonfinite=0 scores=int8 pv=f16"), "{}", k.audit_line());
+        let no = StoredRefused { need: (3 << 30) + 1, free: 700 << 20 };
+        assert_eq!(no.line(), "lemur: --warp-speed: stored int8 keys: not run — needs 3073 MiB, 700 MiB free for them; the prompt attends as it does below the planar length");
     }
 
     #[test]

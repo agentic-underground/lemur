@@ -102,6 +102,10 @@ pub struct Model {
     planar_gears: planar::Gears,
     /// What the last prompt's cache became when it went planar (`planar_ran`).
     planar_made: std::sync::Mutex<Option<planar::Made>>,
+    /// What the last prompt's int8 scores read from keys rounded once a segment (`stored_keys_ran`).
+    stored_keys: std::sync::Mutex<Option<planar_prefill::StoredKeys>>,
+    /// Where the last prompt did not get WB10's keys' room (`stored_keys_refused`).
+    stored_refused: std::sync::Mutex<Option<planar_prefill::StoredRefused>>,
     /// What the last run's decode reads over the planar cache did (`planar_read_ran`).
     planar_read: std::sync::Mutex<Option<planar_read::Ran>>,
     /// Where a prompt's cache is saved to and loaded from (`set_kv_file`, WB02).
@@ -410,6 +414,8 @@ impl Model {
             planar_from: PLANAR_FROM,
             planar_gears: planar::Gears::default(),
             planar_made: std::sync::Mutex::new(None),
+            stored_keys: std::sync::Mutex::new(None),
+            stored_refused: std::sync::Mutex::new(None),
             planar_read: std::sync::Mutex::new(None),
             kv_file: KvFile::default(),
         })
@@ -803,6 +809,33 @@ impl Model {
         self.cpu_prompt_at_three() && !qwen3::cpu_int8_attn()
     }
 
+    /// From how many tokens a warp prompt on the card scores in int8 from keys stored once, with its
+    /// P·V in f16 at every level (WB10): the planar length, where the card and model take the gear.
+    pub fn warp_stored_keys_from(&self) -> Option<usize> {
+        let here = self.gpu.as_ref().is_some_and(|g| g.stored_keys_here(self.kv == qwen3::KvType::F16));
+        self.warp_planar_from().filter(|_| here)
+    }
+
+    /// From how many tokens a warp prompt on the card reads far blocks a page at a time (WB11): the
+    /// planar length, at the levels and on the cards that take the gear.
+    pub fn warp_sparse_prompt_from(&self) -> Option<usize> {
+        let here = self.gpu.as_ref().is_some_and(|g| g.sparse_prompt_here(self.kv == qwen3::KvType::F16));
+        self.warp_planar_from().filter(|_| here)
+    }
+
+    /// The most card memory, in MiB, WB10's stored keys may take; None for whatever the card has
+    /// free. A prompt whose keys need more is read without them, and the run says so.
+    pub fn set_warp_stored_keys_cap(&mut self, mib: Option<u64>) {
+        if let Some(g) = &self.gpu {
+            g.set_stored_keys_cap(mib);
+        }
+    }
+
+    /// Where the last prompt would have been read from stored int8 keys and did not get their room.
+    pub fn stored_keys_refused(&self) -> Option<planar_prefill::StoredRefused> {
+        *self.stored_refused.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// From how many tokens a warp prompt on the card attends in int8 (`gpu::Gpu::int8_attn_from`);
     /// None with no card, or where no prompt does.
     pub fn warp_int8_attn_from(&self) -> Option<usize> {
@@ -830,6 +863,12 @@ impl Model {
     /// What the last prompt's cache became, where it went planar.
     pub fn planar_ran(&self) -> Option<planar::Made> {
         *self.planar_made.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// What the last prompt's attention read from stored int8 keys, where warp level 3 or more read
+    /// a long prompt on the card (WB10).
+    pub fn stored_keys_ran(&self) -> Option<planar_prefill::StoredKeys> {
+        *self.stored_keys.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// What the last run's decode reads did, where warp level 4 or more read a planar cache's CPU
@@ -1312,6 +1351,7 @@ impl Model {
         threads::use_team(self.gpu.is_none());
         if let Some(g) = &self.gpu {
             g.begin_kv(positions, self.kv == qwen3::KvType::F16)?;
+            g.set_stored_keys_from(self.warp_planar_from());
         }
         // A saved cache's shared positions are in place before the prompt is read, and only the
         // rest is read; where the prompt is the saved one, nothing is.
@@ -1362,6 +1402,13 @@ impl Model {
         if !prompt_ids.is_empty() {
             self.kv_save(&s, prompt_ids, next)?;
         }
+        // WB10: what the prompt's scores read from stored keys, whose room is free before WB04's.
+        let (stored, refused) = match &self.gpu {
+            Some(g) => (g.stored_keys_ran()?, g.stored_keys_refused()),
+            None => (None, None),
+        };
+        *self.stored_keys.lock().unwrap_or_else(|p| p.into_inner()) = stored;
+        *self.stored_refused.lock().unwrap_or_else(|p| p.into_inner()) = refused;
         // WB04: a long prompt's cache is rewritten once as planar int8, and decode reads that.
         let mut made = None;
         if self.warp_planar_from().is_some_and(|from| !prompt_ids.is_empty() && prompt_ids.len() >= from) {

@@ -67,8 +67,23 @@ fn a_person_reads_the_level_8_banner_on_a_sidecar_without_its_4_bit_projections_
     let ask = ["run", "--model", m, "--raw", "--max-tokens", "4", "--prompt", "The lemur", "--warp-speed=route4"];
     let held = "off unless --warp-q4h";
 
-    // A sidecar without proj.q4h: no line may call the 4-bit projections held.
-    let packed = stderr_of(&["warp-pack", "--model", m, "--leave-out", "proj.q4h"]);
+    // A sidecar without proj.q4h: no line may call the 4-bit projections held. On a dense model
+    // proj.q4h is the only section a pack without calibration text derives, so leaving it out alone
+    // writes no sidecar at all; a short calibration text has the pack write its calibrated sections,
+    // and the sidecar exists without proj.q4h.
+    let calib = dir.join("calib.txt");
+    let text = "The lemur keeps a notebook of every page it reads. On the first day it read about rivers, \
+        how they carve valleys and carry silt to the sea. On the second day it read about bridges, how \
+        an arch turns weight into a push along its curve. On the third day it read about bread, how \
+        yeast turns sugar into gas and the dough rises. ";
+    std::fs::write(&calib, text.repeat(6)).unwrap();
+    let sidecars = [dir.join(format!("{MODEL_FILE}.warp")), link.with_extension("warp")];
+    let t = std::time::Instant::now();
+    let packed = stderr_of(&["warp-pack", "--model", m, "--leave-out", "proj.q4h", "--calib", calib.to_str().unwrap()]);
+    println!("warp-pack --leave-out proj.q4h --calib took {:.1} s", t.elapsed().as_secs_f64());
+    assert!(sidecars.iter().any(|p| p.exists()), "warp-pack --leave-out proj.q4h --calib wrote no sidecar, so the run below would not test one without proj.q4h:\n{packed}");
+    let wrote: Vec<&str> = ["act.teal", "layer.drop", "act.clip"].into_iter().filter(|s| packed.contains(s) && !packed.lines().any(|l| l.contains(s) && l.contains("skipped"))).collect();
+    assert!(!wrote.is_empty(), "the sidecar holds no section but the one left out:\n{packed}");
     let without = stderr_of(&ask);
     // The guard passes what it should: the same model packed with the section says it is held.
     let _ = std::fs::remove_file(dir.join(format!("{MODEL_FILE}.warp")));

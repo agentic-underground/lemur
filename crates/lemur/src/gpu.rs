@@ -2519,12 +2519,18 @@ __device__ __forceinline__ unsigned pv_pack(float w0, float w1, float w2, float 
 // DH (BS-05): Q and P each as two f16 halves (dhalf::split), the low halves' products scaled by 2^-11
 // into the scores and into each key tile's P V, which starts from zero and is folded into o on the
 // CUDA cores, so no accumulator chains across tiles.
-template <bool Q8, int IX, bool PV, bool RQ = false, bool DH = false>
+// SP (WB11): after the keys' tiles come tiles of pages, each page one key (kqp, ksp, vp); dm holds a
+// byte a (group of gr rows, KV head, block of 128 keys), set where the group reads the block key by
+// key, and the pages before the band keys ahead of the group's first row are read where it is not.
+template <bool Q8, int IX, bool PV, bool RQ = false, bool DH = false, bool SP = false>
 __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const signed char* qq, const float* qd, const unsigned short* kc,
                                               const signed char* kq, const float* ksc, const unsigned short* vc,
                                               const signed char* vq, const float* vsc,
                                               int nh, int nkv, const int* posp, float scale, int B,
-                                              signed char* aq = nullptr, float* ad = nullptr) {
+                                              signed char* aq = nullptr, float* ad = nullptr,
+                                              const float* sb = nullptr, int seg = 1, int ns = 0,
+                                              const signed char* kqp = nullptr, const float* ksp = nullptr, const unsigned short* vp = nullptr,
+                                              const unsigned char* dm = nullptr, int nblk = 0, int gr = 1, int band = 0) {
     __shared__ __align__(16) unsigned short Ks[64 * AM_P];
     __shared__ __align__(16) unsigned short Vs[64 * AM_P];
     signed char* K8 = (signed char*)Ks;
@@ -2582,7 +2588,25 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
     float ma = -3.0e38f, mb = -3.0e38f, la = 0.0f, lb = 0.0f, o[16][4];
 #pragma unroll
     for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
-    for (int t0 = 0; t0 < top; t0 += 64) {
+    const int top_all = top, tiles_r = (top + 63) >> 6;
+    const int pages = SP ? max(p0 + g0 / G / gr * gr - band, 0) / 128 * 8 : 0, tiles_p = SP ? (pages + 63) >> 6 : 0;
+    const unsigned char* const dmg = SP ? dm + (size_t)(g0 / G / gr * nkv + kvh) * nblk : nullptr;
+    const signed char* const kq_all = kq;
+    const float* const ks_all = ksc;
+    const unsigned short* const vc_all = vc;
+    for (int ti = 0; ti < tiles_r + tiles_p; ti++) {
+        const bool far = SP && ti >= tiles_r;
+        const int t0 = (far ? ti - tiles_r : ti) * 64, top = far ? pages : top_all;
+        const signed char* const kq = far ? kqp : kq_all;
+        const float* const ksc = far ? ksp : ks_all;
+        const unsigned short* const vc = far ? vp : vc_all;
+        if (SP) {
+            // A tile of keys in a block read a page at a time, or of pages all read key by key, is passed over.
+            bool read = !far && dmg[t0 >> 7];
+#pragma unroll
+            for (int j = 0; j < 8; j++) read = read || (far && (t0 >> 3) + j < (pages >> 3) && !dmg[(t0 >> 3) + j]);
+            if (!read) continue;
+        }
         __syncthreads();
 #pragma unroll
         for (int u = 0; u < 8; u++) {
@@ -2633,6 +2657,17 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
                 s[nt][1] = (float)ci[1] * (fa * k1);
                 s[nt][2] = (float)ci[2] * (fb * k0);
                 s[nt][3] = (float)ci[3] * (fb * k1);
+                if (sb) {
+                    // A tile of 64 keys lies in one segment: each query head's score of its centre.
+                    // A page stands for 16 keys: ln 16 on its score, and 16 times fewer pages a segment.
+                    int sg = far ? t0 / (seg >> 4) : t0 / seg;
+                    float ca = ga < ng ? (far ? sb[ia * ns + sg] + 2.7725887f : sb[ia * ns + sg]) : 0.0f;
+                    float cb = gb < ng ? (far ? sb[ib * ns + sg] + 2.7725887f : sb[ib * ns + sg]) : 0.0f;
+                    s[nt][0] += ca;
+                    s[nt][1] += ca;
+                    s[nt][2] += cb;
+                    s[nt][3] += cb;
+                }
                 continue;
             }
             const unsigned short* kr = &Ks[(nt * 8 + r) * AM_P + 2 * c];
@@ -2653,10 +2688,12 @@ __device__ __forceinline__ void attn_mma_body(float* att, const float* q, const 
 #pragma unroll
         for (int nt = 0; nt < 8; nt++) {
             int t = t0 + nt * 8 + 2 * c;
-            s[nt][0] = t <= pa ? (Q8 ? s[nt][0] : s[nt][0] * scale) : -3.0e38f;
-            s[nt][1] = t + 1 <= pa ? (Q8 ? s[nt][1] : s[nt][1] * scale) : -3.0e38f;
-            s[nt][2] = t <= pb ? (Q8 ? s[nt][2] : s[nt][2] * scale) : -3.0e38f;
-            s[nt][3] = t + 1 <= pb ? (Q8 ? s[nt][3] : s[nt][3] * scale) : -3.0e38f;
+            // A page is read by every row, where its block is not read key by key.
+            bool f0 = far && t < top && !dmg[t >> 3], f1 = far && t + 1 < top && !dmg[(t + 1) >> 3];
+            s[nt][0] = (far ? f0 && pa >= 0 : t <= pa) ? (Q8 ? s[nt][0] : s[nt][0] * scale) : -3.0e38f;
+            s[nt][1] = (far ? f1 && pa >= 0 : t + 1 <= pa) ? (Q8 ? s[nt][1] : s[nt][1] * scale) : -3.0e38f;
+            s[nt][2] = (far ? f0 && pb >= 0 : t <= pb) ? (Q8 ? s[nt][2] : s[nt][2] * scale) : -3.0e38f;
+            s[nt][3] = (far ? f1 && pb >= 0 : t + 1 <= pb) ? (Q8 ? s[nt][3] : s[nt][3] * scale) : -3.0e38f;
             xa = fmaxf(xa, fmaxf(s[nt][0], s[nt][1]));
             xb = fmaxf(xb, fmaxf(s[nt][2], s[nt][3]));
         }
@@ -2875,6 +2912,149 @@ extern "C" __global__ void __launch_bounds__(128) attn_mma_q8ps(float* att, cons
                                                                 const signed char* vq, const float* vs, int nh, int nkv, const int* posp, float scale, int B) {
     attn_mma_body<true, 2, true>(att, nullptr, qq, qd, nullptr, kq, ks, nullptr, vq, vs, nh, nkv, posp, scale, B);
 }
+
+// WB10: level 3's over keys each rounded about its own segment's centre (seg positions a segment, ns
+// segments), sb a score of every segment's centre for each query head, added to that segment's scores.
+extern "C" __global__ void __launch_bounds__(128) attn_mma_q8s(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
+                                                               const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B,
+                                                               const float* sb, int seg, int ns) {
+    attn_mma_body<true, 0, false>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nullptr, nullptr, nh, nkv, posp, scale, B, nullptr, nullptr, sb, seg, ns);
+}
+// The same with level 6's exponentials.
+extern "C" __global__ void __launch_bounds__(128) attn_mma_q8xs(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
+                                                                const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B,
+                                                                const float* sb, int seg, int ns) {
+    attn_mma_body<true, 1, false>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nullptr, nullptr, nh, nkv, posp, scale, B, nullptr, nullptr, sb, seg, ns);
+}
+
+// Query head i of n (a block of 128 each, nh to a row): its scaled score of each of ns segment
+// centres of its KV head, sb[i * ns + sg].
+extern "C" __global__ void seg_bias(float* sb, const float* q, const float* centre, int n, int ns, int nh, int nkv, float scale) {
+    __shared__ float part[4];
+    int i = blockIdx.x, d = threadIdx.x, kvh = (i % nh) / (nh / nkv), kvd = nkv * 128;
+    if (i >= n) return;
+    float x = q[(size_t)i * 128 + d];
+    for (int sg = 0; sg < ns; sg++) {
+        float v = x * centre[(size_t)sg * kvd + kvh * 128 + d];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if ((d & 31) == 0) part[d >> 5] = v;
+        __syncthreads();
+        if (d == 0) sb[(size_t)i * ns + sg] = (part[0] + part[1] + part[2] + part[3]) * scale;
+        __syncthreads();
+    }
+}
+
+// The values of x[0..n) that are inf or NaN, added to bad[0].
+extern "C" __global__ void nonfinite_count(const float* x, int n, unsigned long long* bad) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !isfinite(x[i])) atomicAdd(bad, 1ull);
+}
+
+// WB11: level 6's over stored keys, the far blocks a page at a time (attn_mma_body's SP).
+extern "C" __global__ void __launch_bounds__(128) attn_mma_q8xf(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
+                                                                const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B,
+                                                                const float* sb, int seg, int ns, const signed char* kqp, const float* ksp,
+                                                                const unsigned short* vp, const unsigned char* dm, int nblk, int gr, int band) {
+    attn_mma_body<true, 1, false, false, false, true>(att, nullptr, qq, qd, nullptr, kq, ks, vc, nullptr, nullptr, nh, nkv, posp, scale, B, nullptr, nullptr,
+                                                      sb, seg, ns, kqp, ksp, vp, dm, nblk, gr, band);
+}
+
+// Page blockIdx.x of the 16 keys from position 16 * page of kc, KV head blockIdx.y, one warp: the
+// keys' mean less the centre, turned and rounded as keys_q8 rounds a key.
+extern "C" __global__ void page_keys_q8(const unsigned short* kc, const float* centre, signed char* kq, float* ks, int nkv, float hs) {
+    int pg = blockIdx.x, kvh = blockIdx.y, lane = threadIdx.x, kvd = nkv * 128;
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) {
+        float s = 0.0f;
+        for (int t = 0; t < 16; t++) s += f16f(kc[(size_t)(pg * 16 + t) * kvd + kvh * 128 + 4 * lane + j]);
+        v[j] = s * 0.0625f - centre[kvh * 128 + 4 * lane + j];
+    }
+    turn_head(v, lane, hs);
+    round_head(v, kq + (size_t)pg * kvd + kvh * 128, ks + (size_t)pg * nkv + kvh, lane);
+}
+
+// Each of `pages` pages' mean value in f16, kvd a page, from the 16 positions of vc it is of.
+extern "C" __global__ void page_vals(const unsigned short* vc, unsigned short* pv, int pages, int kvd) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)pages * kvd) return;
+    size_t pg = i / kvd, el = i % kvd;
+    float s = 0.0f;
+    for (int t = 0; t < 16; t++) s += f16f(vc[(pg * 16 + t) * kvd + el]);
+    pv[i] = (unsigned short)(h2(s * 0.0625f, 0.0f) & 0xffffu);
+}
+
+// Sample head blockIdx.y of nkv * nrows * G (nrows sample rows of the chunk, rows[], G query heads of
+// each to a KV head): its score of every page as one key, ps[y * pages + page], as attn_mma_body's
+// SP scores it less the ln 16 every page carries.
+extern "C" __global__ void page_scores(float* ps, const signed char* qq, const float* qd, const signed char* kqp, const float* ksp, const float* sb,
+                                       const int* rows, int nrows, int nh, int nkv, int pages, int segp, int ns, float scale) {
+    int G = nh / nkv, S = nrows * G, y = blockIdx.y, kvh = y / S, j = y % S, pg = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pg >= pages) return;
+    size_t i = (size_t)rows[j / G] * nh + kvh * G + j % G;
+    const signed char* x = qq + i * 128;
+    const signed char* k = kqp + ((size_t)pg * nkv + kvh) * 128;
+    int dot = 0;
+    for (int d = 0; d < 128; d++) dot += (int)x[d] * (int)k[d];
+    ps[(size_t)y * pages + pg] = (float)dot * ((qd[i] * scale) * ksp[(size_t)pg * nkv + kvh]) + sb[i * ns + pg / segp];
+}
+
+// Sample head blockIdx.x: its softmax over the whole pages its row sees (vis[] a sample row, G heads
+// a row), summed a block of 8 pages: bw[y * nblk + block].
+extern "C" __global__ void blk_weights(float* bw, const float* ps, const int* vis, int nrows, int G, int pages, int nblk) {
+    __shared__ float red[256];
+    int y = blockIdx.x, tid = threadIdx.x, n = min(pages, vis[(y % (nrows * G)) / G]);
+    const float* p = ps + (size_t)y * pages;
+    float m = -3.0e38f;
+    for (int pg = tid; pg < n; pg += 256) m = fmaxf(m, p[pg]);
+    red[tid] = m;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) red[tid] = fmaxf(red[tid], red[tid + o]);
+        __syncthreads();
+    }
+    m = red[0];
+    __syncthreads();
+    float s = 0.0f;
+    for (int pg = tid; pg < n; pg += 256) s += expf(p[pg] - m);
+    red[tid] = s;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) red[tid] += red[tid + o];
+        __syncthreads();
+    }
+    s = red[0];
+    for (int b = tid; b < nblk; b += 256) {
+        float w = 0.0f;
+        for (int pg = b * 8; pg < min(b * 8 + 8, n); pg++) w += expf(p[pg] - m);
+        bw[(size_t)y * nblk + b] = s > 0.0f ? w / s : 0.0f;
+    }
+}
+
+// est[kvh * nblk + block]: the sum over a KV head's S sample heads of bw, in their order.
+extern "C" __global__ void est_sum(float* est, const float* bw, int S, int nkv, int nblk) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nkv * nblk) return;
+    int kvh = i / nblk, b = i % nblk;
+    float s = 0.0f;
+    for (int j = 0; j < S; j++) s += bw[(size_t)(kvh * S + j) * nblk + b];
+    est[i] = s;
+}
+
+// Rows of 128 values, n of them: each counted in cnt[0], and in cnt[1] where a is further than bar of
+// b's largest value from b.
+extern "C" __global__ void rows_off(const float* a, const float* b, int n, float bar, unsigned long long* cnt) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float err = 0.0f, top = 0.0f;
+    for (int d = 0; d < 128; d++) {
+        err = fmaxf(err, fabsf(a[(size_t)i * 128 + d] - b[(size_t)i * 128 + d]));
+        top = fmaxf(top, fabsf(b[(size_t)i * 128 + d]));
+    }
+    atomicAdd(&cnt[0], 1ull);
+    if (!(err <= bar * top)) atomicAdd(&cnt[1], 1ull);
+}
 "#);
 
 /// Room on the card for matrix `m`, laid out as [`dev_mat`] lays it, with nothing copied yet.
@@ -2966,6 +3146,9 @@ unsafe impl Send for Ring {}
 const STAGE_SLOTS: usize = 6;
 /// Experts copied ahead of the one the compute stream is about to run.
 const STAGE_AHEAD: usize = 2;
+/// Prompt rows a chunk's routing guess is pinned for while loading: past a 3090's whole-wave chunk
+/// of 1,312. A longer chunk pins a larger one in its place, once.
+const GUESS_ROWS: usize = 2048;
 /// Spare experts on the card: as many as an open run of the joined GEMM holds, those copied ahead,
 /// and one the compute stream may still be reading.
 const STAGE_SPARES: usize = if cfg!(test) { STAGE_AHEAD + 1 } else { RUN_COPIES + STAGE_AHEAD + 1 };
@@ -3744,6 +3927,16 @@ fn load_kernels_in(ctx: &Arc<CudaContext>, fast: bool, dir: Option<&std::path::P
             (Some(a), Some(b), Some(c), Some(d), Some(x), Some(vs), Some(vq), Some(p), Some(ps)) => Some([a, b, c, d, x, vs, vq, p, ps]),
             _ => None,
         },
+        attn_q8s: match (km("seg_bias")?, km("attn_mma_q8s")?, km("attn_mma_q8xs")?, km("nonfinite_count")?) {
+            (Some(a), Some(b), Some(c), Some(d)) => Some([a, b, c, d]),
+            _ => None,
+        },
+        attn_q8f: match (km("page_keys_q8")?, km("page_vals")?, km("page_scores")?, km("blk_weights")?, km("est_sum")?, km("attn_mma_q8xf")?, km("rows_off")?) {
+            (Some(page_keys), Some(page_vals), Some(page_scores), Some(blk_weights), Some(est_sum), Some(attn), Some(rows_off)) => {
+                Some(stored::SparseFns { page_keys, page_vals, page_scores, blk_weights, est_sum, attn, rows_off })
+            }
+            _ => None,
+        },
         prep_carry: match (km("key_centre_carry")?, km("vals_scale_carry")?) {
             (Some(c), Some(v)) => Some([c, v]),
             _ => None,
@@ -3841,6 +4034,10 @@ struct Kernels {
     /// 9's vals_scale, vals_q8 and attn_mma_q8p, which sum the weights as u8 P x i8 V; then level
     /// 10's attn_mma_q8ps, level 9's with the exponentials first-order.
     attn_q8: Option<[CudaFunction; 9]>,
+    /// WB10's: seg_bias, attn_mma_q8s, attn_mma_q8xs and nonfinite_count.
+    attn_q8s: Option<[CudaFunction; 4]>,
+    /// WB11's.
+    attn_q8f: Option<stored::SparseFns>,
     /// key_centre and vals_scale carried across a prompt's chunks: key_centre_carry, vals_scale_carry.
     prep_carry: Option<[CudaFunction; 2]>,
     f32_matvec: CudaFunction,
@@ -4746,6 +4943,34 @@ impl ExpertCache {
 }
 
 /// Activations and the KV cache, in VRAM. Reallocated by `begin` for each sequence.
+/// One chunk's pinned memory for its routing guess (`Gpu::guess_host`), given back to the pool when
+/// dropped. Derefs to an Option that is always Some while the lease lives.
+struct GuessLease<'a> {
+    pool: &'a Mutex<Vec<cudarc::driver::PinnedHostSlice<f32>>>,
+    h: Option<cudarc::driver::PinnedHostSlice<f32>>,
+}
+
+impl std::ops::Deref for GuessLease<'_> {
+    type Target = Option<cudarc::driver::PinnedHostSlice<f32>>;
+    fn deref(&self) -> &Self::Target {
+        &self.h
+    }
+}
+
+impl std::ops::DerefMut for GuessLease<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.h
+    }
+}
+
+impl Drop for GuessLease<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.h.take() {
+            self.pool.lock().unwrap().push(h);
+        }
+    }
+}
+
 struct State {
     x: CudaSlice<f32>,
     h: CudaSlice<f32>,
@@ -4807,6 +5032,10 @@ struct State {
     /// The planar int8 cache (`make_planar`), once the prompt's f16 cache was rewritten as it: decode
     /// stores into and attends from this, and `kc`/`vc` hold nothing.
     planar: Option<planar::Dev>,
+    /// WB10: the prompt's keys as its int8 scores read them, while a long warp prompt is read.
+    stored: Option<stored::Store>,
+    /// WB10 did not get its keys' room for this run's prompt, and is not asked again.
+    stored_refused: Option<crate::planar_prefill::StoredRefused>,
     /// Positions the caches hold: every one the run can reach, allocated once by `begin`, so the
     /// caches never move and a fitted run's VRAM is known before its first token. A cache grown
     /// as the context grew held 1.39-1.46x its arithmetic at its peak (each step allocated the
@@ -5101,6 +5330,10 @@ pub struct Gpu {
     /// The staging ring a prompt's experts are copied through, made at the first MoE layer a
     /// prompt reads; Err when it could not be, and the copies are then made on the compute stream.
     stage: Mutex<Option<Result<Stager, String>>>,
+    /// The pinned host memory prompt chunks' guesses at the next layer's routing come down into,
+    /// one a chunk in flight: pinned while loading, kept across prompts, lent by `guess_host`, and
+    /// pinned again only for a longer chunk.
+    guess_host: Mutex<Vec<cudarc::driver::PinnedHostSlice<f32>>>,
     /// Weight bytes copied to VRAM (matrices and norms).
     pub placed_bytes: u64,
     /// The opt-in warp level (`warp`), 0 when off: every model's prompt, experts included, multiplies
@@ -5117,6 +5350,10 @@ pub struct Gpu {
     fast_math: bool,
     /// `set_int8_prompt_attn`: every warp prompt at level 3 and up attends in int8.
     int8_attn: bool,
+    /// `set_stored_keys_from`: the prompt length from which WB10 reads; usize::MAX where none does.
+    stored_from: std::sync::atomic::AtomicUsize,
+    /// `set_stored_keys_cap`: the most bytes WB10's keys may take; u64::MAX for whatever is free.
+    stored_cap: std::sync::atomic::AtomicU64,
     /// `set_stream_attn`: warp's decode attention is G25's where it can be (`stream_parts`); on
     /// unless turned off, to time it against attn_partial's or to see that it engaged.
     stream_attn: bool,
@@ -5434,6 +5671,32 @@ impl Gpu {
         self.stage.lock().unwrap().is_some()
     }
 
+    /// Where the routing guess's pinned host memory lies and how many floats it holds, while the
+    /// Gpu holds it between prompts.
+    #[cfg(test)]
+    pub(crate) fn guess_pinned(&self) -> Vec<(usize, usize)> {
+        let mut at: Vec<(usize, usize)> = self.guess_host.lock().unwrap().iter().map(|h| (h.as_ptr().expect("pinned guess") as usize, h.len())).collect();
+        at.sort_unstable();
+        at
+    }
+
+    /// Pinned host memory for one chunk's routing guess, holding at least `floats`, lent from the
+    /// pool (a larger one pinned in place of one too small, or a new one where the pool is empty)
+    /// and given back when the lease drops. The pool's lock is held only to take and to give back,
+    /// never while waiting on another lock: a wavefront's chunks each hold a lease across their
+    /// layers while taking the expert cache layer by layer.
+    fn guess_host(&self, floats: usize) -> Result<GuessLease<'_>, String> {
+        let had = self.guess_host.lock().unwrap().pop();
+        let h = match had {
+            Some(h) if h.len() >= floats => h,
+            _ => {
+                // SAFETY: each download writes every float of the guess before one is read.
+                unsafe { self.stream.context().alloc_pinned::<f32>(floats) }.map_err(e("pin the guess"))?
+            }
+        };
+        Ok(GuessLease { pool: &self.guess_host, h: Some(h) })
+    }
+
     /// Device 0's context, with cudarc's event tracking off. Every opening wraps the one primary
     /// context, and with tracking on a context object's first stream synchronises that whole context
     /// first: illegal while any other thread is capturing a graph there, and it breaks that capture.
@@ -5538,12 +5801,16 @@ impl Gpu {
         let experts = net.moe_layers().first().map_or(0, |m| m.experts);
         let used = net.moe_layers().first().map_or(0, |m| m.used);
         let cache = Mutex::new(ExpertCache { uses: vec![0; layers.len() * experts], per_layer: experts, used, ..Default::default() });
-        let gpu = Gpu { stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true, wavefront: true };
+        let gpu = Gpu { stored_from: std::sync::atomic::AtomicUsize::new(usize::MAX), stored_cap: std::sync::atomic::AtomicU64::new(u64::MAX), stream, f, cfg, layers, dropped: net.dropped_layer(), head, experts, state: Mutex::new(None), cache, stage: Mutex::new(None), guess_host: Mutex::new(Vec::new()), placed_bytes: placed, warp: 0, moe_graph: true, clip: Vec::new(), q4h_a16: false, fast_math, int8_attn: false, stream_attn: true, wavefront: true };
         // Pin the staging ring while loading: cuMemHostAlloc is slow, and made on the first prompt it
         // would be paid inside that prompt's time to its first token.
         let first_moe = net.layers.iter().take(gpu.layers.len()).find_map(|l| if let crate::qwen3::Ffn::Moe(m) = &l.ffn { Some(m) } else { None });
         if let Some(m) = first_moe {
             drop(gpu.stager(m));
+            // The routing guess's host memory too, for chunks up to GUESS_ROWS rows: one for each
+            // of a wavefront's two chunks in flight (prefill_chunks).
+            let both = (gpu.guess_host(GUESS_ROWS * experts)?, gpu.guess_host(GUESS_ROWS * experts)?);
+            drop(both);
         }
         Ok(gpu)
     }
@@ -5869,6 +6136,8 @@ impl Gpu {
             graph: None,
             spans: Vec::new(),
             planar: None,
+            stored: None,
+            stored_refused: None,
             cap,
         };
         *self.state.lock().unwrap() = Some(st);
@@ -6329,6 +6598,52 @@ impl Gpu {
         self.int8_attn = on;
     }
 
+    /// WB10: from how many tokens a warp prompt's int8 scores read keys rounded once a segment
+    /// (`stored::Store`), or None for no prompt.
+    pub fn set_stored_keys_from(&self, from: Option<usize>) {
+        self.stored_from.store(from.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether a prompt of `prompt_end` tokens over this cache reads its scores from stored int8
+    /// keys: warp level 3 and up, heads of 128 on the tensor cores, and long enough.
+    fn stored_keys(&self, kv16: bool, prompt_end: usize) -> bool {
+        self.stored_keys_here(kv16) && prompt_end >= self.stored_from.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this card and model read a long enough warp prompt's scores from stored int8 keys
+    /// over a cache of f16 (`kv16`): the one condition, for the prompt and for the run's banner.
+    pub fn stored_keys_here(&self, kv16: bool) -> bool {
+        let c = &self.cfg;
+        let shape = kv16 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv);
+        shape && self.warp >= 3 && self.f.attn_q8.is_some() && self.f.attn_q8s.is_some() && self.tensor_prompt_attn()
+    }
+
+    /// Whether, past the length the stored keys engage at, some layer of this level reads far blocks
+    /// a page at a time (WB11): the one condition, for the prompt and for the run's banner.
+    pub fn sparse_prompt_here(&self, kv16: bool) -> bool {
+        self.stored_keys_here(kv16) && self.f.attn_q8f.is_some() && crate::planar_prefill::gamma(self.warp, usize::MAX).is_some()
+    }
+
+    /// The most card memory, in MiB, WB10's stored keys may take; None for whatever the card has free.
+    pub fn set_stored_keys_cap(&self, mib: Option<u64>) {
+        self.stored_cap.store(mib.map_or(u64::MAX, |m| m.saturating_mul(1 << 20)), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Where WB10 would have read the prompt just read and did not get its keys' room: what they
+    /// need and what was free for them.
+    pub fn stored_keys_refused(&self) -> Option<crate::planar_prefill::StoredRefused> {
+        self.state.lock().unwrap().as_ref().and_then(|st| st.stored_refused)
+    }
+
+    /// What WB10 did for the prompt just read, where it ran; its keys' room is given back.
+    pub fn stored_keys_ran(&self) -> Result<Option<crate::planar_prefill::StoredKeys>, String> {
+        let mut guard = self.state.lock().unwrap();
+        match guard.as_mut().and_then(|st| st.stored.take()) {
+            Some(store) => store.ran(&self.stream).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// From how many tokens a warp prompt read on this card over a cache of f16 (`kv16`) or f32
     /// attends in int8 at the level asked (level 3's keys_q8, queries_q8 and attn_mma_q8, and the
     /// levels past it) rather than in f16 as level 1 does: 0 where `set_int8_prompt_attn` asks for every
@@ -6594,8 +6909,9 @@ impl Gpu {
         }
         let ne = self.experts;
         // The next layer's guessed scores, and the host memory they come down into while this
-        // layer's experts run: made at the first MoE layer that has a copy stream.
-        let mut guess: Option<(CudaSlice<f32>, CudaSlice<f32>, cudarc::driver::PinnedHostSlice<f32>)> = None;
+        // layer's experts run: made at the first MoE layer that has a copy stream. The host memory is
+        // this chunk's lease, so a chunk beside it in the wavefront never waits for it.
+        let mut guess: Option<(CudaSlice<f32>, CudaSlice<f32>, GuessLease<'_>)> = None;
         self.stream.memcpy_htod(&[pos0 as i32], &mut st.pos).map_err(e("upload position"))?;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let yarn = yarn_args(c.yarn.as_ref());
@@ -6626,9 +6942,42 @@ impl Gpu {
             dump_write(&dir.join("meta.json"), meta.as_bytes(), false)?;
         }
         // tensor_attn and level 3 are int8_attn_from's own conditions; the prompt's length is this chunk's.
-        let q8 = f.attn_q8.as_ref().filter(|_| tensor_attn && flash && self.int8_attn_from(st.kv16).is_some_and(|from| prompt_end >= from));
-        let mut q8_room = match q8 {
-            Some(_) => {
+        // WB10: a long prompt's int8 scores read keys rounded once a segment; where their room cannot
+        // be had, the prompt attends as it would without the gear.
+        let mut stored = flash && st.stored_refused.is_none() && self.stored_keys(st.kv16, prompt_end);
+        if stored && st.stored.is_none() {
+            let audit = std::env::var_os("LEMUR_WARP_AUDIT").is_some();
+            let positions = prompt_end.max(pos0 + b);
+            // WB11's pages too, where some layer of this level reads far blocks a page at a time.
+            let sparse = self.sparse_prompt_here(st.kv16);
+            let need = stored::Store::bytes(self.layers.len(), positions, c.n_kv, sparse);
+            let free = cudarc::driver::result::mem_get_info().map_or(u64::MAX, |(free, _)| free as u64);
+            let free = free.min(self.stored_cap.load(std::sync::atomic::Ordering::Relaxed));
+            let made = if need <= free { stored::Store::alloc(&self.stream, self.layers.len(), positions, c.n_kv, audit, sparse).ok() } else { None };
+            match made {
+                Some(s) => st.stored = Some(s),
+                None => {
+                    st.stored_refused = Some(crate::planar_prefill::StoredRefused { need, free });
+                    stored = false;
+                }
+            }
+        }
+        if !stored {
+            st.stored = None;
+        }
+        let q8 = f.attn_q8.as_ref().filter(|_| !stored && tensor_attn && flash && self.int8_attn_from(st.kv16).is_some_and(|from| prompt_end >= from));
+        let mut q8_room = match (q8, stored) {
+            (None, true) => {
+                let a = |what: &'static str| e(what);
+                Some((
+                    self.stream.alloc_zeros::<f32>(1).map_err(a("alloc key centre"))?,
+                    self.stream.alloc_zeros::<i8>(1).map_err(a("alloc int8 keys"))?,
+                    self.stream.alloc_zeros::<f32>(1).map_err(a("alloc key scales"))?,
+                    self.stream.alloc_zeros::<i8>(b * c.n_head * c.head_dim).map_err(a("alloc int8 queries"))?,
+                    self.stream.alloc_zeros::<f32>(b * c.n_head).map_err(a("alloc query scales"))?,
+                ))
+            }
+            (Some(_), _) => {
                 let (top, kvd) = (pos0 + b, c.n_kv * c.head_dim);
                 let a = |what: &'static str| e(what);
                 Some((
@@ -6639,7 +6988,7 @@ impl Gpu {
                     self.stream.alloc_zeros::<f32>(b * c.n_head).map_err(a("alloc query scales"))?,
                 ))
             }
-            None => None,
+            (None, false) => None,
         };
         // Level 9 (W-L9a): room for the values' scales and bytes, a whole number of 64-position tiles.
         let mut pv_room = match q8 {
@@ -6703,7 +7052,7 @@ impl Gpu {
                 lap.wave.before(lap.i, li);
             }
             let mut sg = self.state.lock().unwrap();
-            let State { kc, vc, carry_sums, carry_maxes, .. } = sg.as_mut().ok_or("GPU: prefill before begin")?;
+            let State { kc, vc, carry_sums, carry_maxes, stored: store, .. } = sg.as_mut().ok_or("GPU: prefill before begin")?;
             {
                 // Heads 128 wide take a warp each, four to a block; any other width a block each.
                 let (f, cfg) = if hd == 128 {
@@ -6770,7 +7119,64 @@ impl Gpu {
                 };
                 let qv = q.slice(q0..b * c.n_head * c.head_dim);
                 let bi = rows_q as i32;
-                if let (Some([centre_f, keys_f, queries_f, attn3_f, attn6_f, vscale_f, vbytes_f, attn9_f, attn10_f]), Some((centre, kq, ks, qq, qd))) = (q8, q8_room.as_mut()) {
+                if let (true, Some(store), Some([centre_f, keys_f, queries_f, ..]), Some([bias_f, attn3_f, attn6_f, count_f]), Some((_, _, _, qq, qd))) =
+                    (stored, store.as_mut(), f.attn_q8.as_ref(), f.attn_q8s.as_ref(), q8_room.as_mut())
+                {
+                    let heads = rows_q * c.n_head;
+                    let fns = stored::Fns { centre: centre_f, keys: keys_f, bias: bias_f, sparse: f.attn_q8f.as_ref() };
+                    store.write(&self.stream, &fns, &kc[li], &vc[li], li, pos0, pos0 + b)?;
+                    let ns = store.bias(&self.stream, &fns, li, &qv, heads, c.n_head, pos0 + b, scale)?;
+                    let (qq_at, qd_at) = if queries_rounded { (q0, q0 / 128) } else { (0, 0) };
+                    if !queries_rounded {
+                        let (n, hs) = (heads as i32, 1.0f32 / (crate::q4h::HAD as f32).sqrt());
+                        let mut l2 = self.stream.launch_builder(queries_f);
+                        l2.arg(&qv).arg(&mut *qq).arg(&mut *qd).arg(&n).arg(&hs);
+                        // SAFETY: qv holds rows_q*nh heads of 128 floats; qq and qd room for b*nh of them.
+                        unsafe { l2.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("queries_q8"))?;
+                    }
+                    let (qq, qd) = (qq.slice(qq_at..), qd.slice(qd_at..));
+                    let seg = crate::planar_prefill::KEY_SEGMENT as i32;
+                    let cfg = LaunchConfig { grid_dim: (nkv as u32, (rows_q * c.n_head / c.n_kv).div_ceil(64) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+                    let whole_f = if self.warp >= 6 { attn6_f } else { attn3_f };
+                    // WB11: where the level names a share for this layer and some block lies far of the
+                    // chunk's rows, those blocks are read a page at a time.
+                    let far = match (crate::planar_prefill::gamma(self.warp, li), f.attn_q8f.as_ref()) {
+                        (Some(gamma), Some(sf)) => {
+                            store.select(&self.stream, sf, li, &qq, &qd, rows_q, pos0 + b - rows_q, c.n_head, scale, gamma, stored::GROUP_ROWS)?.map(|nblk| (sf, nblk))
+                        }
+                        _ => None,
+                    };
+                    let (group, band) = (stored::GROUP_ROWS as i32, crate::planar_prefill::BAND as i32);
+                    {
+                        let mut l2 = self.stream.launch_builder(far.map_or(whole_f, |(sf, _)| &sf.attn));
+                        l2.arg(&mut att).arg(&qq).arg(&qd).arg(store.kq(li)).arg(store.ks(li)).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                        l2.arg(store.sb()).arg(&seg).arg(&ns);
+                        if let (Some((_, nblk)), Some((pk, pks, pv, dm))) = (far.as_ref(), store.pages(li)) {
+                            l2.arg(pk).arg(pks).arg(pv).arg(dm).arg(nblk).arg(&group).arg(&band);
+                        }
+                        // SAFETY: as attn_mma_q8's launch below, its keys the store's bytes and scales for
+                        // every position below this chunk's top, with ns segment scores a query head; for
+                        // WB11 the store's pages below the chunk's top and a byte a (group, KV head, block).
+                        unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8s"))?;
+                    }
+                    if store.audit {
+                        if let Some((sf, _)) = far {
+                            // The same rows with every key read, and the rows far from that counted.
+                            let mut whole = self.stream.alloc_zeros::<f32>(heads * c.head_dim).map_err(e("alloc audit rows"))?;
+                            let mut l2 = self.stream.launch_builder(whole_f);
+                            l2.arg(&mut whole).arg(&qq).arg(&qd).arg(store.kq(li)).arg(store.ks(li)).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
+                            l2.arg(store.sb()).arg(&seg).arg(&ns);
+                            // SAFETY: as the launch above without WB11's arguments; whole holds the rows' outputs.
+                            unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8s"))?;
+                            store.off(&self.stream, sf, &att, &whole, heads)?;
+                        }
+                        let n = (heads * c.head_dim) as i32;
+                        let mut l2 = self.stream.launch_builder(count_f);
+                        l2.arg(&att).arg(&n).arg(store.bad());
+                        // SAFETY: att holds the n values the attention just wrote; bad one count.
+                        unsafe { l2.launch(LaunchConfig { grid_dim: ((n as u32).div_ceil(256), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("nonfinite_count"))?;
+                    }
+                } else if let (Some([centre_f, keys_f, queries_f, attn3_f, attn6_f, vscale_f, vbytes_f, attn9_f, attn10_f]), Some((centre, kq, ks, qq, qd))) = (q8, q8_room.as_mut()) {
                     // Level 6 (W-L6a) takes the softmax's exponentials in integers; level 9 and up
                     // sum u8 P x i8 V below, level 10 with the exponentials first-order.
                     let attn_f = if self.warp >= 6 { attn6_f } else { attn3_f };
@@ -7022,14 +7428,20 @@ impl Gpu {
                     let mut guessed: Option<CudaEvent> = None;
                     if let Some((nr, _)) = next_moe {
                         if guess.is_none() {
-                            // SAFETY: the download below writes every float before one is read.
-                            let host = unsafe { self.stream.context().alloc_pinned::<f32>(b * ne) }.map_err(e("pin the guess"))?;
-                            guess = Some((z(b * c.d_model)?, z(n.scores)?, host));
+                            guess = Some((z(b * c.d_model)?, z(n.scores)?, self.guess_host(b * ne)?));
                         }
-                        let (gh, gs, host) = guess.as_mut().expect("made above");
+                        let (gh, gs, held) = guess.as_mut().expect("made above");
+                        let host = held.as_mut().expect("pinned by guess_host");
                         self.rmsnorm_rows(gh, &x, &self.layers[nl].ffn_norm, d, rows)?;
                         self.mat_rows(nr, gh, gs, b)?;
-                        self.stream.memcpy_dtoh(&gs.slice(0..b * ne), host).map_err(e("download the guess"))?;
+                        // Into the first b*ne floats of the pinned memory, which may be longer: the
+                        // stream's own copy would copy its whole length. The event below says when.
+                        let dst = &mut host.as_mut_slice().map_err(e("pinned guess"))?[..b * ne];
+                        let view = gs.slice(0..b * ne);
+                        let (src, _read) = cudarc::driver::DevicePtr::device_ptr(&view, &self.stream);
+                        // SAFETY: dst is pinned host memory of b*ne floats, src b*ne floats on the
+                        // card; it is read only after the event recorded below has completed.
+                        unsafe { cudarc::driver::result::memcpy_dtoh_async(dst, src, self.stream.cu_stream()) }.map_err(e("download the guess"))?;
                         guessed = Some(self.stream.record_event(None).map_err(e("guess event"))?);
                     }
                     cache.defer = stage.is_some();
@@ -7053,10 +7465,10 @@ impl Gpu {
                     // Copy the next layer's guessed experts while this layer's run: their VRAM is
                     // allocated on the compute stream, so they are asked for before this layer's
                     // experts are queued, once this layer's own choices have been admitted.
-                    if let (Some((_, nm)), Some((_, _, host)), Some(st), Some(ev)) = (next_moe, guess.as_mut(), stage.as_mut(), guessed.as_ref()) {
+                    if let (Some((_, nm)), Some((_, _, held)), Some(st), Some(ev)) = (next_moe, guess.as_mut(), stage.as_mut(), guessed.as_ref()) {
                         // The host waits for the guess (its norm, router and download) and no more.
                         ev.synchronize().map_err(e("wait for the guess"))?;
-                        let mut s = host.as_slice().map_err(e("read the guess"))?[..b * ne].to_vec();
+                        let mut s = held.as_ref().expect("pinned by guess_host").as_slice().map_err(e("read the guess"))?[..b * ne].to_vec();
                         // A pruned layer's dropped experts are never fetched (G24).
                         nm.mask(&mut s);
                         let held = |ex: usize| cache.mats.contains_key(&(nl, ex));
@@ -7737,7 +8149,8 @@ impl Gpu {
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
         if self.experts == 0 {
             // A dense forward has no host step inside it: capture it once, then replay it each token,
-            // one launch for every kernel of every layer.
+            // one launch for every kernel of every layer. Any per-token host decision in the captured
+            // decode loop freezes at its first value: per-token state lives on the card.
             if st.graph.is_none() {
                 let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
                 self.stream.begin_capture(mode).map_err(e("begin capture"))?;
@@ -7769,7 +8182,8 @@ impl Gpu {
     /// position is read from `st.pos` on the device; nothing here depends on it.
     fn layers_on(&self, st: &mut State, net: &Qwen3, file: &[u8]) -> Result<(), String> {
         // A token is cut where the host chooses where a MoE layer's experts run; the spans between
-        // the cuts are the card's alone, so with moe_graph each is captured once and replayed.
+        // the cuts are the card's alone, so with moe_graph each is captured once and replayed. Any
+        // per-token host decision inside a captured span freezes at its first value.
         let graphs = self.moe_graph && self.experts > 0;
         let mut after = None;
         if graphs {
@@ -8107,6 +8521,8 @@ pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
 
 #[path = "gpu_planar.rs"]
 mod planar;
+#[path = "gpu_stored.rs"]
+mod stored;
 /// The highest warp level whose decode read gears the card runs over a planar cache.
 pub const PLANAR_READ_TO: u8 = planar::READ_TO;
 

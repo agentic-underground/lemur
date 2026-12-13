@@ -4135,6 +4135,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_moe_prompt_read_as_a_wavefront_with_a_routing_guess_finishes() {
+        let _card = crate::gpu::card_alone();
+        // Two chunks in flight, each guessing the next layer's routing into pinned memory while the
+        // expert cache admits its own layer's choices: neither may wait on what the other holds.
+        // Run on a thread of its own, so a deadlock fails here instead of hanging the suite.
+        let mut rnd = xorshift(0x5ade_a4ea_d0f0_0003);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let expert_bytes: u64 = net.moe_layers().iter().map(|m| m.experts as u64 * m.expert(0).iter().map(|w| w.bytes() as u64).sum::<u64>()).sum();
+        gpu.cache_experts(expert_bytes, None).unwrap();
+        gpu.begin(1024).unwrap();
+        let prompts: Vec<Vec<u32>> = (0..6).map(|_| (0..512).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for tokens in &prompts {
+                let mut s = net.session(1024, KvType::F32);
+                gpu.prompt_begins(tokens.len());
+                net.prefill_gpu(&file, &gpu, &mut s, tokens, 64).unwrap();
+                gpu.prompt_done(tokens.len());
+            }
+            let _ = tx.send(gpu.expert_stats());
+        });
+        let st = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("six prompts of eight wavefront chunks did not finish in 60 s: a deadlock");
+        assert!(st.prefetched > 0, "no expert was copied ahead on the guess, so the guess is not under test: {st:?}");
+    }
+
+    #[test]
+    fn a_placed_moe_model_pins_its_routing_guess_while_loading_and_keeps_it_across_prompts() {
+        let _card = crate::gpu::card_alone();
+        // The host memory each chunk's guess at the next layer's routing comes down into is pinned
+        // once, with the staging ring, and every prompt reuses it.
+        let mut rnd = xorshift(0x5ade_a4ea_d0f0_0002);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
+        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g,
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let at_load = gpu.guess_pinned();
+        assert_eq!(at_load.len(), 2, "the routing guess is pinned inside the first prompt, after READY, not once a chunk in flight while loading");
+        // Room for every expert: a copy ahead is admitted only into room the cache has free, and
+        // never evicts, so a cache the current layer's choices fill admits none.
+        let expert_bytes: u64 = net.moe_layers().iter().map(|m| m.experts as u64 * m.expert(0).iter().map(|w| w.bytes() as u64).sum::<u64>()).sum();
+        gpu.cache_experts(expert_bytes, None).unwrap();
+        gpu.begin(384).unwrap();
+        for prompt in 0..2 {
+            let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+            let mut s = net.session(384, KvType::F32);
+            net.prefill_gpu(&file, &gpu, &mut s, &tokens, 64).unwrap();
+            gpu.prompt_done(tokens.len());
+            assert_eq!(gpu.guess_pinned(), at_load, "prompt {prompt} pinned a routing guess of its own");
+        }
+        let st = gpu.expert_stats();
+        assert!(st.prefetched > 0, "no expert was copied ahead on the guess, so the guess is not under test: {st:?}");
+    }
+
+    #[test]
     fn experts_copied_from_the_pinned_arena_read_the_prompt_to_the_same_bits_as_experts_repacked_as_they_go() {
         let _card = crate::gpu::card_alone();
         // With no budget every expert is copied for its chunk, with room for three residents are
