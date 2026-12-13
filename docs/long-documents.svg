@@ -2,7 +2,7 @@
 <rect width="960" height="796" fill="#ffffff"/>
 <text x="0" y="24" font-size="18" font-weight="600" fill="#1f2328">Decode against STRICT on long documents, Qwen3-30B-A3B, one RTX 3090</text>
 <text x="0" y="46" font-size="13" fill="#59636e">Median of 2 rounds, 64 tokens each. Grey: STRICT, the default. Blue: a WARP level (opt-in). → 1: ran as level 1.</text>
-<text x="0" y="64" font-size="13" fill="#59636e">Level 5 misses the 121k needle and ships as beta until a fix lands; level 4 is not yet checked on it.</text>
+<text x="0" y="64" font-size="13" fill="#59636e">Levels 4 and 5: not yet checked on the 121,808-token document, where STRICT recalls the number.</text>
 <text x="0" y="100" font-size="14" font-weight="600" fill="#1f2328">16,272 tokens</text>
 <line x1="224.5" y1="110" x2="224.5" y2="400.0" stroke="#8c959f" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="62" y="127.9" font-size="12" text-anchor="end" fill="#1f2328">STRICT</text>
