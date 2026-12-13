@@ -912,9 +912,103 @@ extern "C" __global__ void attn_partial(float* part, const float* q, const float
                                         int nh, int nkv, int hd, const int* posp, float scale, int S) {
     attn_partial_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
 }
+// attn_partial_t's arithmetic to the bit, for an f16 cache, heads of 128, G <= 8 and 256 threads: the
+// run's K and V rows come into shared at its start, 16 bytes a load and every load of a thread issued
+// before any is used, so the cache streams instead of waiting a row at a time; a warp scores its
+// positions against all G heads at once; and a thread sums one dimension of V for heads jh, jh + 2,
+// ..., as attn_partial_t's stride of 256 hands them out, each value of V read from shared once.
+__device__ __forceinline__ void attn_partial_h128(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                  int nh, int nkv, const int* posp, float scale, int S) {
+    __shared__ __align__(16) unsigned short ks[ATT_RUN_LONG * 128];
+    __shared__ __align__(16) unsigned short vs[ATT_RUN_LONG * 128];
+    __shared__ float sc[8][ATT_RUN_LONG];
+    __shared__ float ml[8][2];
+    const int hd = 128;
+    int kvh = blockIdx.x, s = blockIdx.y, G = nh / nkv, kvd = nkv * hd, n = *posp + blockIdx.z + 1;
+    q += (size_t)blockIdx.z * nh * hd;
+    part += (size_t)blockIdx.z * nh * S * (hd + 2);
+    int R = att_run(n), t0 = s * R;
+    if (t0 >= n) return;
+    int L = min(n, t0 + R) - t0;
+    // A row is 16 loads of 16 bytes; ATT_RUN_LONG rows are 4 a thread for K and 4 for V.
+    uint4 kr4[4], vr4[4];
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int i = threadIdx.x + 256 * u, t = i >> 4;
+        if (t < L) {
+            size_t o = (size_t)(t0 + t) * kvd + kvh * hd + (i & 15) * 8;
+            kr4[u] = *(const uint4*)&kc[o];
+            vr4[u] = *(const uint4*)&vc[o];
+        }
+    }
+    // A lane's query values, the same for every position it scores: dimensions lane + 32i of each head.
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    float qr[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) qr[j][i] = j < G ? q[(kvh * G + j) * hd + lane + 32 * i] : 0.0f;
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int i = threadIdx.x + 256 * u;
+        if ((i >> 4) < L) {
+            ((uint4*)ks)[i] = kr4[u];
+            ((uint4*)vs)[i] = vr4[u];
+        }
+    }
+    __syncthreads();
+    for (int t = w; t < L; t += 8) {
+        float kr[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) kr[i] = kv_ld(ks, t * 128 + lane + 32 * i);
+        float a[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            a[j] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) a[j] = fmaf(qr[j][i], kr[i], a[j]);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int j = 0; j < 8; j++) a[j] = a[j] + __shfl_down_sync(0xffffffffu, a[j], o);
+        if (lane == 0)
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                if (j < G) sc[j][t] = a[j] * scale;
+    }
+    __syncthreads();
+    if (threadIdx.x < G) {
+        int j = threadIdx.x;
+        float m = -3.0e38f, l = 0.0f;
+        for (int t = 0; t < L; t++) m = fmaxf(m, sc[j][t]);
+        for (int t = 0; t < L; t++) { float e = LX_EXP(sc[j][t] - m); sc[j][t] = e; l = l + e; }
+        ml[j][0] = m;
+        ml[j][1] = l;
+    }
+    __syncthreads();
+    int d = threadIdx.x & 127, jh = threadIdx.x >> 7;
+    float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int t = 0; t < L; t++) {
+        float v = kv_ld(vs, t * 128 + d);
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+            if (jh + 2 * u < G) a[u] = fmaf(sc[jh + 2 * u][t], v, a[u]);
+    }
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int j = jh + 2 * u;
+        if (j < G) {
+            float* p = part + ((size_t)(kvh * G + j) * S + s) * (hd + 2);
+            p[2 + d] = a[u];
+            if (d == 0) { p[0] = ml[j][0]; p[1] = ml[j][1]; }
+        }
+    }
+}
 extern "C" __global__ void attn_partial_h(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
                                           int nh, int nkv, int hd, const int* posp, float scale, int S) {
-    attn_partial_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
+    if (hd == 128 && nh / nkv <= 8 && blockDim.x == 256) attn_partial_h128(part, q, kc, vc, nh, nkv, posp, scale, S);
+    else attn_partial_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
 }
 
 // A chunk's attention for hd == 128, its B rows at positions *posp.., written to att directly: one
@@ -2917,6 +3011,23 @@ impl Stager {
 }
 
 impl Ring {
+    /// A copy stream of its own, and STAGE_SLOTS pinned slots each as large as the largest of an
+    /// expert of `m`'s matrices.
+    fn new(compute: &Arc<CudaStream>, m: &crate::qwen3::Moe) -> Result<Ring, String> {
+        let slot_bytes = m.expert(0).iter().map(|x| x.bytes()).max().unwrap_or(0);
+        let ctx = compute.context();
+        let copy = ctx.new_stream().map_err(e("create copy stream"))?;
+        let mut slots = Vec::with_capacity(STAGE_SLOTS);
+        for _ in 0..STAGE_SLOTS {
+            // SAFETY: a slot is written in full before its copy is queued, and never read here.
+            let mut buf = unsafe { ctx.alloc_pinned_with_flags::<u8>(slot_bytes, 0) }.map_err(e("pin a staging slot"))?;
+            let ptr = buf.as_mut_ptr().map_err(e("staging slot"))?;
+            let done = copy.record_event(None).map_err(e("staging event"))?;
+            slots.push((buf, ptr, done));
+        }
+        Ok(Ring { copy, slots, slot_bytes, next: 0, mats_copied: 0 })
+    }
+
     /// Lay `mats` out in the ring and copy them into `dst` on the copy stream, or copy them straight
     /// from `arena` where it holds them; the returned event fires once all three have landed, and a
     /// kernel reading `dst` must wait on it.
@@ -3800,6 +3911,18 @@ struct ExpertCache {
     /// Layers whose residents changed since decode's tables of them were last written
     /// ([`Gpu::write_tables`]); an evicted expert's VRAM must leave its table before a span runs.
     changed: std::collections::BTreeSet<usize>,
+    /// Decode's warm fill: experts the prompt chose that the card does not hold, most chosen
+    /// first, still to be copied to fill the budget ([`ExpertCache::warm_issue`]).
+    warm: std::collections::VecDeque<(usize, usize)>,
+    /// The queue is built at decode's first token, from the prompt's counts.
+    warm_due: bool,
+    /// The batch whose copies the last decode token started: each expert's matrices, bytes and
+    /// the event that fires once they have landed. They join the residents at the next token.
+    warming: Vec<((usize, usize), [DevMat; 3], u64, CudaEvent)>,
+    /// The warm fill's copy stream and pinned slots, kept only while it has copies to make.
+    warm_ring: Option<Ring>,
+    /// Warm copies started in the token being decoded.
+    warm_this_token: usize,
 }
 
 /// What copying one 30B expert to the card costs a prompt, in microseconds: 1,880.4 ms for 4,460
@@ -3960,6 +4083,12 @@ pub struct ExpertStats {
     pub card_routed: u64,
     /// Experts decode ran with gate and up as their rotated 4-bit rows (level 10, `Gpu::experts_q4h`).
     pub q4h_runs: u64,
+    /// Experts decode's warm fill copied to the card after the first token, and their bytes.
+    pub warm: u64,
+    pub warm_bytes: u64,
+    /// Where the warm fill stopped: the experts' bytes held then, and why — [`WARM_BUDGET_FULL`],
+    /// [`WARM_CARD_FULL`] or [`WARM_ALL_HELD`]. None while it runs, or when there was none.
+    pub warm_end: Option<(u64, u8)>,
     /// The card's experts are the 4-bit gear's (`Gpu::experts_q4`); those on the CPU stay Q8_0.
     pub q4: bool,
 }
@@ -3980,6 +4109,8 @@ impl ExpertStats {
             prefetched: self.prefetched - earlier.prefetched,
             card_routed: self.card_routed - earlier.card_routed,
             q4h_runs: self.q4h_runs - earlier.q4h_runs,
+            warm: self.warm - earlier.warm,
+            warm_bytes: self.warm_bytes - earlier.warm_bytes,
             ..*self
         }
     }
@@ -3995,6 +4126,28 @@ const COPY_PRICE: u32 = 11;
 /// than COPY_PRICE, because decode waits for it. On a 3090 the 30B decoded slower filling with 256
 /// positions left (39.1 against 52.6 tok/s) and faster with 1024 (60.4 against 57.1).
 const FILL_PRICE: u32 = 32;
+
+/// Experts decode's warm fill starts copying after each MoE span is launched, while the host would
+/// otherwise wait for the card: staging one on the host costs about what a span takes on the card.
+/// Each is used from the token after the one that started it, the compute stream waiting for its
+/// copy, so where an expert runs depends on the token count alone, never on how fast a copy went.
+const WARM_PER_STOP: usize = 2;
+
+/// Warm copies each decode token starts: up to [`WARM_PER_STOP`] at each MoE stop, and the rest after
+/// the token's last span is launched, before its final wait. A fixed count, so where an expert runs
+/// depends on the token count alone. 0, the default, is no warm fill; `LEMUR_WARM_PER_TOKEN=N` asks
+/// for N. Off until the speed campaign shows a count whose first tokens are no slower without it.
+const WARM_PER_TOKEN: usize = 0;
+
+fn warm_per_token() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LEMUR_WARM_PER_TOKEN").ok().and_then(|v| v.parse().ok()).unwrap_or(WARM_PER_TOKEN))
+}
+
+/// Why decode's warm fill stopped, in [`ExpertStats::warm_end`].
+pub const WARM_BUDGET_FULL: u8 = 0;
+pub const WARM_CARD_FULL: u8 = 1;
+pub const WARM_ALL_HELD: u8 = 2;
 
 impl ExpertCache {
     /// The VRAM the run asked its experts to stay within (`--vram-experts`, or the placement's).
@@ -4036,6 +4189,107 @@ pub fn expert_limit(asked: u64, q4_total: u64) -> u64 {
     match (asked, q4_total) {
         (0, t) | (t, 0) => t,
         (a, t) => a.min(t),
+    }
+}
+
+impl ExpertCache {
+    /// Decode's warm fill, at the start of each decode token. The batch the last token started
+    /// joins the residents (the compute stream waits for its copies first), and at the first
+    /// token the queue is built from the prompt's counts. Not with the 4-bit gears, which stream
+    /// every expert anyway. [`ExpertCache::warm_issue`] starts the copies.
+    fn warm_land(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
+        self.warm_this_token = 0;
+        for (k, mats, bytes, landed) in std::mem::take(&mut self.warming) {
+            stream.wait(&landed).map_err(e("warm wait"))?;
+            self.mats.insert(k, (mats, bytes));
+            self.changed.insert(k.0);
+        }
+        if std::mem::take(&mut self.warm_due) && self.q4.is_none() && self.q4h.is_none() && self.budget > 0 {
+            let mut order: Vec<usize> = (0..self.uses.len()).filter(|&i| self.uses[i] > 0).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(self.uses[i]), i));
+            let pl = self.per_layer;
+            self.warm = order.into_iter().map(|i| (i / pl, i % pl)).filter(|k| !self.mats.contains_key(k)).collect();
+            if self.warm.is_empty() {
+                self.stats.warm_end = Some((self.held, WARM_ALL_HELD));
+            }
+        }
+        if self.warm.is_empty() && self.warming.is_empty() {
+            // Nothing left to copy or land: the fill's pinned slots and stream go.
+            self.warm_ring = None;
+        }
+        Ok(())
+    }
+
+    /// Start copying the next `n` experts of the warm fill on its own stream, while the budget and
+    /// the card have room; each joins the residents at the next token's [`ExpertCache::warm_land`].
+    fn warm_issue(&mut self, stream: &Arc<CudaStream>, file: &[u8], net: &Qwen3, n: usize) -> Result<(), String> {
+        if self.warm.is_empty() {
+            return Ok(());
+        }
+        let arena = self.arena.clone();
+        let mut started = 0;
+        while started < n {
+            let Some((li, ex)) = self.warm.pop_front() else {
+                self.stats.warm_end.get_or_insert((self.held, WARM_ALL_HELD));
+                break;
+            };
+            let Some(crate::qwen3::Ffn::Moe(m)) = net.layers.get(li).map(|l| &l.ffn) else { continue };
+            if self.mats.contains_key(&(li, ex)) {
+                continue;
+            }
+            let bytes = self.expert_bytes(li, ex, m);
+            if self.held + bytes > self.budget {
+                self.stats.warm_end = Some((self.held, WARM_BUDGET_FULL));
+                self.warm.clear();
+                break;
+            }
+            let mut mats = Vec::with_capacity(3);
+            for x in m.expert(ex) {
+                match dev_alloc(stream, x) {
+                    Ok(d) => mats.push(d),
+                    Err(err) if err.contains("CUDA_ERROR_OUT_OF_MEMORY") => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            let Ok(mut mats) = <[DevMat; 3]>::try_from(mats) else {
+                // The card is full short of the budget: the fill stops where it is.
+                self.stats.warm_end = Some((self.held, WARM_CARD_FULL));
+                self.warm.clear();
+                break;
+            };
+            if self.warm_ring.is_none() {
+                self.warm_ring = Some(Ring::new(stream, m)?);
+            }
+            let ring = self.warm_ring.as_mut().expect("made above");
+            // The copy may not write the matrices before the compute stream has allocated them.
+            ring.copy.join(stream).map_err(e("warm wait"))?;
+            let landed = ring.fill(file, m.expert(ex), &mut mats, arena.as_deref())?;
+            self.held += bytes;
+            self.stats.uploaded += 1;
+            self.stats.uploaded_bytes += bytes;
+            self.stats.warm += 1;
+            self.stats.warm_bytes += bytes;
+            self.warming.push(((li, ex), mats, bytes, landed));
+            started += 1;
+            self.warm_this_token += 1;
+        }
+        if self.warm.is_empty() && self.warming.is_empty() {
+            self.warm_ring = None;
+        }
+        Ok(())
+    }
+
+    /// A prompt begins: the warm fill's copies in flight land now, on the host, and what was
+    /// still queued is dropped; the next prompt's end queues its own.
+    fn warm_stop(&mut self) {
+        for (k, mats, bytes, landed) in std::mem::take(&mut self.warming) {
+            let _ = landed.synchronize();
+            self.mats.insert(k, (mats, bytes));
+            self.changed.insert(k.0);
+        }
+        self.warm.clear();
+        self.warm_due = false;
+        self.warm_ring = None;
     }
 }
 
@@ -4317,6 +4571,15 @@ impl ExpertCache {
         let i = li * self.per_layer + ex;
         if self.mats.contains_key(&(li, ex)) {
             self.stats.in_vram += 1;
+            return Ok(());
+        }
+        // Its warm copy is in flight: it joins the residents at the next token, not before.
+        if self.warming.iter().any(|w| w.0 == (li, ex)) {
+            if left.is_none() {
+                self.stats.for_a_chunk += 1;
+            } else {
+                self.stats.on_cpu += 1;
+            }
             return Ok(());
         }
         // The 4-bit gear streams every expert in at its first choice and keeps it: the copy always
@@ -5282,7 +5545,9 @@ impl Gpu {
     /// A prompt of `prompt_tokens` tokens is about to be read in chunks: its length bounds the share
     /// of it an expert the CPU runs may be chosen by ([`CPU_EXPERT_SHARE`]).
     pub fn prompt_begins(&self, prompt_tokens: usize) {
-        self.cache.lock().unwrap().prompt_rows = Some(prompt_tokens);
+        let mut c = self.cache.lock().unwrap();
+        c.warm_stop();
+        c.prompt_rows = Some(prompt_tokens);
     }
 
     /// A prompt of `prompt_tokens` tokens has been read and decode begins: from here the prompt's
@@ -5300,6 +5565,7 @@ impl Gpu {
             c.stats.mats_copied += st.ring.mats_copied;
         }
         c.at_decode = Some(c.stats);
+        c.warm_due = warm_per_token() > 0;
     }
 
     /// Start copying expert `ex` of layer `li` to the card before the prompt reaches its layer, if
@@ -7171,7 +7437,13 @@ impl Gpu {
             }
             st.graph.as_ref().expect("captured above").0.launch().map_err(e("launch forward"))?;
         } else {
-            self.cache.lock().unwrap().left = st.cap - pos;
+            {
+                let mut cache = self.cache.lock().unwrap();
+                cache.left = st.cap - pos;
+                if cache.prompt_rows.is_none() && cache.at_decode.is_some() {
+                    cache.warm_land(&self.stream)?;
+                }
+            }
             self.layers_on(st, net, file)?;
         }
         if head.is_some() {
@@ -7210,13 +7482,29 @@ impl Gpu {
             };
             match stop {
                 Some(li) => {
+                    {
+                        // The span is on the card: stage the next warm copies while it runs.
+                        let mut c = self.cache.lock().unwrap();
+                        if c.prompt_rows.is_none() && c.at_decode.is_some() {
+                            let n = WARM_PER_STOP.min(warm_per_token().saturating_sub(c.warm_this_token));
+                            c.warm_issue(&self.stream, file, net, n)?;
+                        }
+                    }
                     self.moe_host_on(st, net, file, li)?;
                     if graphs {
                         self.write_tables(st, &mut self.cache.lock().unwrap())?;
                     }
                     after = Some(li);
                 }
-                None => break,
+                None => {
+                    // The token's last span is on the card: the rest of this token's warm copies.
+                    let mut c = self.cache.lock().unwrap();
+                    if c.prompt_rows.is_none() && c.at_decode.is_some() {
+                        let n = warm_per_token().saturating_sub(c.warm_this_token);
+                        c.warm_issue(&self.stream, file, net, n)?;
+                    }
+                    break;
+                }
             }
         }
         Ok(())
@@ -10616,6 +10904,44 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
                          tp * 1e3, bytes / tp / 1e9, tc * 1e3, both * 1e3, both * 48e3);
             }
         }
+    }
+
+    /// BS-09's bar: STRICT's decode partial (attn_partial_h) at 121,716 cached positions of the 30B
+    /// at least 1.30x as fast as main's copy, the two timed alternating (a first discarded pair, then
+    /// main, this, main, this) and compared slot for slot: 41 ms a token over 48 layers, from 53. Its
+    /// bits are a_faster_decode_attention_keeps_every_bit_of_mains'.  just remote quiet gpu-test decode_partial_bar
+    #[test]
+    #[ignore]
+    fn decode_partial_bar() {
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx(format!("{}\n{ATTN_DECODE_MAIN}", super::KERNELS)).unwrap()).unwrap();
+        let f = |s: &str| m.load_function(s).unwrap();
+        let (pm, pn) = (f("attn_partial_main_h"), f("attn_partial_h"));
+        let stream = ctx.new_stream().unwrap();
+        let time = |reps: usize, f: &dyn Fn()| -> f64 {
+            f();
+            stream.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t.elapsed().as_secs_f64() / reps as f64
+        };
+        let n = 121_716usize;
+        let (q, kc, vc) = flash_inputs(7, 32, 4, n - 1, 1);
+        let d = decode_in(&stream, &q, &kc, &vc, n, true);
+        let part = stream.alloc_zeros::<f32>(32 * super::att_runs(n) * 130).unwrap();
+        let main = || decode_partial(&stream, &pm, &d, &part);
+        let this = || decode_partial(&stream, &pn, &d, &part);
+        let (_, _) = (time(20, &main), time(20, &this));
+        let (m1, t1, m2, t2) = (time(20, &main), time(20, &this), time(20, &main), time(20, &this));
+        let r = (m1 + m2) / (t1 + t2);
+        let bytes = (2 * n * 4 * 128 * 2) as f64;
+        println!("decode_partial_bar n {n}: main {:.3} / {:.3} ms · this {:.3} / {:.3} ms ({:.0} GB/s) · {r:.2}x · 48 layers {:.1} -> {:.1} ms",
+                 m1 * 1e3, m2 * 1e3, t1 * 1e3, t2 * 1e3, bytes * 2.0 / (t1 + t2) / 1e9, (m1 + m2) * 24e3, (t1 + t2) * 24e3);
+        assert!(r >= 1.30, "at 121,716 attn_partial_h is {r:.2}x main's, under BS-09's 1.30x");
     }
 
     /// BS-12's first step (INV-25): what a STRICT verify of k rows costs in attention on one layer of
