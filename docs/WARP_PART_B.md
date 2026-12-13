@@ -140,8 +140,8 @@ calibrated by the first long run at level 1 and frozen before level 3's gears ar
 
 ## The assumption ledger
 
-These are assumptions the designs rest on. **TUNE runs the probes, and none has reported yet.** So
-a verdict below comes from a source, an existing log or arithmetic, and "unprobed" means TUNE has not
+These are assumptions the designs rest on. **None of the probes has reported yet.** So
+a verdict below comes from a source, an existing log or arithmetic, and "unprobed" means no probe has
 measured it.
 
 **STRICT** ([§4](part-b/design-strict.md#4-invariant-ledger-extended)):
@@ -190,10 +190,32 @@ What would change the designs, cheapest first:
 [STRICT §6](part-b/design-strict.md#6-what-a-probe-result-changes),
 [WARP §10](part-b/design-warp.md#10-what-would-change-this-document-cheapest-first).
 
+## Goal
+
+**Every open Part B item, STRICT and WARP, is built and merged into lemur first; together they are the
+Part B beta. Then one speed campaign measures the whole beta, and its analysis decides what is kept.**
+An item lands when it builds and lemur's checks pass; no item gets a speed run of its own. A design whose
+own census or probe rules it out is still dropped, with the number, rather than built. Out of the build:
+BS-05, which is built (above); BS-06, built and not used, which the analysis re-scopes or drops; and
+BS-12, parked by its own measurement.
+
 ## Order
 
-1. Measurements that need no build: BS-15, WB01, BS-02, BS-03, and the TUNE probes.
-2. STRICT: BS-01, BS-05 and BS-06, then BS-07 to BS-14.
-3. WARP: WB02 to WB04 and WB12 first, then WB05 to WB11.
+1. **The build.** An item that a census can rule out waits for that census: BS-08, BS-10 and BS-14 wait
+   on BS-04; WB06 to WB09 and WB11 on WB03; every long-document gear above level 1 on WB12, the long
+   sense rail; WB10 on WB04. WB02, which saves a read document's cache and loads it again so that a
+   second question needs no second read, comes early, because it is useful on its own and WB03 and WB12
+   build on it.
+2. **The campaign, once the last item merges.** Every long row (16,245, 32,640, 65,486 and 121,700
+   tokens), first token and decode, at STRICT and at every level, with alternated runs and each level's
+   sense-rail verdict beside its row; one profiler session on STRICT's attention; then, item by item,
+   the measured gain against the expected one, and keep, sharpen or pare back.
+3. **Rival re-races** come after the campaign, one model size at a time, and only where STRICT already
+   leads.
 
-Each item is proven on the card, timed from ready, against the previous main.
+## Loops
+
+**On these pages a loop is a repeating ending:** the end of an answer repeats itself. A phrase that
+recurs a few times is not a loop on its own. Loops are a problem to fix, not to excuse, including loops
+STRICT itself writes on the same text. Whether a loop STRICT shares should still be excused in a
+published verdict is not yet decided, so no verdict on these pages has changed because of this section.
