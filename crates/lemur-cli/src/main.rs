@@ -1659,6 +1659,12 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
             }
         }
     }
+    // A prompt as long as the planar length is read by level 3's long-document gears: the level in
+    // force counts them.
+    if model.warp_planar_from().is_some() {
+        let n = prompt_ids(&model, a).len();
+        model.set_prompt_len(n);
+    }
     // The level in force, as one field a script reads whatever the sentences above it say.
     eprintln!("lemur: warp_level={}", model.warp_level());
     if let Some((ran, held)) = model.warp_ran() {

@@ -100,6 +100,8 @@ pub struct Model {
     /// The prompt length from which warp level 3 and up rewrite the cache as planar int8
     /// (`set_warp_planar_from`).
     planar_from: usize,
+    /// The length of the prompt this run will read (`set_prompt_len`), where the caller knows it.
+    prompt_len: Option<usize>,
     /// The planar quantiser's sub-gears (`set_warp_planar_gears`): both off.
     planar_gears: planar::Gears,
     /// What the last prompt's cache became when it went planar (`planar_ran`).
@@ -414,6 +416,7 @@ impl Model {
             teal: None,
             draft: None,
             planar_from: PLANAR_FROM,
+            prompt_len: None,
             planar_gears: planar::Gears::default(),
             planar_made: std::sync::Mutex::new(None),
             stored_keys: std::sync::Mutex::new(None),
@@ -850,6 +853,12 @@ impl Model {
         self.planar_from = tokens;
     }
 
+    /// The length of the prompt this run will read, so `warp_level` counts level 3's long-document
+    /// gears (the planar cache, WB04) where that prompt reaches the planar length on a card.
+    pub fn set_prompt_len(&mut self, tokens: usize) {
+        self.prompt_len = Some(tokens);
+    }
+
     /// The planar quantiser's sub-gears: Hadamard rotation and position-keyed dither, both off
     /// unless the census earns them (design-warp.md WB04's falsifiers).
     pub fn set_warp_planar_gears(&mut self, gears: planar::Gears) {
@@ -1229,9 +1238,12 @@ impl Model {
         let pruned = if self.pruned > 0 { 7 } else { 0 };
         // The experts' rotated 4-bit gate and up (`warp_rotated_experts`, taken) is level 10.
         let experts = if self.experts_q4h_took { 10 } else { 0 };
+        // A card prompt as long as the planar length is read by level 3's long-document gears.
+        let long = self.prompt_len.zip(self.warp_planar_from()).is_some_and(|(n, from)| self.gpu.is_some() && n >= from);
+        let long = if long { 3 } else { 0 };
         // The experts the CPU runs beside the card take `quant::matmul_expert` at the CPU's level.
         let beside = if self.cpu_runs_card_experts() { expert_cpu_level(qwen3::cpu_warp_level()) } else { 0 };
-        card.max(cpu).max(routed).max(q4).max(pruned).max(experts).max(beside)
+        card.max(cpu).max(routed).max(q4).max(pruned).max(experts).max(beside).max(long)
     }
 
     /// Whether the CPU runs some of the experts of the card's MoE layers (`gpu::Gpu::cpu_experts`):

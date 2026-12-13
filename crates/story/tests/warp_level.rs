@@ -139,3 +139,31 @@ fn a_30b_on_a_card_at_level_2_scores_a_text_to_level_1s_bits_and_says_1() {
         assert!(err.lines().any(|l| l == ran), "the 30B's level {level} says level 1's arithmetic ran:\n{err}");
     }
 }
+
+/// A 30B prompt at level 3 as long as the planar length is read by level 3's long-document gears (the
+/// planar int8 cache, WB04), so the run says level 3, never that no gear above level 1 runs.
+/// --warp-planar-from brings that length down to this short passage.
+#[test]
+fn a_30b_long_prompt_at_level_3_says_3_when_its_long_document_gears_run() {
+    const MOE_FILE: &str = "Qwen3-30B-A3B-Q8_0.gguf";
+    let _file = story::model_lock(MOE_FILE);
+    let path = match model(MOE_FILE) {
+        Ok(p) => p,
+        Err(skip) => return println!("{skip}"),
+    };
+    if !Command::new("nvidia-smi").arg("-L").output().map(|o| o.status.success()).unwrap_or(false) {
+        return println!("SKIPPED — no NVIDIA GPU answers nvidia-smi");
+    }
+    let m = path.to_str().unwrap();
+    let args = ["run", "--model", m, "--raw", "--max-tokens", "2", "--prompt", PASSAGE, "--vram", "48", "--vram-experts", "0", "--experts-file", "none", "--warp-speed=3", "--warp-planar-from", "16"];
+    let out = Run::spawn(Command::new(lemur_bin()).args(args)).wait();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "lemur exited {:?}\n{err}", out.status);
+    if err.contains("lemur: warp_level=0") {
+        return println!("SKIPPED — warp did not take on this card (it needs mma over s8)");
+    }
+    assert!(err.lines().any(|l| l.starts_with("lemur: --warp-speed: planar int8 cache ran:")), "the passage is past the planar length, so the planar cache runs:\n{err}");
+    assert!(!err.lines().any(|l| l.contains("runs level 1's arithmetic")), "level 3's gear ran, so the run does not say level 1's arithmetic ran:\n{err}");
+    let levels: Vec<&str> = err.lines().filter_map(|l| l.strip_prefix("lemur: warp_level=")).collect();
+    assert_eq!(levels, ["3"], "the level in force is 3:\n{err}");
+}
