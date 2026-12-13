@@ -85,6 +85,11 @@ impl KvRegion {
         let _ = view.leak();
     }
 
+    /// The bytes `map_bytes(from, to)` would map: the segments holding any of `from..to` not mapped yet.
+    pub fn unmapped_bytes(&self, from: usize, to: usize) -> usize {
+        (from / self.seg..to.div_ceil(self.seg)).filter(|&s| !self.is_mapped(s)).count() * self.seg
+    }
+
     /// Maps every segment that holds any of the bytes `from..to`.
     pub fn map_bytes(&mut self, from: usize, to: usize) -> Result<(), String> {
         for s in from / self.seg..to.div_ceil(self.seg) {

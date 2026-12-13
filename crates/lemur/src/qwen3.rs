@@ -4263,18 +4263,9 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn four_bit_experts_streamed_from_their_records_give_the_bits_of_the_same_weights_widened_to_q8_0() {
-        let _card = crate::gpu::card_alone();
-        // Every expert of the tiny model gets random Q4_0 weights in a record. A second file holds the
-        // same weights widened to Q8_0 (q - 8, the same scale) where the GGUF keeps its experts. The
-        // 4-bit gear on the ORIGINAL file — whose experts are other weights entirely — must read the
-        // prompt, fill the cache and decode to the bits of the widened file run the default way: so it
-        // multiplies the records, not the GGUF, and every 4-bit kernel matches its twin. In chunks of
-        // 64 and of 256, exact and under warp's int8 prompt where the card has it.
-        let mut rnd = xorshift(0x57a6_ed0c_0de0_0005);
-        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
-        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+    /// Random Q4_0 records for every expert of `net`'s MoE layers, and a copy of `file` holding the
+    /// same weights widened to Q8_0 (q - 8, the same scale) where the GGUF keeps its experts.
+    fn q4_records(net: &Qwen3, file: &[u8], rnd: &mut impl FnMut() -> u64) -> (std::sync::Arc<dyn crate::gpu::Q4Source>, Vec<u8>) {
         let mut q4_blocks = |n: usize| -> Vec<u8> {
             (0..n)
                 .flat_map(|_| {
@@ -4293,7 +4284,7 @@ pub(crate) mod tests {
                 .collect()
         };
         let mut recs = std::collections::HashMap::new();
-        let mut widened = file.clone();
+        let mut widened = file.to_vec();
         for (li, l) in net.layers.iter().enumerate() {
             let Ffn::Moe(m) = &l.ffn else { continue };
             for ex in 0..m.experts {
@@ -4310,7 +4301,22 @@ pub(crate) mod tests {
                 recs.insert((li, ex), (rec, ranges.try_into().unwrap()));
             }
         }
-        let src: std::sync::Arc<dyn crate::gpu::Q4Source> = std::sync::Arc::new(Q4Records(recs));
+        (std::sync::Arc::new(Q4Records(recs)), widened)
+    }
+
+    #[test]
+    fn four_bit_experts_streamed_from_their_records_give_the_bits_of_the_same_weights_widened_to_q8_0() {
+        let _card = crate::gpu::card_alone();
+        // Every expert of the tiny model gets random Q4_0 weights in a record. A second file holds the
+        // same weights widened to Q8_0 (q - 8, the same scale) where the GGUF keeps its experts. The
+        // 4-bit gear on the ORIGINAL file — whose experts are other weights entirely — must read the
+        // prompt, fill the cache and decode to the bits of the widened file run the default way: so it
+        // multiplies the records, not the GGUF, and every 4-bit kernel matches its twin. In chunks of
+        // 64 and of 256, exact and under warp's int8 prompt where the card has it.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0005);
+        let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
+        let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let (src, widened) = q4_records(&net, &file, &mut rnd);
         for warp in [false, true] {
             for chunk in [64, 256] {
                 let mut runs = Vec::new();
@@ -4357,6 +4363,56 @@ pub(crate) mod tests {
                 assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "warp {warp}, chunks of {chunk}: the KV cache");
             }
         }
+    }
+
+    #[test]
+    fn a_prompt_without_room_for_every_4_bit_expert_runs_its_rarely_chosen_ones_on_the_cpu_as_q8_0_does() {
+        let _card = crate::gpu::card_alone();
+        // Level 5 on a card with room for only some of its 4-bit records, as the 30B's 121k prompt
+        // leaves 6.6 GB of 15.5. An expert the card cannot keep is copied for its chunk, and again
+        // for every chunk after: one few rows choose must run on the CPU instead, as the Q8_0 experts
+        // of the same file with the same room do. The file holds the records' weights widened to
+        // Q8_0, so the CPU's experts are the card's to the bit: the 4-bit run copies no more experts
+        // than the Q8_0 run, and reads the prompt and decodes to its bits. 64 experts and matrices
+        // 128 wide, so the CPU repeats the card's order.
+        let mut rnd = xorshift(0x57a6_ed0c_0de0_0006);
+        let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 64, 128, 128);
+        let tokens: Vec<u32> = (0..256).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let (src, widened) = q4_records(&net, &file, &mut rnd);
+        let q8_expert: usize = net.moe_layers()[0].expert(0).iter().map(|m| m.bytes()).sum();
+        let budget = 12 * q8_expert as u64;
+        let mut runs = Vec::new();
+        for q4 in [false, true] {
+            let gpu = match Gpu::place(&widened, &net, net.cfg.n_layer, true) {
+                Ok(g) => g,
+                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            };
+            gpu.cache_experts(budget, None).unwrap();
+            if q4 {
+                gpu.experts_q4(&net, src.clone()).unwrap();
+            }
+            gpu.begin(384).unwrap();
+            gpu.prompt_begins(tokens.len());
+            let mut s = net.session(384, KvType::F32);
+            let got = net.prefill_gpu(&widened, &gpu, &mut s, &tokens, 64).unwrap();
+            let (l, k, v) = gpu.on_card(tokens.len()).unwrap();
+            let p = gpu.expert_stats();
+            gpu.prompt_done(tokens.len());
+            let mut said = vec![got];
+            for _ in 0..8 {
+                let t = *said.last().unwrap();
+                said.push(net.next_token_logits(&widened, Some(&gpu), &mut s, t, None, None).unwrap());
+            }
+            println!("4-bit {q4}: the prompt's {} choices: {} in VRAM, {} copied in, {} for a chunk, {} on the CPU; {} matrices copied", p.chosen, p.in_vram, p.copied_in, p.for_a_chunk, p.on_cpu, p.mats_copied);
+            let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            runs.push((said, bits(&l), k.iter().map(|x| bits(x)).collect::<Vec<_>>(), v.iter().map(|x| bits(x)).collect::<Vec<_>>(), p));
+        }
+        let (q8, q4) = (runs[0].4, runs[1].4);
+        assert!(q8.on_cpu > 0, "no Q8_0 expert ran on the CPU, so the room is not short: {q8:?}");
+        assert!(q4.mats_copied <= q8.mats_copied, "the 4-bit run copied {} matrices to the card for the prompt, the Q8_0 run with the same room {}: {q4:?}", q4.mats_copied, q8.mats_copied);
+        assert_eq!(runs[1].0, runs[0].0, "the next token and the 8 decoded after it");
+        assert!(runs[1].1 == runs[0].1, "the prompt's last logits");
+        assert!(runs[1].2 == runs[0].2 && runs[1].3 == runs[0].3, "the KV cache");
     }
 
     #[test]
@@ -4668,6 +4724,56 @@ pub(crate) mod tests {
         assert_eq!(runs[1].1, runs[0].1, "a different number of planar layers");
         assert_eq!(runs[1].0, runs[0].0, "the planes written from the packed cache differ from the f16 one's");
         assert_eq!(runs[1].2, runs[0].2, "decode from the planes made other tokens");
+    }
+
+    #[test]
+    fn a_prompt_whose_packing_does_not_fit_beside_its_cache_decodes_from_the_f16() {
+        let _card = crate::gpu::card_alone();
+        // BS-14 on a full card, as the 0.6B at 50,474 tokens on a 12 GB one: a prompt one segment and
+        // 104 positions long, after which the card is left half the room the slots of its tiles take
+        // beside the f16 cache. The prompt's end packs nothing, and 30 decoded tokens (one tile filled)
+        // are those of the same run on a card that never packs, which the same room holds.
+        let mut rnd = xorshift(0x0b51_4000_0000_00e1);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        net.cfg.ctx_max = cap;
+        let granule = segment * 2 * net.cfg.n_kv * net.cfg.head_dim;
+        let tiles = prompt.len() / crate::kv_pack::TILE_ROWS;
+        let slots = 2 * net.cfg.n_layer * (tiles * net.cfg.n_kv * crate::kv_pack::SLOT_BYTES).div_ceil(granule) * granule;
+        let room = slots / 2;
+        let mut runs = Vec::new();
+        for pack in [false, true] {
+            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
+            gpu.set_kv_pack(pack);
+            gpu.cache_experts(u64::MAX / 2, None).unwrap();
+            gpu.begin_kv(cap, true).unwrap();
+            let mut s = net.session(cap, KvType::F16);
+            let mut history = prompt.clone();
+            gpu.prompt_begins(prompt.len());
+            let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+            let (free, _) = cudarc::driver::result::mem_get_info().unwrap();
+            assert!(free > room, "pack {pack}: the card has {free} bytes free, under the {room} the test leaves");
+            // SAFETY: freed below, before the card is.
+            let ballast = unsafe { cudarc::driver::result::malloc_sync(free - room) }.unwrap();
+            gpu.prompt_done(prompt.len());
+            let at_end = gpu.kv_pack_stats();
+            let mut tokens = Vec::new();
+            let decoded = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |t| {
+                tokens.push(t);
+                tokens.len() < 30
+            });
+            // SAFETY: allocated above, and nothing queued reads it.
+            unsafe { cudarc::driver::result::free_sync(ballast) }.unwrap();
+            decoded.unwrap_or_else(|why| panic!("pack {pack}: decode on a card left {} MiB: {why}", room >> 20));
+            assert_eq!((at_end.packed, at_end.freed_bytes), (0, 0), "pack {pack}: the prompt's end packed with no room for it: {at_end:?}");
+            runs.push(tokens);
+        }
+        assert_eq!(runs[1], runs[0], "the card that packs decoded other tokens");
     }
 
     #[test]

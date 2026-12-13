@@ -4706,6 +4706,14 @@ pub fn expert_limit(asked: u64, q4_total: u64) -> u64 {
 }
 
 impl ExpertCache {
+    /// Whether the 4-bit gear streams every expert to the card and runs none on the CPU: it has
+    /// room for every record. Short of it (asked for less, or the card ran out), an expert the card
+    /// cannot keep would be copied again for every chunk that chooses it, so the prompt's rarely
+    /// chosen ones run on the CPU in Q8_0, as without the gear.
+    fn streams_all(&self) -> bool {
+        self.q4.is_some() && self.budget >= self.q4_total
+    }
+
     /// Decode's warm fill, at the start of each decode token. The batch the last token started
     /// joins the residents (the compute stream waits for its copies first), and at the first
     /// token the queue is built from the prompt's counts. Not with the 4-bit gears, which stream
@@ -5102,9 +5110,10 @@ impl ExpertCache {
             }
             return Ok(());
         }
-        // The 4-bit gear streams every expert in at its first choice and keeps it: the copy always
-        // pays, and nothing is evicted for it.
-        let streams = self.q4.is_some();
+        // The 4-bit gear with room for every record streams each expert in at its first choice and
+        // keeps it: the copy always pays, and nothing is evicted for it. Short of room, its experts
+        // earn their places as Q8_0's do.
+        let streams = self.streams_all();
         if self.budget > 0 && (streams || self.fill_pays(left)) && self.copy_in(stream, file, li, ex, m)? {
             return Ok(());
         }
@@ -5941,6 +5950,44 @@ impl Gpu {
         Ok(())
     }
 
+    /// Tiles `from..tiles` of every half-layer packed into their slots, which are mapped first.
+    fn pack_tiles(&self, st: &mut State, from: usize, tiles: usize) -> Result<(), String> {
+        use crate::kv_pack::{SLOT_BYTES, TILE_ROWS};
+        let (nkv, hd, nl, tcap) = (self.cfg.n_kv, self.cfg.head_dim, self.layers.len(), st.cap.div_ceil(TILE_ROWS));
+        let State { kv_slots, slot_views, kept, kc, vc, .. } = st;
+        let kept = kept.as_mut().expect("made with the slots");
+        let (kvd, tile0) = ((nkv * hd) as i32, from as i32);
+        let cfg = LaunchConfig { grid_dim: ((tiles - from) as u32, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        for i in 0..2 * nl {
+            let (lo, hi) = (from * nkv * SLOT_BYTES, tiles * nkv * SLOT_BYTES);
+            kv_slots[i].map_bytes(lo, hi)?;
+            let cache = if i < nl { &kc[i] } else { &vc[i - nl] };
+            let mut sv = slot_views[i].slice_mut(lo..hi);
+            let mut kv = kept.slice_mut((i * tcap + from) * nkv..(i * tcap + tiles) * nkv);
+            let mut b = self.stream.launch_builder(&self.f.kv_pack_tiles);
+            b.arg(&mut sv).arg(&mut kv).arg(cache).arg(&kvd).arg(&tile0);
+            // SAFETY: the cache holds cap ≥ tiles * 64 positions of kvd halves, heads of 128;
+            // the slots from..tiles are mapped above, and the keep bytes hold tcap * nkv a half-layer.
+            unsafe { b.launch(cfg) }.map_err(e("kv_pack_tiles"))?;
+        }
+        Ok(())
+    }
+
+    /// BS-14 off for the rest of the run: every slot unmapped and given back, and decode reads the f16
+    /// cache, which must be whole (no segment of it freed by a pack). A graph captured with the
+    /// slots' kernels goes with them.
+    fn drop_slots(&self, st: &mut State) {
+        for v in st.slot_views.drain(..) {
+            crate::kv_region::KvRegion::forget(v);
+        }
+        st.kv_slots.clear();
+        st.kept = None;
+        st.packed_tiles = 0;
+        st.slots_live = false;
+        st.graph = None;
+        st.spans.clear();
+    }
+
     /// Packs the full tiles a prompt has written that have no slot yet, every layer's K and V, and
     /// counts which packed and which stayed f16. The f16 stays mapped: decode reads it.
     fn pack_cache(&self, st: &mut State) -> Result<(), String> {
@@ -5954,24 +6001,24 @@ impl Gpu {
             return Ok(());
         }
         let ge = |what: &str| { let what = what.to_string(); move |err: cudarc::driver::DriverError| format!("GPU: {what}: {err:?}") };
-        let State { kv_slots, slot_views, kept, kc, vc, regions, packed_dev, .. } = st;
-        let kept = kept.as_mut().expect("made with the slots");
+        // Every half-layer's slots are mapped before any f16 under them goes, so packing needs their
+        // bytes free beside the whole f16 cache. Where they are not free, or any step of the packing
+        // fails, the run keeps its f16 cache and gives the slots back, as a run that never packs.
         if tiles > from {
-            let (kvd, tile0) = ((nkv * hd) as i32, from as i32);
-            let cfg = LaunchConfig { grid_dim: ((tiles - from) as u32, nkv as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-            for i in 0..2 * nl {
-                let (lo, hi) = (from * nkv * SLOT_BYTES, tiles * nkv * SLOT_BYTES);
-                kv_slots[i].map_bytes(lo, hi)?;
-                let cache = if i < nl { &kc[i] } else { &vc[i - nl] };
-                let mut sv = slot_views[i].slice_mut(lo..hi);
-                let mut kv = kept.slice_mut((i * tcap + from) * nkv..(i * tcap + tiles) * nkv);
-                let mut b = self.stream.launch_builder(&self.f.kv_pack_tiles);
-                b.arg(&mut sv).arg(&mut kv).arg(cache).arg(&kvd).arg(&tile0);
-                // SAFETY: the cache holds cap ≥ tiles * 64 positions of kvd halves, heads of 128;
-                // the slots from..tiles are mapped above, and the keep bytes hold tcap * nkv a half-layer.
-                unsafe { b.launch(cfg) }.map_err(ge("kv_pack_tiles"))?;
+            let (lo, hi) = (from * nkv * SLOT_BYTES, tiles * nkv * SLOT_BYTES);
+            let need: usize = st.kv_slots.iter().map(|r| r.unmapped_bytes(lo, hi)).sum();
+            let free = cudarc::driver::result::mem_get_info().map_or(usize::MAX, |(free, _)| free);
+            if need > free {
+                self.drop_slots(st);
+                return Err(format!("its packing needs {} MiB beside it, and the card has {} MiB free", need >> 20, free >> 20));
+            }
+            if let Err(why) = self.pack_tiles(st, from, tiles) {
+                self.drop_slots(st);
+                return Err(why);
             }
         }
+        let State { kept, regions, packed_dev, .. } = st;
+        let kept = kept.as_mut().expect("made with the slots");
         let flags = self.stream.clone_dtoh(&*kept).map_err(ge("read the keep bytes"))?;
         if tiles > from {
             let stayed: u64 = (0..2 * nl).map(|i| flags[(i * tcap + from) * nkv..(i * tcap + tiles) * nkv].iter().map(|&k| k as u64).sum::<u64>()).sum();
@@ -7916,17 +7963,19 @@ impl Gpu {
                         rows_of[ex] += 1;
                     }
                     // The CPU repeats the card's order only for columns in 128s (matmul_card_order).
-                    // The 4-bit gear streams every expert to the card and keeps it, so none runs on the
-                    // CPU (whose experts are Q8_0) and none passes the staging ring (which lays Q8_0
-                    // out): its copies are made as they are chosen.
+                    // The 4-bit gear's copies pass no staging ring (which lays Q8_0 out): they are made
+                    // as they are chosen. With room for every record it streams every expert to the
+                    // card and keeps it, so none runs on the CPU (whose experts are Q8_0); short of
+                    // room, the CPU takes the rarely chosen ones as without it (streams_all).
                     let q4 = cache.q4.is_some();
+                    let streams = cache.streams_all();
                     let in_128s = m.expert(0).iter().all(|w| w.cols.is_multiple_of(128));
                     // Under warp the CPU's experts multiply in int8, at int8's price (G04).
                     let price: fn(usize) -> f64 = if self.warp > 0 { cpu_warp_us } else { cpu_us };
                     // A verify is decode for a few tokens at once, so, as in decode, every chosen expert
                     // the card does not hold runs on the CPU rather than being copied for the chunk.
-                    // The 4-bit gear streams every expert (see above): none runs on the CPU.
-                    let cpu = if !in_128s || q4 {
+                    // The 4-bit gear with room for every record (see above): none runs on the CPU.
+                    let cpu = if !in_128s || streams {
                         vec![false; ne]
                     } else if every {
                         (0..ne).map(|ex| rows_of[ex] > 0 && !cache.mats.contains_key(&(li, ex))).collect()

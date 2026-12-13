@@ -543,22 +543,50 @@ extern "C" __global__ void __launch_bounds__(128) attn_planar_nf(float* part, co
 }
 
 // Each far page of a query head as one term (WB07): its mass from the coarse pass times its mean
-// value from the page table, into the head's last entry of part for attn_stream_combine.
+// value from the page table. A block takes a KV head's group of query heads (at most 8) over one of
+// gridDim.y runs of the pages, into each head's last gridDim.y entries of part for
+// attn_stream_combine; a run past the last page weighs 0. A thread a page weighs up to 128 of the
+// run's pages for every head of the group at once (a near page weighs 0), so each value row is read
+// once for the group and its loads depend on nothing but the shared weights.
 extern "C" __global__ void __launch_bounds__(128) nf_far(float* part, const unsigned char* near, const float* mass, const float* best,
         const unsigned char* page_v, const float* page_v_scale, int nh, int nkv, const int* posp, int pages_cap, int S) {
-    int h = blockIdx.x, d = threadIdx.x, kvh = h / (nh / nkv), pages = (*posp + 16) >> 4;
-    const unsigned char* nr = near + (size_t)h * pages_cap;
-    const float* ms = mass + (size_t)h * pages_cap;
-    float num = 0.0f, den = 0.0f;
-    for (int pg = 0; pg < pages; pg++) {
-        if (nr[pg]) continue;
-        size_t at = (size_t)kvh * pages_cap + pg;
-        den += ms[pg];
-        num = fmaf(ms[pg] * page_v_scale[at], (float)(signed char)page_v[at * 128 + d], num);
+    __shared__ float w[8][128], red[128];
+    int kvh = blockIdx.x, G = nh / nkv, d = threadIdx.x, i = d, pages = (*posp + 16) >> 4;
+    int run = (pages + gridDim.y - 1) / gridDim.y, p0 = blockIdx.y * run, p1 = min(pages, p0 + run);
+    const float* sc = page_v_scale + (size_t)kvh * pages_cap;
+    const unsigned char* pv = page_v + (size_t)kvh * pages_cap * 128 + d;
+    float num[8], den[8];
+    #pragma unroll
+    for (int g = 0; g < 8; g++) { num[g] = 0.0f; den[g] = 0.0f; }
+    for (int c = p0; c < p1; c += 128) {
+        int n = min(128, p1 - c), pg = c + i;
+        float s = i < n ? sc[pg] : 0.0f;
+        #pragma unroll
+        for (int g = 0; g < 8; g++) {
+            size_t at = (size_t)(kvh * G + g) * pages_cap + pg;
+            float m = g < G && i < n && !near[at] ? mass[at] : 0.0f;
+            den[g] += m;
+            w[g][i] = m * s;
+        }
+        __syncthreads();
+        #pragma unroll 4
+        for (int j = 0; j < n; j++) {
+            float v = (float)(signed char)pv[(size_t)(c + j) * 128];
+            #pragma unroll
+            for (int g = 0; g < 8; g++) num[g] = fmaf(w[g][j], v, num[g]);
+        }
+        __syncthreads();
     }
-    float* p = part + ((size_t)h * S + S - 1) * 130;
-    p[2 + d] = num;
-    if (d == 0) { p[0] = best[h]; p[1] = den; }
+    #pragma unroll
+    for (int g = 0; g < 8; g++) {
+        if (g >= G) break;
+        int h = kvh * G + g;
+        red[i] = den[g];
+        NF_TREE(red, nf_add)
+        float* p = part + ((size_t)h * S + S - gridDim.y + blockIdx.y) * 130;
+        p[2 + d] = num[g];
+        if (d == 0) { p[0] = best[h]; p[1] = red[0]; }
+    }
 }
 // The audit of one read, a block a query head: its output `a` against the full int8 read's `b`, and
 // the true weight of its near set (`mass`, mode 1's output). cnt 5.. takes reads audited, near sets
@@ -718,7 +746,7 @@ pub(super) struct ReadDev {
     level: u8,
     audit: bool,
     pages_cap: usize,
-    /// Splits of one attention pass; a head's partials are one more, the last its far pages' term.
+    /// Splits of one attention pass; a head's partials are FAR_RUNS more, its far pages' terms.
     ps: usize,
     part: CudaSlice<f32>,
     pg_max: CudaSlice<f32>,
@@ -740,6 +768,8 @@ pub(super) struct ReadDev {
 /// The highest warp level whose decode read gears the card runs.
 pub(super) const READ_TO: u8 = 6;
 const FAR_SAMPLES: usize = 1 << 20;
+/// The runs nf_far splits a query head's pages into, a block each.
+const FAR_RUNS: usize = 32;
 
 impl ReadDev {
     fn alloc(stream: &Arc<CudaStream>, level: u8, audit: bool, cap: usize, nh: usize, ps: usize) -> Result<ReadDev, String> {
@@ -751,7 +781,7 @@ impl ReadDev {
             audit,
             pages_cap,
             ps,
-            part: f(nh * (ps + 1) * 130)?,
+            part: f(nh * (ps + FAR_RUNS) * 130)?,
             pg_max: f(nh * pages_cap)?,
             pg_sum: f(nh * pages_cap)?,
             mass: f(nh * pages_cap)?,
@@ -806,24 +836,34 @@ struct ReadShape {
     scale: f32,
 }
 
+/// Queue nf_far: each query head's far pages in FAR_RUNS runs, from their masses and the head's best
+/// score, into the last FAR_RUNS of the head's `s` entries of `part`.
+#[allow(clippy::too_many_arguments)]
+fn far_terms(stream: &Arc<CudaStream>, kern: &Kern, part: &mut CudaSlice<f32>, near: &CudaSlice<u8>, (mass, best): (&CudaSlice<f32>, &CudaSlice<f32>), page: (&CudaSlice<u8>, &CudaSlice<f32>), sh: &ReadShape, p: &CudaSlice<i32>, s: i32) -> Result<(), String> {
+    let runs = LaunchConfig { grid_dim: (sh.nkv as u32, FAR_RUNS as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+    let mut b = stream.launch_builder(&kern.nf_far);
+    b.arg(&mut *part).arg(near).arg(mass).arg(best).arg(page.0).arg(page.1).arg(&sh.nh).arg(&sh.nkv).arg(p).arg(&sh.pc).arg(&s);
+    // SAFETY: part holds nh*s entries of 130 and s >= FAR_RUNS; near and mass hold nh rows of pc, best
+    // nh, the page table nkv rows of pc pages; the position is below pc*16; nh/nkv <= 8 was checked.
+    unsafe { b.launch(runs) }.map_err(e("nf_far"))?;
+    Ok(())
+}
+
 /// Queue attn_planar_nf in `mode` over `pl` and the combine of its partials into `out`; `far` adds
 /// each far page's one term before the combine.
 #[allow(clippy::too_many_arguments)]
 fn attend_nf(stream: &Arc<CudaStream>, kern: &Kern, pl: &Layer, sh: &ReadShape, part: &mut CudaSlice<f32>, near: &CudaSlice<u8>, far: Option<(&CudaSlice<f32>, &CudaSlice<f32>)>, q: &CudaSlice<f32>, p: &CudaSlice<i32>, mode: i32, out: &mut CudaSlice<f32>) -> Result<(), String> {
-    let s = sh.ps + far.is_some() as i32;
+    let s = sh.ps + if far.is_some() { FAR_RUNS as i32 } else { 0 };
     let blocks = LaunchConfig { grid_dim: (sh.nkv as u32, sh.ps as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
     let heads = LaunchConfig { grid_dim: (sh.nh as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
     let mut b = stream.launch_builder(&kern.attn_nf);
     b.arg(&mut *part).arg(q).arg(&pl.k_hi).arg(&pl.k_lo).arg(&pl.v_hi).arg(&pl.v_lo).arg(&pl.v_scale).arg(&pl.scale).arg(near);
     b.arg(&sh.nh).arg(&sh.nkv).arg(p).arg(&sh.scale).arg(&sh.ps).arg(&sh.capi).arg(&sh.pc).arg(&mode).arg(&s);
-    // SAFETY: part holds nh*(ps+1) entries of 130; the planes hold cap positions and the position is
-    // below cap; near holds nh rows of ceil(cap/16) flags.
+    // SAFETY: part holds nh*(ps+FAR_RUNS) entries of 130; the planes hold cap positions and the
+    // position is below cap; near holds nh rows of ceil(cap/16) flags.
     unsafe { b.launch(blocks) }.map_err(e("attn_planar_nf"))?;
     if let Some((mass, best)) = far {
-        let mut b = stream.launch_builder(&kern.nf_far);
-        b.arg(&mut *part).arg(near).arg(mass).arg(best).arg(&pl.page_v).arg(&pl.page_v_scale).arg(&sh.nh).arg(&sh.nkv).arg(p).arg(&sh.pc).arg(&s);
-        // SAFETY: as above; mass holds nh rows of ceil(cap/16), best nh, the page table nkv rows of as many pages.
-        unsafe { b.launch(heads) }.map_err(e("nf_far"))?;
+        far_terms(stream, kern, part, near, (mass, best), (&pl.page_v, &pl.page_v_scale), sh, p, s)?;
     }
     let mut b = stream.launch_builder(&kern.combine);
     b.arg(&mut *out).arg(&*part).arg(&s).arg(&0i32);
@@ -988,13 +1028,7 @@ impl Gpu {
         }
         // Decode stores into and reads the planes from here: the slots are not read again.
         if !st.kv_slots.is_empty() {
-            for v in st.slot_views.drain(..) {
-                crate::kv_region::KvRegion::forget(v);
-            }
-            st.kv_slots.clear();
-            st.kept = None;
-            st.packed_tiles = 0;
-            st.slots_live = false;
+            self.drop_slots(st);
         }
         // A graph captured while the prompt was read launches the float cache's kernels.
         st.graph = None;
@@ -1286,5 +1320,88 @@ mod tests {
             let err = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(top > 0.0 && err <= 1e-4 * top, "{n} positions in {splits} splits: off by {err} of a largest output {top}");
         }
+    }
+
+    /// nf_far then attn_stream_combine for 32 query heads over 4 KV heads and `n` positions: random far
+    /// masses, every ninth page near, a page table of random values. The card's far read, the CPU's
+    /// one walk over the same pages, and nf_far's time a launch in ms over `reps` queued back to back.
+    fn far_on(stream: &Arc<CudaStream>, kern: &Kern, n: usize, reps: usize) -> (Vec<f32>, Vec<f32>, f64) {
+        let (nh, nkv) = (32usize, 4usize);
+        let pages = n.div_ceil(PAGE);
+        let pc = pages + 3;
+        let mut f = crate::planar::tests::rnd(n as u64);
+        let near: Vec<u8> = (0..nh * pc).map(|i| (i % pc).is_multiple_of(9) as u8).collect();
+        let mass: Vec<f32> = (0..nh * pc).map(|_| f().abs()).collect();
+        let page_v: Vec<u8> = (0..nkv * pc * 128).map(|_| (f() * 127.0) as i8 as u8).collect();
+        let page_v_scale: Vec<f32> = (0..nkv * pc).map(|_| f().abs() * 0.01).collect();
+        let best = vec![0.5f32; nh];
+        let mut want = vec![0.0f32; nh * 128];
+        for h in 0..nh {
+            let kvh = h / (nh / nkv);
+            for (d, w) in want[h * 128..][..128].iter_mut().enumerate() {
+                let (mut num, mut den) = (0.0f64, 0.0f64);
+                for pg in (0..pages).filter(|&pg| near[h * pc + pg] == 0) {
+                    let (m, at) = (mass[h * pc + pg] as f64, kvh * pc + pg);
+                    den += m;
+                    num += m * page_v_scale[at] as f64 * page_v[at * 128 + d] as i8 as f64;
+                }
+                *w = (num / den) as f32;
+            }
+        }
+        let sh = ReadShape { nh: nh as i32, nkv: nkv as i32, capi: (pc * PAGE) as i32, pc: pc as i32, ps: 0, scale: 1.0 };
+        let s = FAR_RUNS as i32;
+        let (near, mass, best) = (stream.clone_htod(&near).unwrap(), stream.clone_htod(&mass).unwrap(), stream.clone_htod(&best).unwrap());
+        let (page_v, page_v_scale) = (stream.clone_htod(&page_v).unwrap(), stream.clone_htod(&page_v_scale).unwrap());
+        let pos = stream.clone_htod(&[n as i32 - 1]).unwrap();
+        let mut part = stream.alloc_zeros::<f32>(nh * FAR_RUNS * 130).unwrap();
+        let mut att = stream.alloc_zeros::<f32>(nh * 128).unwrap();
+        let read = |part: &mut CudaSlice<f32>, att: &mut CudaSlice<f32>| {
+            far_terms(stream, kern, part, &near, (&mass, &best), (&page_v, &page_v_scale), &sh, &pos, s).unwrap();
+            let mut b = stream.launch_builder(&kern.combine);
+            b.arg(att).arg(&*part).arg(&s).arg(&0i32);
+            // SAFETY: part holds nh*s entries, every one written by nf_far; att nh*128 floats.
+            unsafe { b.launch(LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+        };
+        read(&mut part, &mut att);
+        stream.synchronize().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            read(&mut part, &mut att);
+        }
+        stream.synchronize().unwrap();
+        let ms = t.elapsed().as_secs_f64() * 1e3 / reps.max(1) as f64;
+        let mut got = vec![0.0f32; nh * 128];
+        stream.memcpy_dtoh(&att, &mut got).unwrap();
+        stream.synchronize().unwrap();
+        (got, want, ms)
+    }
+
+    #[test]
+    fn the_far_pages_read_in_runs_sum_as_one_walk_over_them_does() {
+        let _card = super::super::card_shared();
+        let Some((_ctx, stream, kern)) = card() else { return println!("SKIPPED — no GPU") };
+        // Fewer pages than runs (runs with no page in them), a run's worth, and a 65k document.
+        for n in [100usize, 4000, 65_502] {
+            let (got, want, _) = far_on(&stream, &kern, n, 0);
+            let top = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let err = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(top > 0.0 && err <= 1e-5 * top, "{n} positions: the far read is off by {err} of a largest output {top}");
+        }
+    }
+
+    /// The far term and its combine at 65.5k positions (4,094 pages, 32 query heads) inside 0.04 ms
+    /// a layer, a tenth of the 0.41 ms one block a head walking every page took on the 3090.
+    ///   cargo test -p lemur --release -- --ignored nf_far_bench --nocapture
+    #[test]
+    #[ignore]
+    fn nf_far_bench() {
+        let _card = super::super::card_shared();
+        let Some((_ctx, stream, kern)) = card() else { return println!("SKIPPED — no GPU") };
+        let (got, want, ms) = far_on(&stream, &kern, 65_502, 200);
+        let top = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let err = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        println!("nf_far_bench 65,502 positions: {FAR_RUNS} runs a head, {ms:.4} ms a layer, off by {err:.2e} of {top:.2e}");
+        assert!(err <= 1e-5 * top, "the far read is off by {err} of a largest output {top}");
+        assert!(ms < 0.04, "nf_far and its combine take {ms:.4} ms a layer at 65.5k positions, over the 0.04 ms bar");
     }
 }
