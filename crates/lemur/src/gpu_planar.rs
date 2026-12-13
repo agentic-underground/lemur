@@ -973,6 +973,19 @@ impl Dev {
 }
 
 impl Gpu {
+    /// Whether `make_planar` writes planes on this card for a cache that is f16 (`kv16`) under
+    /// `gears`: heads of 128, at most 8 query heads to a KV head, layers placed, no rotation.
+    fn planar_shape(&self, kv16: bool, gears: Gears) -> bool {
+        let c = &self.cfg;
+        kv16 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv) && c.n_head / c.n_kv <= 8 && !gears.rotate && !self.layers.is_empty()
+    }
+
+    /// Whether a prompt's cache, once read, would be rewritten planar by `make_planar` under `gears`:
+    /// what `prompt_done` is told, so it leaves alone a cache the planes are about to replace.
+    pub fn planar_takes(&self, gears: Gears) -> bool {
+        self.state.lock().unwrap().as_ref().is_some_and(|st| self.planar_shape(st.kv16, gears))
+    }
+
     /// WB04 on the card: rewrite positions `0..n` of every placed layer's f16 cache as the planar
     /// int8 cache, layer by layer, freeing each layer's f16 cache as its planes are written; decode
     /// then stores into and attends from the planes. None where the gear is absent: an f32 cache,
@@ -982,8 +995,7 @@ impl Gpu {
         let c = &self.cfg;
         let mut guard = self.state.lock().unwrap();
         let st = guard.as_mut().ok_or("GPU: planar cache before begin")?;
-        let shape = st.kv16 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv) && c.n_head / c.n_kv <= 8;
-        if !shape || gears.rotate || n == 0 || self.layers.is_empty() {
+        if !self.planar_shape(st.kv16, gears) || n == 0 {
             return Ok(None);
         }
         // BS-14: the planes are written from the whole f16 cache, so what the prompt's end packed

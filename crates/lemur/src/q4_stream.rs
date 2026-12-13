@@ -206,7 +206,7 @@ mod tests {
             let mut s = net.session(256, KvType::F32);
             let mut said = vec![net.prefill_gpu(f, &gpu, &mut s, &tokens, 64).unwrap()];
             let (l, _, _) = gpu.on_card(tokens.len()).unwrap();
-            gpu.prompt_done(tokens.len());
+            gpu.prompt_done(tokens.len(), false);
             for _ in 0..16 {
                 let t = *said.last().unwrap();
                 said.push(net.next_token_logits(f, Some(&gpu), &mut s, t, None, None).unwrap());
@@ -263,7 +263,7 @@ mod tests {
             gpu.begin(256).unwrap();
             let mut s = net.session(256, KvType::F32);
             net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
-            gpu.prompt_done(prompt.len());
+            gpu.prompt_done(prompt.len(), false);
             // The same tokens fed in every run, so the last logits differ only by the arithmetic.
             if chunk {
                 net.prefill_gpu(&file, &gpu, &mut s, &then, then.len()).unwrap();
@@ -392,7 +392,7 @@ mod tests {
             let mut s = net.session(256, KvType::F32);
             // Chunks of 16: no expert reaches GEMM_MIN rows.
             net.prefill_gpu(&file, &gpu, &mut s, &prompt, 16).unwrap();
-            gpu.prompt_done(prompt.len());
+            gpu.prompt_done(prompt.len(), false);
             let before = gpu.expert_stats();
             if chunk {
                 net.prefill_gpu(&file, &gpu, &mut s, &then, then.len()).unwrap();

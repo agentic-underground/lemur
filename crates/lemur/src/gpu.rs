@@ -6004,8 +6004,9 @@ impl Gpu {
         // Every half-layer's slots are mapped before any f16 under them goes, so packing needs their
         // bytes free beside the whole f16 cache. Where they are not free, or any step of the packing
         // fails, the run keeps its f16 cache and gives the slots back, as a run that never packs.
+        let slots = |a: usize, b: usize| (a * nkv * SLOT_BYTES, b * nkv * SLOT_BYTES);
         if tiles > from {
-            let (lo, hi) = (from * nkv * SLOT_BYTES, tiles * nkv * SLOT_BYTES);
+            let (lo, hi) = slots(from, tiles);
             let need: usize = st.kv_slots.iter().map(|r| r.unmapped_bytes(lo, hi)).sum();
             let free = cudarc::driver::result::mem_get_info().map_or(usize::MAX, |(free, _)| free);
             if need > free {
@@ -6017,26 +6018,44 @@ impl Gpu {
                 return Err(why);
             }
         }
-        let State { kept, regions, packed_dev, .. } = st;
-        let kept = kept.as_mut().expect("made with the slots");
-        let flags = self.stream.clone_dtoh(&*kept).map_err(ge("read the keep bytes"))?;
-        if tiles > from {
+        let flags = self.stream.clone_dtoh(st.kept.as_ref().expect("made with the slots")).map_err(ge("read the keep bytes"))?;
+        let tiles = tiles.max(from);
+        // The f16 that goes: a whole segment, every tile of which is below the packed count and
+        // packed.
+        let tps = st.regions[0].segment_bytes() / (2 * nkv * hd * TILE_ROWS);
+        let frees: Vec<(usize, usize)> = (st.regions.iter().enumerate())
+            .flat_map(|(i, r)| (0..r.segments()).map(move |s| (i, s)).filter(|&(i, s)| (s + 1) * tps <= tiles && st.regions[i].is_mapped(s)))
+            .filter(|&(i, s)| flags[(i * tcap + s * tps) * nkv..(i * tcap + (s + 1) * tps) * nkv].iter().all(|&k| k == 0))
+            .collect();
+        // Once f16 goes under packed tiles a decode cannot fall back to it, and the bytes freed are
+        // lent to the experts: so then the slots of every tile decode fills to the run's end (cap)
+        // are mapped now, beside the f16 still whole, and decode never maps one. Where they do not
+        // fit, the run packs nothing, a lost saving rather than a decode that cannot go on.
+        let to = st.cap / TILE_ROWS;
+        if !frees.is_empty() && to > tiles {
+            let (lo, hi) = slots(tiles, to);
+            let need: usize = st.kv_slots.iter().map(|r| r.unmapped_bytes(lo, hi)).sum();
+            let free = cudarc::driver::result::mem_get_info().map_or(usize::MAX, |(free, _)| free);
+            let mapped = if need > free {
+                Err(format!("its decode's slots to the run's end need {} MiB beside it, and the card has {} MiB free", need >> 20, free >> 20))
+            } else {
+                st.kv_slots.iter_mut().try_for_each(|r| r.map_bytes(lo, hi))
+            };
+            if let Err(why) = mapped {
+                self.drop_slots(st);
+                return Err(why);
+            }
+        }
+        if tiles > st.packed_tiles {
+            let from = st.packed_tiles;
             let stayed: u64 = (0..2 * nl).map(|i| flags[(i * tcap + from) * nkv..(i * tcap + tiles) * nkv].iter().map(|&k| k as u64).sum::<u64>()).sum();
             st.kv_stats.kept_f16 += stayed;
             st.kv_stats.packed += (2 * nl * (tiles - from) * nkv) as u64 - stayed;
         }
-        let tiles = tiles.max(from);
-        // Decode reads the slots from here, then the f16 under them goes: a whole segment, every
-        // tile of which is below the packed count and packed.
-        self.stream.memcpy_htod(&[tiles as i32], packed_dev).map_err(ge("publish the packed count"))?;
-        let tps = regions[0].segment_bytes() / (2 * nkv * hd * TILE_ROWS);
-        for (i, r) in regions.iter_mut().enumerate() {
-            for s in 0..r.segments() {
-                let (t0, t1) = (s * tps, (s + 1) * tps);
-                if t1 <= tiles && r.is_mapped(s) && flags[(i * tcap + t0) * nkv..(i * tcap + t1) * nkv].iter().all(|&k| k == 0) {
-                    r.unmap(s)?;
-                }
-            }
+        // Decode reads the slots from here, then the f16 under them goes.
+        self.stream.memcpy_htod(&[tiles as i32], &mut st.packed_dev).map_err(ge("publish the packed count"))?;
+        for (i, s) in frees {
+            st.regions[i].unmap(s)?;
         }
         st.packed_tiles = tiles;
         st.slots_live = true;
@@ -6428,8 +6447,9 @@ impl Gpu {
 
     /// A prompt of `prompt_tokens` tokens has been read and decode begins: from here the prompt's
     /// expert counts weigh no more than PROMPT_WEIGHT_TOKENS tokens' worth, so its routing cannot
-    /// freeze the cache against decode.
-    pub fn prompt_done(&self, prompt_tokens: usize) {
+    /// freeze the cache against decode. `planar_next`: `make_planar` rewrites the cache straight after
+    /// (`planar_takes`), so BS-14 packs nothing for a decode that never reads it.
+    pub fn prompt_done(&self, prompt_tokens: usize, planar_next: bool) {
         let mut c = self.cache.lock().unwrap();
         c.prompt_rows = None;
         c.rebase(prompt_tokens);
@@ -6444,7 +6464,7 @@ impl Gpu {
         c.warm_due = warm_per_token() > 0;
         drop(c);
         // BS-14: the prompt's full tiles packed for decode. A failure leaves the cache f16, correct.
-        if self.kv_pack.is_some() {
+        if self.kv_pack.is_some() && !planar_next {
             if let Some(st) = self.state.lock().unwrap().as_mut() {
                 if let Err(why) = self.pack_cache(st) {
                     eprintln!("lemur: the cache stays f16 for decode: {why}");
@@ -8717,11 +8737,16 @@ impl Gpu {
         self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
         self.stream.memcpy_htod(&[pos as i32], &mut st.pos).map_err(e("upload position"))?;
         // BS-14: the slot of a tile this position completes is mapped before decode packs it there.
+        // A pack that freed f16 mapped every slot to the run's end; one that freed none left the f16
+        // whole, so a slot the card has no room for ends the packing and decode reads the f16.
         if !st.kv_slots.is_empty() && (pos + 1) % crate::kv_pack::TILE_ROWS == 0 {
             let t = (pos + 1) / crate::kv_pack::TILE_ROWS - 1;
             let at = |t: usize| t * c.n_kv * crate::kv_pack::SLOT_BYTES;
-            for r in st.kv_slots.iter_mut() {
-                r.map_bytes(at(t), at(t + 1))?;
+            if let Err(why) = st.kv_slots.iter_mut().try_for_each(|r| r.map_bytes(at(t), at(t + 1))) {
+                if st.kv_stats.freed_bytes > 0 {
+                    return Err(why);
+                }
+                self.drop_slots(st);
             }
         }
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);

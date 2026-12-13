@@ -113,9 +113,11 @@ impl Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Some(c) = &self.child {
+        if let Some(c) = &mut self.child {
             // SAFETY: killpg on the group this harness created; failure only means it is gone.
             unsafe { libc::killpg(c.id() as i32, libc::SIGKILL) };
+            // Exited, and so given back what it held, before the next step reads what is free.
+            let _ = c.wait();
         }
     }
 }
@@ -127,5 +129,16 @@ mod tests {
         assert_eq!(super::busy("head", 13.9).as_deref(), Some("SKIPPED — head: loadavg 13.9, not under 2; no rate taken on a busy box"));
         assert_eq!(super::busy("head", 1.2), None);
         assert!(super::busy("head", f64::INFINITY).is_some(), "an unreadable loadavg is not a quiet box");
+    }
+
+    #[test]
+    fn a_dropped_run_has_exited_before_the_next_step_starts() {
+        // A run killed on drop gives its memory back (a card's, too) only once it has exited: the
+        // next step's reading of free memory must not see it still held.
+        let run = super::Run::spawn(std::process::Command::new("sleep").arg("30"));
+        let pid = run.id();
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists(), "the run started");
+        drop(run);
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the dropped run {pid} is still in the process table");
     }
 }

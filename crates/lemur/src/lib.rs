@@ -1405,9 +1405,11 @@ impl Model {
                 self.release_ssd_layers();
             }
         }
+        // WB04: whether this prompt's cache is rewritten planar once it is read.
+        let planar = self.warp_planar_from().is_some_and(|from| !prompt_ids.is_empty() && prompt_ids.len() >= from);
         // Every prompt path joins here: from this point a long prompt's expert counts are discounted.
         if let Some(g) = &self.gpu {
-            g.prompt_done(rest.len());
+            g.prompt_done(rest.len(), planar && g.planar_takes(self.planar_gears));
         }
         if self.kv_file.load.is_some() {
             let read = self.kv_file.read.load(std::sync::atomic::Ordering::Relaxed) - read_before;
@@ -1425,7 +1427,7 @@ impl Model {
         *self.stored_refused.lock().unwrap_or_else(|p| p.into_inner()) = refused;
         // WB04: a long prompt's cache is rewritten once as planar int8, and decode reads that.
         let mut made = None;
-        if self.warp_planar_from().is_some_and(|from| !prompt_ids.is_empty() && prompt_ids.len() >= from) {
+        if planar {
             let audit = std::env::var_os("LEMUR_WARP_AUDIT").is_some();
             let card = match &self.gpu {
                 Some(g) => g.make_planar(prompt_ids.len(), self.planar_gears, audit)?,
