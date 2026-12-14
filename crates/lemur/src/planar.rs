@@ -210,11 +210,12 @@ pub enum Resident {
 }
 
 /// `free` bytes on the card, `to_admit` bytes of experts not yet on it, `low_planes` bytes the low
-/// planes hold.
-pub fn resident(free: u64, to_admit: u64, low_planes: u64) -> Resident {
+/// planes hold, at warp `level`. Freeing the low planes is level 8's loss, so only level 8 and up
+/// take it: below 8 the text must not depend on how much of the card was free at load.
+pub fn resident(level: u8, free: u64, to_admit: u64, low_planes: u64) -> Resident {
     if free >= to_admit + RESIDENT_MARGIN || to_admit == 0 {
         Resident::All { margin: free - to_admit }
-    } else if free + low_planes >= to_admit + RESIDENT_MARGIN {
+    } else if level >= 8 && free + low_planes >= to_admit + RESIDENT_MARGIN {
         Resident::HighPlane { margin: free + low_planes - to_admit }
     } else {
         Resident::Short { experts: free.saturating_sub(RESIDENT_MARGIN) }
@@ -566,14 +567,31 @@ pub(crate) mod tests {
         const GIB: u64 = 1 << 30;
         let tenth = GIB / 10;
         // The design's 30B at 121,700: 15.84 GiB of room for 15.20 GiB of 4-bit experts, 10 held.
-        assert_eq!(resident(58 * tenth + 4 * tenth / 10, 52 * tenth, 28 * tenth), Resident::All { margin: 6 * tenth + 4 * tenth / 10 });
-        assert_eq!(resident(52 * tenth + RESIDENT_MARGIN, 52 * tenth, 28 * tenth), Resident::All { margin: RESIDENT_MARGIN });
+        assert_eq!(resident(8, 58 * tenth + 4 * tenth / 10, 52 * tenth, 28 * tenth), Resident::All { margin: 6 * tenth + 4 * tenth / 10 });
+        assert_eq!(resident(8, 52 * tenth + RESIDENT_MARGIN, 52 * tenth, 28 * tenth), Resident::All { margin: RESIDENT_MARGIN });
         // 0.4 GiB over: under the margin, so the low planes go.
-        assert_eq!(resident(56 * tenth, 52 * tenth, 28 * tenth), Resident::HighPlane { margin: 32 * tenth });
+        assert_eq!(resident(8, 56 * tenth, 52 * tenth, 28 * tenth), Resident::HighPlane { margin: 32 * tenth });
         // Short even so: both planes stay, and what fits under the margin is admitted.
-        assert_eq!(resident(GIB, 52 * tenth, 28 * tenth), Resident::Short { experts: GIB - RESIDENT_MARGIN });
-        assert_eq!(resident(RESIDENT_MARGIN / 2, 52 * tenth, 28 * tenth), Resident::Short { experts: 0 });
-        assert_eq!(resident(GIB, 0, 28 * tenth), Resident::All { margin: GIB }, "nothing to admit");
+        assert_eq!(resident(8, GIB, 52 * tenth, 28 * tenth), Resident::Short { experts: GIB - RESIDENT_MARGIN });
+        assert_eq!(resident(8, RESIDENT_MARGIN / 2, 52 * tenth, 28 * tenth), Resident::Short { experts: 0 });
+        assert_eq!(resident(8, GIB, 0, 28 * tenth), Resident::All { margin: GIB }, "nothing to admit");
+    }
+
+    #[test]
+    fn below_level_8_the_ledger_keeps_both_planes_and_admits_what_fits_where_level_8_would_free_the_low_planes() {
+        const GIB: u64 = 1 << 30;
+        let tenth = GIB / 10;
+        // Room for every expert only with the low planes freed: level 8 frees them, as its loss allows.
+        assert_eq!(resident(8, 56 * tenth, 52 * tenth, 28 * tenth), Resident::HighPlane { margin: 32 * tenth });
+        assert_eq!(resident(9, 56 * tenth, 52 * tenth, 28 * tenth), Resident::HighPlane { margin: 32 * tenth });
+        // Below 8 the decode read must not depend on the card's room: both planes stay, and what fits is admitted.
+        for level in 5..8 {
+            assert_eq!(resident(level, 56 * tenth, 52 * tenth, 28 * tenth), Resident::Short { experts: 56 * tenth - RESIDENT_MARGIN }, "level {level}");
+        }
+        // Room for every expert beside both planes is All at every level.
+        for level in 5..10 {
+            assert_eq!(resident(level, 58 * tenth + 4 * tenth / 10, 52 * tenth, 28 * tenth), Resident::All { margin: 6 * tenth + 4 * tenth / 10 }, "level {level}");
+        }
     }
 
     #[test]

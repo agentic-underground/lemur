@@ -1057,7 +1057,7 @@ impl Gpu {
             self.stream.synchronize().map_err(e("sync"))?;
             let (free, _) = cudarc::driver::result::mem_get_info().map_err(e("card memory"))?;
             let low: u64 = dev.layers.iter().map(|l| (l.k_lo.len() + l.v_lo.len()) as u64).sum();
-            let mode = crate::planar::resident(free as u64, to_admit, low);
+            let mode = crate::planar::resident(self.warp, free as u64, to_admit, low);
             match mode {
                 crate::planar::Resident::All { .. } => cache.reopen(None),
                 crate::planar::Resident::HighPlane { .. } => {

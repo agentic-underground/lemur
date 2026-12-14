@@ -112,7 +112,6 @@ fn a_256_token_answer_from_a_plain_run_is_no_slower_than_from_a_small_fixed_expe
 }
 
 #[test]
-#[ignore = "PENDING: a plain run's wall before a 64-token answer matches 8 GiB's (3090: 1.03x and 1.04x with one model open)"]
 fn a_64_token_answer_from_a_plain_run_is_no_slower_than_from_a_small_fixed_expert_budget() {
     short_answers(&[64], true);
 }
