@@ -1242,6 +1242,27 @@ the gain is under 0.6 s and turns into a loss past about 10,000 tokens, which is
 stops. Level 1's sense rail, run with this gear at its earlier, lower cap on both cards, matched
 published level 1.
 
+## A 65k document at STRICT, against llama.cpp — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `cfb0e71`, 2026-12-15
+
+The run line of the 2026-12-12 race below, re-run at STRICT on lemur's main: Qwen3-30B-A3B Q8_0 on
+one RTX 3090 (24 GB) of the server, the same 65,486-token document with the fact in its first
+sentence, YaRN (factor 4 over 32,768), 16 tokens, `--vram 48 --vram-experts 21 --experts-file none
+--raw --no-speculate`. Two runs, with nothing else on the card. 15,926 MiB of the 21 GiB of experts
+asked for fitted beside the cache; the rest ran on the CPU. llama.cpp's row is the 2026-12-12 run,
+its server at build `aa16847` with its own placement, timed over the whole 16-token answer.
+
+| runtime | first token | 16 tokens done | decode tok/s | text |
+|---|---|---|---|---|
+| lemur STRICT (default), run 1 | 90.45 s | about 91.1 s | 23.1 | " 48213.", then "Okay, let's see. The user provided" |
+| lemur STRICT (default), run 2 | 91.46 s | about 92.1 s | 22.9 | the same, byte for byte |
+| lemur STRICT, 2026-12-12 at `a9fb321` | 167.3 s | about 168.2 s | 17.8 | the same, byte for byte |
+| llama.cpp server, 2026-12-12 | — | 130.8 s | — | " 48213.", then "Okay, let's try to figure out what" |
+
+**STRICT now finishes its 16 tokens about 1.43× sooner than llama.cpp's server**, where on
+2026-12-12 it was 1.29× later. Its text is byte-identical to the STRICT text published then. The
+gain is in reading the prompt: the first token comes in 54% of the earlier time. "16 tokens done"
+for lemur is its first token plus 15 tokens at its decode rate.
+
 ## A 65k document at WARP level 1, beta, against llama.cpp — Qwen3-30B-A3B on one RTX 3090 (24 GB), 2026-12-12
 
 Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, lemur at `a9fb321`, a branch build

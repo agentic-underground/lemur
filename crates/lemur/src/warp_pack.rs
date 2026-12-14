@@ -162,7 +162,7 @@ pub(crate) fn fill_alone(net: &Qwen3, file: &[u8], tokens: &[u32], c: Box<dyn Co
 
 /// Every section `lemur warp-pack` knows how to make, in the order it writes them.
 pub const PRODUCERS: &[Producer] = &[
-    Producer { name: crate::q4::SECTION, skip: q4_skip, fill: q4_fill, collect: None },
+    Producer { name: crate::q4::SECTION, skip: q4_skip, fill: q4_fill, collect: Some(crate::q4::collector) },
     Producer { name: crate::q4h::SECTION, skip: q4h_skip, fill: q4h_fill, collect: None },
     Producer { name: crate::q4h::EXPERT_SECTION, skip: expert_q4h_skip, fill: expert_q4h_fill, collect: None },
     Producer { name: crate::lda::SECTION, skip: lda_skip, fill: lda_fill, collect: Some(crate::lda::collector) },
@@ -245,6 +245,13 @@ pub struct Report {
     pub skipped: Vec<(String, String)>,
 }
 
+/// How `pack_with` makes `p` for a calibration text of `tokens`: its collector, or None for its
+/// `fill`. With no text, `fill`: a section that needs the text is skipped before this, and the 4-bit
+/// experts, which take it only to round better, are rounded plain.
+pub(crate) fn collector_for(p: &Producer, tokens: &[u32]) -> Option<Collector> {
+    p.collect.filter(|_| !tokens.is_empty())
+}
+
 /// Run `producers` over `model` into a sidecar at `out`.
 pub fn pack_with(model: &crate::Model, out: &Path, producers: &[Producer], inputs: &Inputs) -> Result<Report, String> {
     let mut report = Report::default();
@@ -267,7 +274,7 @@ pub fn pack_with(model: &crate::Model, out: &Path, producers: &[Producer], input
     let slots: Vec<Option<usize>> = todo
         .iter()
         .map(|p| {
-            p.collect.map(|make| {
+            collector_for(p, tokens).map(|make| {
                 collected.push(make(&model.net, &model.map, tokens.len()));
                 collected.len() - 1
             })
@@ -623,7 +630,7 @@ mod tests {
         // More than one chunk, the last one short.
         let tokens: Vec<u32> = (0..CALIB_CHUNK + 40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let calibrated: Vec<&Producer> = PRODUCERS.iter().filter(|p| p.collect.is_some()).collect();
-        assert_eq!(calibrated.len(), 5, "lda, reap, teal, layer drop and clip");
+        assert_eq!(calibrated.len(), 6, "4-bit experts, lda, reap, teal, layer drop and clip");
         let d = dir();
         let before = crate::qwen3::calibrations();
         let alone = d.join("alone.warp");
@@ -647,11 +654,23 @@ mod tests {
         (Sidecar::open(&alone, MODEL).unwrap(), Sidecar::open(&together, MODEL).unwrap(), reads_alone, reads_together)
     }
 
+    /// The 4-bit experts take the calibration text when there is one (weighted rounding, `q4`'s
+    /// collector) and are `fill`'s plain rounding when there is none, so a pack without `--calib`
+    /// writes what it always wrote.
+    #[test]
+    fn the_4_bit_experts_are_calibrated_only_when_there_is_a_calibration_text() {
+        let q4 = PRODUCERS.iter().find(|p| p.name == crate::q4::SECTION).unwrap();
+        assert!(collector_for(q4, &[]).is_none(), "no --calib: fill's plain rounding");
+        assert!(collector_for(q4, &[1, 2, 3]).is_some(), "--calib: the weighted collector");
+        let teal = PRODUCERS.iter().find(|p| p.name == crate::teal::SECTION).unwrap();
+        assert!(collector_for(teal, &[1, 2, 3]).is_some(), "a calibrated section keeps its collector");
+    }
+
     #[test]
     fn every_calibrated_section_comes_from_one_read_of_the_calibration_text() {
         let (_, _, alone, together) = calibrated_alone_and_together();
-        assert_eq!(alone, 5, "made one at a time, each section reads the text itself");
-        assert_eq!(together, 1, "made together, the five sections share one read of the text");
+        assert_eq!(alone, 6, "made one at a time, each section reads the text itself");
+        assert_eq!(together, 1, "made together, the six sections share one read of the text");
     }
 
     #[test]

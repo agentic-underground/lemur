@@ -1337,16 +1337,7 @@ pub(crate) fn moe_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], score: &mut 
 pub(crate) fn experts_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], chosen: &[(usize, f32)], out: &mut [f32]) {
     // Two parallel regions in all: every expert's gate and up rows, then every expert's down rows.
     let (n, d) = (chosen.len(), out.len());
-    let (mut g, mut up) = (vec![0.0f32; n * d_ff], vec![0.0f32; n * d_ff]);
-    let mut jobs: Vec<(Mat, &[f32], &mut [f32])> = Vec::with_capacity(2 * n);
-    for ((&(e, _), ge), ue) in chosen.iter().zip(g.chunks_mut(d_ff)).zip(up.chunks_mut(d_ff)) {
-        let [gm, um, _] = m.expert(e);
-        jobs.push((gm, h, ge));
-        jobs.push((um, h, ue));
-    }
-    matvec_group(file, &mut jobs);
-    drop(jobs);
-    silu_mul(&mut g, &up);
+    let g = experts_act(file, m, d_ff, h, chosen);
     let mut y = vec![0.0f32; n * d];
     let mut jobs: Vec<(Mat, &[f32], &mut [f32])> =
         chosen.iter().zip(g.chunks(d_ff)).zip(y.chunks_mut(d)).map(|((&(e, _), ge), ye)| (m.expert(e)[2], ge, ye)).collect();
@@ -1358,6 +1349,23 @@ pub(crate) fn experts_ffn(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], chosen: 
             *o += w * v;
         }
     }
+}
+
+/// What each of the `chosen` experts' down rows read for `h`: `silu(gate h) * (up h)`, `d_ff` values
+/// an expert, in `chosen`'s order. `experts_ffn`'s first parallel region.
+pub(crate) fn experts_act(file: &[u8], m: &Moe, d_ff: usize, h: &[f32], chosen: &[(usize, f32)]) -> Vec<f32> {
+    let n = chosen.len();
+    let (mut g, mut up) = (vec![0.0f32; n * d_ff], vec![0.0f32; n * d_ff]);
+    let mut jobs: Vec<(Mat, &[f32], &mut [f32])> = Vec::with_capacity(2 * n);
+    for ((&(e, _), ge), ue) in chosen.iter().zip(g.chunks_mut(d_ff)).zip(up.chunks_mut(d_ff)) {
+        let [gm, um, _] = m.expert(e);
+        jobs.push((gm, h, ge));
+        jobs.push((um, h, ue));
+    }
+    matvec_group(file, &mut jobs);
+    drop(jobs);
+    silu_mul(&mut g, &up);
+    g
 }
 
 /// Expert `e`'s SwiGLU on `h`, unweighted, into `y`: one expert at a time, the definition

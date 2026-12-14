@@ -66,10 +66,11 @@ FIRST = [
     ("from a ready model · 3,840-token prompt", "lemur d74cdae", False, [("lemur", 7.69, ""), ("llama", 8.01, "")]),
 ]
 # lemur's long-document times are its first token plus 15 tokens at its decode rate; llama.cpp's is
-# its own timing of the whole 16-token answer. One run each.
+# its own timing of the whole 16-token answer. One run each, except STRICT at 65,486 tokens: the mean
+# of its two runs, about 91.1 and 92.1 s.
 LONG = [
-    ("65,486-token document", "lemur 9a927c7 own fit · L1 at a9fb321 · first token + 15 at its decode rate", False,
-     [("lemur", 168.5, "STRICT (default)"), ("warp", 53.6, L1_30B), ("llama", 130.8, "")]),
+    ("65,486-token document", "lemur cfb0e71 own fit · L1 at a9fb321 · first token + 15 at its decode rate", False,
+     [("lemur", 91.6, "STRICT (default) · mean of 2 runs"), ("warp", 53.6, L1_30B), ("llama", 130.8, "")]),
     ("121,700-token document", "lemur 9a927c7 own fit · L1 at a9fb321 · first token + 15 at its decode rate", False,
      [("lemur", 501.2, "STRICT (default)"), ("warp", 137.1, L1_30B), ("llama", 271.2, "")]),
 ]
@@ -191,7 +192,7 @@ def alt():
     text = ("lemur against llama.cpp, vLLM and OpenVINO GenAI on committed benchmarks. STRICT is lemur's "
             "default; a WARP bar is an opt-in level in beta. Writing the answer, tokens per second: "
             + "; ".join(d) + ". Reading the prompt: " + "; ".join(p) + ". Seconds to the 30B's first token: "
-            + "; ".join(f) + ". Long documents on the 30B, seconds until 16 tokens are done, one run each: "
+            + "; ".join(f) + ". Long documents on the 30B, seconds until 16 tokens are done, one run each unless marked: "
             + "; ".join(g) + ".")
     # The alt text lands in the README, which names no commits; the picture and bench.md carry them.
     text = re.sub(r" at [0-9a-f]{7}\b", "", text)

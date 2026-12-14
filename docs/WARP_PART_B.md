@@ -24,16 +24,18 @@ Qwen3-30B-A3B on an RTX 3090 with the server's CPU. Every figure here is measure
 
 | row | llama.cpp | lemur STRICT | lemur warp 1 |
 |---|---|---|---|
-| 65,486 first token | 130.0 s | 167.3–168.3 s, **1.29× behind** | 52.8 s |
+| 65,486 first token | 130.0 s | 90.45–91.46 s (two runs), **ahead** | 52.8 s |
 | 121,700 first token | 270.5 s | 500–504 s, **1.86× behind** | 135.7 s |
-| 65,486 decode | 22.2 tok/s | 18.7 tok/s (one run), **behind** | 30.9 tok/s (one run) |
+| 65,486 decode | 22.2 tok/s | 22.9–23.1 tok/s (two runs), **ahead** | 30.9 tok/s (one run) |
 | 121,700 decode | 19.5 tok/s | 10.8–10.9 tok/s, **behind** | 20.0 tok/s, a near-tie |
 
 The warp 1 decode figures were measured on a build carrying the stream decode kernel, which is not
 yet lemur's default (BS-01 makes it the default). At 121,700 tokens the warp 1 text equals STRICT
 for 16 tokens and drifts after about 40. The two notes record the rival's first token from
 different runs (130.0 s and 130.8 s at 65,486; 270.5 s and 271.2 s at 121,700); this table uses the
-STRICT note's figures. Sources: [STRICT §2](part-b/design-strict.md#2-the-rows),
+STRICT note's figures. STRICT's 65,486 rows are lemur's main, which carries BS-05, timed on
+2026-12-15: it finishes 16 tokens about 1.43× sooner than llama.cpp's server, with the same text as
+before ([bench](bench.md#a-65k-document-at-strict-against-llamacpp--qwen3-30b-a3b-on-one-rtx-3090-24-gb-lemur-at-cfb0e71-2026-12-15)). Sources: [STRICT §2](part-b/design-strict.md#2-the-rows),
 [WARP §1](part-b/design-warp.md#1-where-the-long-rows-stand-measured-and-the-two-models-used-below).
 
 ## STRICT: the first-token and decode stacks
