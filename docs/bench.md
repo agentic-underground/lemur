@@ -1176,10 +1176,33 @@ the 15 tokens after the first.
 |---|---|---|---|---|---|
 | 121,808 | `920d00b` | 611.32 s | 199.6 | 1.08 s | 9.8 |
 | 121,808 | `2eec5f7` | 241.66 s | — | — | 12.5 |
+| 121,808 | `041b530` | 242.49 s | 502.3 | — | 7.9 |
 
 **The 30B read 121,808 tokens on one 24 GB card and recalled the fact:** " 48213", then "Okay,
-let's try to figure out what". **Both builds wrote that text, byte for byte.** These are the only
-two builds run at this length. The bit test above does not reach this length.
+let's try to figure out what". **All three builds wrote that text, byte for byte.** These are the
+only three builds run at this length. The bit test above does not reach this length. The `041b530`
+row is one run of main, STRICT, with the same run line and the default placement; it fitted 9 GiB of
+experts on the card, and its decode rate is over the 15 tokens after the first.
+
+### lemur STRICT against llama.cpp at 121,808 tokens — lemur `041b530`, llama.cpp `aa16847`
+
+The same document and card, 16 greedy tokens each, one run each. lemur is STRICT, the default with
+no flags, the `041b530` row above. llama.cpp is its server at build `aa16847`, with `-ngl 999
+--n-cpu-moe 34`, YaRN factor 4 over 32,768 and `-c 122880`. **Both found the fact and wrote the same
+text:** " 48213", then "Okay, let's try to figure out what". lemur's 16 tokens are its first token
+plus 15 at 7.9 tok/s; llama.cpp's are its server's own time for the whole answer.
+
+| runtime | first token | prompt tok/s | decode tok/s | 16 tokens done |
+|---|---|---|---|---|
+| lemur STRICT (default) | **242.49 s** | 502.3 | 7.9 | **244.39 s** |
+| llama.cpp server | 270.16 s | 450.9 | **20.27** | 270.9 s |
+
+**lemur's exact default answers first:** its first token comes 27.7 s sooner, and its 16-token
+answer 26.5 s sooner (1.11×). **llama.cpp writes 2.6× faster once started**, so on this run it is
+ahead for answers longer than about 360 tokens. One run each. The placements differ: lemur fitted
+9 GiB of experts beside a small resident service on the card, and llama.cpp keeps 34 layers'
+experts on the CPU. lemur's clock runs from the model being ready; llama.cpp's is its server's whole
+answer.
 
 ## WARP level 1 reads a 30B prompt in one chunk where that is faster, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), 2026-12-12
 
