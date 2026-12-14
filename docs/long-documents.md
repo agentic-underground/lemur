@@ -15,6 +15,7 @@ WARP levels are opt-in; STRICT, the default, is the reference text.
 ## Level notes
 
 - **Levels 3, 4 and 5:** each recall the number on the 121,808-token document, as STRICT does (one run each).
+- **Level 6:** finds the number in a 121k document but does not meet the quality bar there.
 - **Levels 2 and 3:** where the *ran* column says *ran as level 1*, lemur ran level 1's arithmetic for that level on that document, so the row times level 1.
 
 ## Every row

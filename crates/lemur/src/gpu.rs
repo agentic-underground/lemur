@@ -5041,6 +5041,30 @@ impl ExpertCache {
         stream.context().synchronize().map_err(e("sync after freeing expert room"))
     }
 
+    /// A copy that fits can still leave the card short of what the chunk then allocates: under half
+    /// of [`ROOM_LEFT_FREE`] free, the coldest residents are freed until all of it is, and the budget
+    /// becomes what is still held, as [`Self::out_of_room`] leaves it. The count is the driver's,
+    /// taken again once every stream has run, so memory freed but still queued is not paid twice.
+    fn keep_room(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
+        let free = || cudarc::driver::result::mem_get_info().map(|(f, _)| f as u64).map_err(e("free memory on the card"));
+        if free()? >= ROOM_LEFT_FREE / 2 {
+            return Ok(());
+        }
+        stream.context().synchronize().map_err(e("sync before counting free memory"))?;
+        let mut short = match free()? {
+            f if f >= ROOM_LEFT_FREE / 2 => return Ok(()),
+            f => ROOM_LEFT_FREE - f,
+        };
+        self.stats.ran_out_at.get_or_insert(self.held);
+        while short > 0 {
+            let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { break };
+            short = short.saturating_sub(self.mats[&k].1);
+            self.evict(k);
+        }
+        self.budget = self.held;
+        stream.context().synchronize().map_err(e("sync after freeing expert room"))
+    }
+
     /// Free the coldest resident, for a copy that must reach the card; false with none held.
     fn make_room(&mut self) -> bool {
         let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { return false };
@@ -5050,10 +5074,12 @@ impl ExpertCache {
     }
 
     /// Expert `ex` on the card for one prompt chunk, outside the cache: residents are freed, coldest
-    /// first, until it fits. Err when even an empty cache leaves no room.
+    /// first, until it fits, and then until the chunk keeps its room ([`Self::keep_room`]). Err when
+    /// even an empty cache leaves no room.
     fn upload_spare(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<[DevMat; 3], String> {
         loop {
             if let Some(mats) = self.upload(stream, file, li, ex, m)? {
+                self.keep_room(stream)?;
                 return Ok(mats);
             }
             if !self.make_room() {
@@ -7552,6 +7578,10 @@ impl Gpu {
         if !stored {
             st.stored = None;
         }
+        // The chunk's room in the store, taken before its layers' expert copies can fill the card.
+        if let Some(store) = st.stored.as_mut() {
+            store.ready(&self.stream, b, pos0, c.n_head, stored::GROUP_ROWS)?;
+        }
         let q8 = f.attn_q8.as_ref().filter(|_| !stored && tensor_attn && flash && self.int8_attn_from(st.kv16).is_some_and(|from| prompt_end >= from));
         let mut q8_room = match (q8, stored) {
             (None, true) => {
@@ -7749,13 +7779,13 @@ impl Gpu {
                     if store.audit {
                         if let Some((sf, _)) = far {
                             // The same rows with every key read, and the rows far from that counted.
-                            let mut whole = self.stream.alloc_zeros::<f32>(heads * c.head_dim).map_err(e("alloc audit rows"))?;
+                            let mut whole = store.audit_rows(heads * c.head_dim)?;
                             let mut l2 = self.stream.launch_builder(whole_f);
                             l2.arg(&mut whole).arg(&qq).arg(&qd).arg(store.kq(li)).arg(store.ks(li)).arg(&vc[li]).arg(&nh).arg(&nkv).arg(pq).arg(&scale).arg(&bi);
                             l2.arg(store.sb()).arg(&seg).arg(&ns);
                             // SAFETY: as the launch above without WB11's arguments; whole holds the rows' outputs.
                             unsafe { l2.launch(cfg) }.map_err(e("attn_mma_q8s"))?;
-                            store.off(&self.stream, sf, &att, &whole, heads)?;
+                            store.off(&self.stream, sf, &att, whole, heads)?;
                         }
                         let n = (heads * c.head_dim) as i32;
                         let mut l2 = self.stream.launch_builder(count_f);
@@ -13011,6 +13041,59 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         c.copied(90_000_000);
         assert!(c.fill_pays(Some(512)), "a timing taken in the run moved the fill price");
         assert!(c.fill_pays(None), "the prompt's copies, which it makes anyway, were refused");
+    }
+
+    #[test]
+    fn a_spare_copied_onto_a_nearly_full_card_leaves_the_room_a_chunk_allocates_in() {
+        // 20 experts of three 8 MiB f32 matrices: 16 held (384 MiB), then the card is filled to one
+        // spare and 64 MiB. The spare fits, so nothing runs out; the chunk's own buffers then must too.
+        let _card = super::card_alone();
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let (experts, rows, cols) = (20usize, 1024usize, 2048usize);
+        let whole = experts * rows * cols * 4;
+        let stack = |at: usize| crate::qwen3::Mat { offset: at, rows: experts * rows, cols, dtype: crate::gguf::DType::F32, row_bytes: cols * 4 };
+        let m = crate::qwen3::Moe { router: stack(0), gate: stack(0), up: stack(whole), down: stack(2 * whole), experts, used: 8, fix: None, dropped: None };
+        let file = vec![0u8; 3 * whole];
+        let mut c = ExpertCache { uses: vec![0; experts], per_layer: experts, budget: u64::MAX, ..Default::default() };
+        for ex in 0..16 {
+            assert!(c.admit(&stream, &file, 0, ex, &m).unwrap(), "expert {ex} is held");
+        }
+        let held = c.held;
+        ctx.synchronize().unwrap();
+        // Every byte the card hands out, given back in its smallest pieces until a spare and 64 MiB
+        // are, and the excess taken back.
+        let room = c.expert_bytes(0, 16, &m) as usize + (64 << 20);
+        let (mut ballast, mut piece) = (Vec::new(), 1usize << 34);
+        while piece >= 1 << 20 {
+            // SAFETY: freed below, before the context is.
+            match unsafe { cudarc::driver::result::malloc_sync(piece) } {
+                Ok(p) => ballast.push((p, piece)),
+                Err(_) => piece /= 2,
+            }
+        }
+        let mut given = 0;
+        while given < room {
+            let (p, n) = ballast.pop().expect("the ballast holds a spare's room");
+            // SAFETY: allocated above, and nothing reads it.
+            unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+            given += n;
+        }
+        if given > room {
+            // SAFETY: freed below, before the context is.
+            ballast.push((unsafe { cudarc::driver::result::malloc_sync(given - room) }.unwrap(), given - room));
+        }
+        let copy = c.upload_spare(&stream, &file, 0, 16, &m);
+        // SAFETY: never read; the allocation is the measurement.
+        let after = unsafe { stream.alloc::<u8>((super::ROOM_LEFT_FREE / 2) as usize) };
+        ctx.synchronize().unwrap();
+        for (p, _) in ballast {
+            // SAFETY: allocated above, and nothing queued reads it.
+            unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+        }
+        assert!(copy.is_ok(), "the spare did not fit: {:?}", copy.err());
+        assert!(after.is_ok(), "the spare left the card without the {} MiB a chunk allocates in: {:?}", super::ROOM_LEFT_FREE >> 21, after.err());
+        assert!(c.held < held, "no resident was freed for the room");
     }
 
     #[test]

@@ -3683,6 +3683,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// The card filled until `room` bytes are left, freed when dropped. Every byte the card hands
+    /// out is taken, in pieces down to 1 MiB; the smallest are given back until `room` is, and the
+    /// excess taken back. A card that drives a display reports bytes free that it will not hand out,
+    /// so one allocation of (reported free - room) fails there: the room is counted in what was
+    /// given back, never in what the driver reports.
+    struct Ballast(Vec<cudarc::driver::sys::CUdeviceptr>);
+
+    impl Ballast {
+        fn leaving(room: usize) -> Ballast {
+            let (mut held, mut piece) = (Vec::new(), cudarc::driver::result::mem_get_info().unwrap().0);
+            while piece >= 1 << 20 {
+                // SAFETY: freed on drop; nothing reads it.
+                match unsafe { cudarc::driver::result::malloc_sync(piece) } {
+                    Ok(p) => held.push((p, piece)),
+                    Err(_) => piece /= 2,
+                }
+            }
+            let mut given = 0;
+            while given < room {
+                let (p, n) = held.pop().expect("the ballast holds the room it leaves");
+                // SAFETY: allocated above, and nothing reads it.
+                unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+                given += n;
+            }
+            let mut ballast = Ballast(held.into_iter().map(|(p, _)| p).collect());
+            if given > room {
+                // SAFETY: freed on drop; nothing reads it.
+                let trim = unsafe { cudarc::driver::result::malloc_sync(given - room) };
+                ballast.0.push(trim.unwrap_or_else(|why| panic!("taking back {} bytes of the room given: {why}", given - room)));
+            }
+            ballast
+        }
+    }
+
+    impl Drop for Ballast {
+        fn drop(&mut self) {
+            for &p in &self.0 {
+                // SAFETY: allocated in `leaving`, and nothing queued reads it once it is dropped.
+                let _ = unsafe { cudarc::driver::result::free_sync(p) };
+            }
+        }
+    }
+
     #[test]
     fn a_prompt_fed_to_the_card_in_chunks_leaves_the_token_logits_and_cache_of_one_token_at_a_time() {
         let _card = crate::gpu::card_alone();
@@ -4758,8 +4801,7 @@ pub(crate) mod tests {
             let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
             let (free, _) = cudarc::driver::result::mem_get_info().unwrap();
             assert!(free > room, "pack {pack}: the card has {free} bytes free, under the {room} the test leaves");
-            // SAFETY: freed below, before the card is.
-            let ballast = unsafe { cudarc::driver::result::malloc_sync(free - room) }.unwrap();
+            let ballast = Ballast::leaving(room);
             gpu.prompt_done(prompt.len(), false);
             let at_end = gpu.kv_pack_stats();
             let mut tokens = Vec::new();
@@ -4767,8 +4809,7 @@ pub(crate) mod tests {
                 tokens.push(t);
                 tokens.len() < 30
             });
-            // SAFETY: allocated above, and nothing queued reads it.
-            unsafe { cudarc::driver::result::free_sync(ballast) }.unwrap();
+            drop(ballast);
             decoded.unwrap_or_else(|why| panic!("pack {pack}: decode on a card left {} MiB: {why}", room >> 20));
             assert_eq!((at_end.packed, at_end.freed_bytes), (0, 0), "pack {pack}: the prompt's end packed with no room for it: {at_end:?}");
             runs.push(tokens);
@@ -4815,15 +4856,13 @@ pub(crate) mod tests {
             }
             let (free, _) = cudarc::driver::result::mem_get_info().unwrap();
             assert!(free > room, "pack {pack}: the card has {free} bytes free, under the {room} the test leaves");
-            // SAFETY: freed below, before the card is.
-            let ballast = unsafe { cudarc::driver::result::malloc_sync(free - room) }.unwrap();
+            let ballast = Ballast::leaving(room);
             let mut tokens = Vec::new();
             let decoded = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |t| {
                 tokens.push(t);
                 tokens.len() < decode
             });
-            // SAFETY: allocated above, and nothing queued reads it.
-            unsafe { cudarc::driver::result::free_sync(ballast) }.unwrap();
+            drop(ballast);
             decoded.unwrap_or_else(|why| panic!("pack {pack}: decode on a card left {} MiB: {why}", room >> 20));
             assert_eq!(tokens.len(), decode, "pack {pack}: decode stopped short of the tile past the first granule");
             runs.push(tokens);
@@ -4905,15 +4944,13 @@ pub(crate) mod tests {
             }
             let (free, _) = cudarc::driver::result::mem_get_info().unwrap();
             assert!(free > room, "pack {pack}: the card has {free} bytes free, under the {room} the test leaves");
-            // SAFETY: freed below, before the card is.
-            let ballast = unsafe { cudarc::driver::result::malloc_sync(free - room) }.unwrap();
+            let ballast = Ballast::leaving(room);
             let mut tokens = Vec::new();
             let decoded = net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |t| {
                 tokens.push(t);
                 tokens.len() < decode
             });
-            // SAFETY: allocated above, and nothing queued reads it.
-            unsafe { cudarc::driver::result::free_sync(ballast) }.unwrap();
+            drop(ballast);
             decoded.unwrap_or_else(|why| panic!("pack {pack}: decode on a card left {} MiB: {why}", room >> 20));
             assert_eq!(tokens.len(), decode, "pack {pack}: decode stopped short of the tile past the first granule");
             runs.push(tokens);

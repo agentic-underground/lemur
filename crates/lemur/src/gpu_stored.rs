@@ -57,10 +57,41 @@ struct Pages {
     est: CudaSlice<f32>,
     /// A chunk's blocks read key by key, one byte a (KV head, block).
     dm: CudaSlice<u8>,
+    /// Each group's sample rows and the pages each sees, `SAMPLE_ROWS` a group.
+    rows: CudaSlice<i32>,
+    vis: CudaSlice<i32>,
     /// Audited rows, and those further than the bar from the read of every key.
     cnt: CudaSlice<u64>,
     blocks: u64,
     dense: u64,
+}
+
+/// What a chunk of `rows_q` rows from position `first`, `nh` query heads to a row and its WB11 rows
+/// taken `group` at a time, takes of the store's working buffers, in elements: the one sizing, for
+/// `Store::ready` and for the layers that fill them.
+struct ChunkRoom {
+    sb: usize,
+    ps: usize,
+    bw: usize,
+    est: usize,
+    sample: usize,
+    whole: usize,
+}
+
+impl ChunkRoom {
+    fn of(nkv: usize, rows_q: usize, first: usize, nh: usize, group: usize) -> ChunkRoom {
+        let top = first + rows_q;
+        let (g, nblk, ns, groups) = (nh / nkv, top.div_ceil(BLOCK), top.div_ceil(KEY_SEGMENT), rows_q.div_ceil(group));
+        let s_max = group.min(SAMPLE_ROWS) * g;
+        ChunkRoom {
+            sb: rows_q * nh * ns,
+            ps: nkv * s_max * (top / PAGE),
+            bw: nkv * s_max * nblk,
+            est: groups * nkv * nblk,
+            sample: groups * SAMPLE_ROWS,
+            whole: rows_q * nh * 128,
+        }
+    }
 }
 
 /// A prompt's keys as the int8 scores read them, a layer at a time.
@@ -82,6 +113,8 @@ pub(super) struct Store {
     positions: usize,
     audited: u64,
     pages: Option<Pages>,
+    /// WB11's audit: the chunk's rows with every key read, beside the rows WB11 read.
+    whole: Option<CudaSlice<f32>>,
 }
 
 /// `buf` with room for `n`.
@@ -120,6 +153,8 @@ impl Store {
                     bw: f(1)?,
                     est: f(1)?,
                     dm: stream.alloc_zeros::<u8>(1).map_err(e("alloc stored keys"))?,
+                    rows: stream.alloc_zeros::<i32>(1).map_err(e("alloc stored keys"))?,
+                    vis: stream.alloc_zeros::<i32>(1).map_err(e("alloc stored keys"))?,
                     cnt: stream.alloc_zeros::<u64>(2).map_err(e("alloc stored keys"))?,
                     blocks: 0,
                     dense: 0,
@@ -140,7 +175,36 @@ impl Store {
             positions: 0,
             audited: 0,
             pages,
+            whole: None,
         })
+    }
+
+    /// Room in the store's working buffers for a chunk of `rows_q` rows from position `first`, `nh`
+    /// query heads to a row, its WB11 rows taken `group` at a time: taken once, before the chunk's
+    /// layers run, because their expert copies may fill the card to its last byte between layers.
+    pub(super) fn ready(&mut self, stream: &Arc<CudaStream>, rows_q: usize, first: usize, nh: usize, group: usize) -> Result<(), String> {
+        let r = ChunkRoom::of(self.nkv, rows_q, first, nh, group);
+        room(stream, &mut self.sb, r.sb)?;
+        let Some(p) = self.pages.as_mut() else { return Ok(()) };
+        room(stream, &mut p.ps, r.ps)?;
+        room(stream, &mut p.bw, r.bw)?;
+        room(stream, &mut p.est, r.est)?;
+        room(stream, &mut p.dm, r.est)?;
+        room(stream, &mut p.rows, r.sample)?;
+        room(stream, &mut p.vis, r.sample)?;
+        if self.audit && self.whole.as_ref().is_none_or(|w| w.len() < r.whole) {
+            self.whole = Some(stream.alloc_zeros::<f32>(r.whole).map_err(e("alloc audit rows"))?);
+        }
+        Ok(())
+    }
+
+    /// WB11's audit: the room `ready` made for `n` floats of the chunk's rows with every key read;
+    /// `off` gives it back.
+    pub(super) fn audit_rows(&mut self, n: usize) -> Result<CudaSlice<f32>, String> {
+        match self.whole.take() {
+            Some(w) if w.len() >= n => Ok(w),
+            _ => Err(format!("GPU: no room made ready for {n} floats of audit rows")),
+        }
     }
 
     /// Queue the centre of segment `sg` of layer `li`'s keys below `top`, into the layer's room for
@@ -206,7 +270,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bias(&mut self, stream: &Arc<CudaStream>, f: &Fns, li: usize, q: &CudaView<f32>, heads: usize, nh: usize, top: usize, scale: f32) -> Result<i32, String> {
         let ns = top.div_ceil(KEY_SEGMENT);
-        room(stream, &mut self.sb, heads * ns)?;
+        room(stream, &mut self.sb, ChunkRoom::of(self.nkv, heads / nh, top - heads / nh, nh, 1).sb)?;
         let (n, nsi, nhi, nkvi) = (heads as i32, ns as i32, nh as i32, self.nkv as i32);
         let mut l = stream.launch_builder(f.bias);
         l.arg(&mut self.sb).arg(q).arg(&self.centre[li]).arg(&n).arg(&nsi).arg(&nhi).arg(&nkvi).arg(&scale);
@@ -231,20 +295,33 @@ impl Store {
             return Ok(None);
         }
         let (g, nblk, ns) = (nh / nkv, top.div_ceil(BLOCK), top.div_ceil(KEY_SEGMENT));
-        let (s_max, pages_max) = (group.min(SAMPLE_ROWS) * g, top / PAGE);
-        room(stream, &mut p.ps, nkv * s_max * pages_max)?;
-        room(stream, &mut p.bw, nkv * s_max * nblk)?;
-        room(stream, &mut p.est, groups * nkv * nblk)?;
-        room(stream, &mut p.dm, groups * nkv * nblk)?;
+        // No-ops where `ready` made the chunk's room, as every chunk of a prompt does.
+        let r = ChunkRoom::of(nkv, rows_q, first, nh, group);
+        room(stream, &mut p.ps, r.ps)?;
+        room(stream, &mut p.bw, r.bw)?;
+        room(stream, &mut p.est, r.est)?;
+        room(stream, &mut p.dm, r.est)?;
+        room(stream, &mut p.rows, r.sample)?;
+        room(stream, &mut p.vis, r.sample)?;
+        // Rows spread over each group, each seeing the whole pages at or before it, SAMPLE_ROWS a group.
+        let span = |gi: usize| (gi * group, group.min(rows_q - gi * group));
+        let (mut rows, mut vis) = (vec![0i32; r.sample], vec![0i32; r.sample]);
+        for gi in 0..groups {
+            let (r0, n) = span(gi);
+            let nrows = n.min(SAMPLE_ROWS);
+            for j in 0..nrows {
+                let row = r0 + (j + 1) * n / nrows - 1;
+                (rows[gi * SAMPLE_ROWS + j], vis[gi * SAMPLE_ROWS + j]) = (row as i32, ((first + row + 1) / PAGE) as i32);
+            }
+        }
+        stream.memcpy_htod(&rows, &mut p.rows.slice_mut(..r.sample)).map_err(e("upload sample rows"))?;
+        stream.memcpy_htod(&vis, &mut p.vis.slice_mut(..r.sample)).map_err(e("upload sample rows"))?;
         let (nhi, nkvi, segp, nsi, gi32, ebi) = (nh as i32, nkv as i32, (KEY_SEGMENT / PAGE) as i32, ns as i32, g as i32, nblk as i32);
         for gi in (0..groups).filter(|&gi| band(gi) >= 2) {
-            let (r0, n) = (gi * group, group.min(rows_q - gi * group));
-            // Rows spread over the group, each seeing the whole pages at or before it.
+            let (r0, n) = span(gi);
             let nrows = n.min(SAMPLE_ROWS);
-            let rows: Vec<i32> = (0..nrows).map(|j| (r0 + (j + 1) * n / nrows - 1) as i32).collect();
-            let vis: Vec<i32> = rows.iter().map(|&r| ((first + r as usize + 1) / PAGE) as i32).collect();
             let pages = (first + r0 + n) / PAGE;
-            let (rows_d, vis_d) = (stream.clone_htod(&rows).map_err(e("upload sample rows"))?, stream.clone_htod(&vis).map_err(e("upload sample rows"))?);
+            let (rows_d, vis_d) = (p.rows.slice(gi * SAMPLE_ROWS..), p.vis.slice(gi * SAMPLE_ROWS..));
             let (nri, pi, si) = (nrows as i32, pages as i32, (nrows * g) as i32);
             let mut l = stream.launch_builder(&sf.page_scores);
             l.arg(&mut p.ps).arg(qq).arg(qd).arg(&p.kq[li]).arg(&p.ks[li]).arg(&self.sb).arg(&rows_d).arg(&nri).arg(&nhi).arg(&nkvi).arg(&pi).arg(&segp).arg(&nsi).arg(&scale);
@@ -282,15 +359,21 @@ impl Store {
     }
 
     /// WB11's audit: queue the count of the `heads` rows of `att` further than `planar_read::OUT_ERR`
-    /// of `whole`'s largest value from `whole`, the same rows with every key read.
-    pub(super) fn off(&mut self, stream: &Arc<CudaStream>, sf: &SparseFns, att: &CudaSlice<f32>, whole: &CudaSlice<f32>, heads: usize) -> Result<(), String> {
-        let Some(p) = self.pages.as_mut() else { return Ok(()) };
-        let (n, bar) = (heads as i32, crate::planar_read::OUT_ERR);
-        let mut l = stream.launch_builder(&sf.rows_off);
-        l.arg(att).arg(whole).arg(&n).arg(&bar).arg(&mut p.cnt);
-        // SAFETY: att and whole hold heads rows of 128 floats; cnt two counts.
-        unsafe { l.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map_err(e("rows_off"))?;
-        Ok(())
+    /// of `whole`'s largest value from `whole`, the same rows with every key read (`audit_rows`,
+    /// whose room the store keeps for the next).
+    pub(super) fn off(&mut self, stream: &Arc<CudaStream>, sf: &SparseFns, att: &CudaSlice<f32>, whole: CudaSlice<f32>, heads: usize) -> Result<(), String> {
+        let ran = match self.pages.as_mut() {
+            Some(p) => {
+                let (n, bar) = (heads as i32, crate::planar_read::OUT_ERR);
+                let mut l = stream.launch_builder(&sf.rows_off);
+                l.arg(att).arg(&whole).arg(&n).arg(&bar).arg(&mut p.cnt);
+                // SAFETY: att and whole hold heads rows of 128 floats; cnt two counts.
+                unsafe { l.launch(LaunchConfig { grid_dim: ((heads as u32).div_ceil(128), 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.map(|_| ()).map_err(e("rows_off"))
+            }
+            None => Ok(()),
+        };
+        self.whole = Some(whole);
+        ran
     }
 
     pub(super) fn kq(&self, li: usize) -> &CudaSlice<i8> {
@@ -654,9 +737,70 @@ mod tests {
             })
             .count() as u64;
         let (a, w) = (doc.stream.clone_htod(&got).unwrap(), doc.stream.clone_htod(&whole).unwrap());
-        doc.store.off(&doc.stream, &sf, &a, &w, B * NH).unwrap();
+        doc.store.off(&doc.stream, &sf, &a, w, B * NH).unwrap();
         let ran = doc.store.ran(&doc.stream).unwrap();
         assert_eq!((ran.sparse_audited, ran.sparse_over), ((B * NH) as u64, over), "the audit's count of rows far from the read of every key");
         assert!(ran.dense > 0 && ran.dense < ran.blocks, "{ran:?}");
+    }
+
+    /// Every byte the card has free, and every byte the stream's pool holds, taken until dropped.
+    struct Ballast {
+        held: Vec<cudarc::driver::sys::CUdeviceptr>,
+        _pooled: Vec<CudaSlice<u8>>,
+    }
+
+    impl Ballast {
+        fn fill(stream: &Arc<CudaStream>) -> Ballast {
+            let mut held = Vec::new();
+            let mut size = cudarc::driver::result::mem_get_info().unwrap().0;
+            while size >= 1 << 16 {
+                // SAFETY: freed on drop, and nothing reads it.
+                match unsafe { cudarc::driver::result::malloc_sync(size) } {
+                    Ok(p) => held.push(p),
+                    Err(_) => size /= 2,
+                }
+            }
+            let (mut pooled, mut size) = (Vec::new(), 1usize << 30);
+            while size >= 256 {
+                match stream.alloc_zeros::<u8>(size) {
+                    Ok(b) => pooled.push(b),
+                    Err(_) => size /= 2,
+                }
+            }
+            Ballast { held, _pooled: pooled }
+        }
+    }
+
+    impl Drop for Ballast {
+        fn drop(&mut self) {
+            for p in self.held.drain(..) {
+                // SAFETY: allocated by fill, and nothing queued reads it.
+                unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+            }
+        }
+    }
+
+    /// A chunk made ready before its layers run takes no more card memory for WB11 and its audit:
+    /// on a card with nothing free, as the expert copies leave a 121k prompt's card at level 6,
+    /// the chunk's blocks are chosen and its rows audited.
+    #[test]
+    fn a_chunk_made_ready_reads_far_blocks_and_audits_them_on_a_full_card() {
+        let _card = super::super::card_alone();
+        let Some(mut doc) = Doc::make(true) else { return };
+        let sf = doc.sparse_fns();
+        doc.store.ready(&doc.stream, B, P0, NH, GROUP).unwrap();
+        let att = doc.stream.alloc_zeros::<f32>(B * NH * HD).unwrap();
+        doc.stream.synchronize().unwrap();
+        let ballast = Ballast::fill(&doc.stream);
+        let full = doc.stream.alloc_zeros::<f32>(B * NH * HD).is_err();
+        let chosen = doc.store.select(&doc.stream, &sf, 0, &doc.qq.slice(..), &doc.qd.slice(..), B, P0, NH, doc.scale, 0.5, GROUP);
+        let audited = doc.store.audit_rows(B * NH * HD).and_then(|w| doc.store.off(&doc.stream, &sf, &att, w, B * NH));
+        let synced = doc.stream.synchronize();
+        drop(ballast);
+        assert!(full, "the ballast left room for a chunk's audit rows");
+        assert_eq!(chosen.unwrap_or_else(|why| panic!("choosing the chunk's blocks on a full card: {why}")), Some(TOP.div_ceil(BLOCK) as i32));
+        audited.unwrap_or_else(|why| panic!("auditing the chunk's rows on a full card: {why}"));
+        synced.unwrap();
+        assert_eq!(doc.store.ran(&doc.stream).unwrap().sparse_audited, (B * NH) as u64);
     }
 }
