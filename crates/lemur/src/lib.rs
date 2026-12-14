@@ -1300,6 +1300,9 @@ impl Model {
         if max_new == 0 {
             return Ok(0);
         }
+        if let Some(g) = self.gpu.as_ref().filter(|_| std::env::var_os("LEMUR_PHASE_STATS").is_some()) {
+            eprintln!("lemur: experts after the prompt ({} tokens) — {:?}", prompt_ids.len(), g.expert_stats());
+        }
         let mut text = tokenizer::Utf8Stream::default();
         let mut n = 0;
         let mut history = prompt_ids.to_vec();

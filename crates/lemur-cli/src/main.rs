@@ -1749,6 +1749,22 @@ fn expert_report(model: &lemur::Model) {
             s.host_waits,
             s.host_uploads
         );
+        if s.clock_tokens > 0 {
+            let ms = |ns: u64| ns as f64 / 1e6 / s.clock_tokens as f64;
+            eprintln!(
+                "lemur: decode clock — {} tokens, a token: wall {:.2} ms; card spans {:.2} ms, of them attention {:.2} and experts from the card's routing {:.2}; experts the host launched on the card {:.2} ms; host waits for the card {:.2} ms, launching {:.2} ms, CPU experts' tail {:.2} ms, copies {:.2} ms",
+                s.clock_tokens,
+                ms(s.clock_wall_ns),
+                ms(s.clock_span_ns),
+                ms(s.clock_attn_ns),
+                ms(s.clock_card_span_ns),
+                ms(s.clock_card_host_ns),
+                ms(s.clock_wait_ns),
+                ms(s.clock_launch_ns),
+                ms(s.clock_cpu_ns),
+                ms(s.clock_copy_ns)
+            );
+        }
     }
     if let Err(e) = model.save_expert_uses() {
         eprintln!("lemur: the experts' use counts were not saved: {e}");

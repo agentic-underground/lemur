@@ -4558,6 +4558,20 @@ pub struct ExpertStats {
     /// idle for each wait, so these are what a decode token spends between its layers.
     pub host_waits: u64,
     pub host_uploads: u64,
+    /// LEMUR_DECODE_CLOCK=1: decode tokens clocked, and their nanoseconds — the token's wall on the
+    /// host; on the card (CUDA events) its spans, the attention inside them, the experts the spans
+    /// ran from the card's routing, and the experts the host launched; on the host its waits for
+    /// the card, its time launching between waits, the CPU experts' tail and copies to the card.
+    pub clock_tokens: u64,
+    pub clock_wall_ns: u64,
+    pub clock_span_ns: u64,
+    pub clock_attn_ns: u64,
+    pub clock_card_span_ns: u64,
+    pub clock_card_host_ns: u64,
+    pub clock_wait_ns: u64,
+    pub clock_launch_ns: u64,
+    pub clock_cpu_ns: u64,
+    pub clock_copy_ns: u64,
 }
 
 impl ExpertStats {
@@ -4580,6 +4594,16 @@ impl ExpertStats {
             warm_bytes: self.warm_bytes - earlier.warm_bytes,
             host_waits: self.host_waits - earlier.host_waits,
             host_uploads: self.host_uploads - earlier.host_uploads,
+            clock_tokens: self.clock_tokens - earlier.clock_tokens,
+            clock_wall_ns: self.clock_wall_ns - earlier.clock_wall_ns,
+            clock_span_ns: self.clock_span_ns - earlier.clock_span_ns,
+            clock_attn_ns: self.clock_attn_ns - earlier.clock_attn_ns,
+            clock_card_span_ns: self.clock_card_span_ns - earlier.clock_card_span_ns,
+            clock_card_host_ns: self.clock_card_host_ns - earlier.clock_card_host_ns,
+            clock_wait_ns: self.clock_wait_ns - earlier.clock_wait_ns,
+            clock_launch_ns: self.clock_launch_ns - earlier.clock_launch_ns,
+            clock_cpu_ns: self.clock_cpu_ns - earlier.clock_cpu_ns,
+            clock_copy_ns: self.clock_copy_ns - earlier.clock_copy_ns,
             ..*self
         }
     }
@@ -4607,6 +4631,38 @@ const WARM_PER_STOP: usize = 2;
 /// depends on the token count alone. 0, the default, is no warm fill; `LEMUR_WARM_PER_TOKEN=N` asks
 /// for N. Off until the speed campaign shows a count whose first tokens are no slower without it.
 const WARM_PER_TOKEN: usize = 0;
+
+/// LEMUR_DECODE_CLOCK=1 times each decode token by where it goes (ExpertStats::clock_*). Its spans
+/// are launched one kernel at a time rather than replayed as graphs, so it costs launches; compare
+/// its tok/s with a run without it before reading its shares.
+fn decode_clock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEMUR_DECODE_CLOCK").is_ok_and(|v| v == "1"))
+}
+
+const CLOCK_SPAN: usize = 0;
+const CLOCK_ATTN: usize = 1;
+const CLOCK_CARD_SPAN: usize = 2;
+const CLOCK_CARD_HOST: usize = 3;
+
+thread_local! {
+    /// The clocked token's event pairs on the compute stream, by CLOCK_*; None when no token is clocked.
+    static CLOCK: std::cell::RefCell<Option<Vec<(CudaEvent, CudaEvent, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn clocking() -> bool {
+    CLOCK.with(|c| c.borrow().is_some())
+}
+
+fn clock_pair(a: Option<CudaEvent>, b: Option<CudaEvent>, what: usize) {
+    if let (Some(a), Some(b)) = (a, b) {
+        CLOCK.with(|c| {
+            if let Some(v) = c.borrow_mut().as_mut() {
+                v.push((a, b, what));
+            }
+        });
+    }
+}
 
 fn warm_per_token() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -5183,6 +5239,9 @@ impl ExpertCache {
     fn copied(&mut self, ns: u64) {
         self.stats.timed_copies += 1;
         self.stats.copy_ns += ns;
+        if clocking() {
+            self.stats.clock_copy_ns += ns;
+        }
     }
 
     /// Record `experts` experts run on the CPU in `ns`.
@@ -8764,6 +8823,8 @@ impl Gpu {
         if pos >= st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
+        let t_token = std::time::Instant::now();
+        let mut clock = false;
         self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
         self.stream.memcpy_htod(&[pos as i32], &mut st.pos).map_err(e("upload position"))?;
         // BS-14: the slot of a tile this position completes is mapped before decode packs it there.
@@ -8799,16 +8860,56 @@ impl Gpu {
                 cache.left = st.cap - pos;
                 if cache.prompt_rows.is_none() && cache.at_decode.is_some() {
                     cache.warm_land(&self.stream)?;
+                    clock = decode_clock();
                 }
             }
-            self.layers_on(st, net, file)?;
+            if clock {
+                CLOCK.with(|c| *c.borrow_mut() = Some(Vec::new()));
+            }
+            let body = self.layers_on(st, net, file);
+            if body.is_err() {
+                CLOCK.with(|c| c.borrow_mut().take());
+            }
+            body?;
         }
-        if head.is_some() {
-            return self.download_next(st).map(Some);
+        let next = if head.is_some() {
+            Some(self.download_next(st)?)
+        } else {
+            self.stream.memcpy_dtoh(&st.x, x).map_err(e("download x"))?;
+            self.stream.synchronize().map_err(e("sync"))?;
+            None
+        };
+        if clock {
+            self.clock_close(t_token)?;
         }
-        self.stream.memcpy_dtoh(&st.x, x).map_err(e("download x"))?;
-        self.stream.synchronize().map_err(e("sync"))?;
-        Ok(None)
+        Ok(next)
+    }
+
+    /// Close a clocked decode token begun at `t`: its card events, read now that the token's work is
+    /// done, and its wall, into the stats.
+    fn clock_close(&self, t: std::time::Instant) -> Result<(), String> {
+        let wall = t.elapsed().as_nanos() as u64;
+        let marks = CLOCK.with(|c| c.borrow_mut().take()).unwrap_or_default();
+        let mut ns = [0u64; 4];
+        for (a, b, what) in &marks {
+            ns[*what] += (f64::from(a.elapsed_ms(b).map_err(e("clock elapsed"))?) * 1e6) as u64;
+        }
+        let mut c = self.cache.lock().unwrap();
+        c.stats.clock_tokens += 1;
+        c.stats.clock_wall_ns += wall;
+        c.stats.clock_span_ns += ns[CLOCK_SPAN];
+        c.stats.clock_attn_ns += ns[CLOCK_ATTN];
+        c.stats.clock_card_span_ns += ns[CLOCK_CARD_SPAN];
+        c.stats.clock_card_host_ns += ns[CLOCK_CARD_HOST];
+        Ok(())
+    }
+
+    /// A timing event on the compute stream while a decode token is clocked; None otherwise.
+    fn clock_mark(&self) -> Result<Option<CudaEvent>, String> {
+        if !clocking() {
+            return Ok(None);
+        }
+        self.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT)).map(Some).map_err(e("clock event"))
     }
 
     /// Queue every placed layer, and the head when it is placed with every layer, on the stream. The
@@ -8818,12 +8919,13 @@ impl Gpu {
         // the cuts are the card's alone, so with moe_graph each is captured once and replayed. Any
         // per-token host decision inside a captured span freezes at its first value.
         let graphs = self.moe_graph && self.experts > 0;
+        let capture = graphs && !clocking();
         let mut after = None;
         if graphs {
             self.write_tables(st, &mut self.cache.lock().unwrap())?;
         }
         for s in 0.. {
-            let stop = if graphs {
+            let stop = if capture {
                 if st.spans.len() == s {
                     let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
                     self.stream.begin_capture(mode).map_err(e("begin capture"))?;
@@ -8887,6 +8989,7 @@ impl Gpu {
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         let yarn = yarn_args(c.yarn.as_ref());
         let head = self.head.as_ref().filter(|_| self.layers.len() == c.n_layer);
+        let span0 = self.clock_mark()?;
         let start = match after {
             // The MoE layer's slots, filled by the host's step, summed in rank order; then its residual.
             Some(li) => {
@@ -8918,6 +9021,7 @@ impl Gpu {
         // G24: the dropped layer is skipped, and after_layer hands on to the next that runs.
         for (li, l) in self.layers.iter().enumerate().skip(start).filter(|(li, _)| self.runs(*li)) {
             self.matvec_group(h, &mut [(&l.q, &mut *q), (&l.k, &mut *k), (&l.v, &mut *v)])?;
+            let attn0 = self.clock_mark()?;
             if let Some(pl) = planar.as_mut() {
                 // WB04: the position goes into the planes, and attention reads them.
                 pl.step(self, li, l, q, k, v, att, part, p)?;
@@ -8979,6 +9083,7 @@ impl Gpu {
                 // SAFETY: part holds nh*runs runs, those up to the position written above; att holds nh*hd floats.
                 unsafe { b.launch(cfg) }.map_err(e("attn_combine"))?;
             }
+            clock_pair(attn0, self.clock_mark()?, CLOCK_ATTN);
             self.matvec(&l.o, att, h)?;
             self.add_rmsnorm(dx, h, &l.ffn_norm, d)?;
             match &l.ffn {
@@ -9002,6 +9107,7 @@ impl Gpu {
                     let rcfg = LaunchConfig { grid_dim: (1, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: (self.experts * 4) as u32 };
                     // SAFETY: scores holds the experts' scores; route_ids and slot_w hold used each.
                     unsafe { lr.launch(rcfg) }.map_err(e("moe_route"))?;
+                    let card0 = self.clock_mark()?;
                     if self.card_routes(m.used) {
                         // The experts the card holds run here from its own routing, each into its
                         // rank's slot; the host step runs the rest.
@@ -9037,6 +9143,8 @@ impl Gpu {
                         // SAFETY: as above, down de rows of dffe; slots holds used rows of de.
                         unsafe { l.launch(cfg) }.map_err(e("moe_down_routed"))?;
                     }
+                    clock_pair(card0, self.clock_mark()?, CLOCK_CARD_SPAN);
+                    clock_pair(span0, self.clock_mark()?, CLOCK_SPAN);
                     return Ok(Some(li));
                 }
             }
@@ -9045,6 +9153,7 @@ impl Gpu {
             self.matvec(&hd_.w, h, logits)?;
             self.argmax(logits, am_v, am_i, next)?;
         }
+        clock_pair(span0, self.clock_mark()?, CLOCK_SPAN);
         Ok(None)
     }
 
@@ -9076,7 +9185,11 @@ impl Gpu {
         // first and then for h would idle the card twice a layer.
         self.stream.memcpy_dtoh(&route_ids.slice(0..m.used), &mut ids).map_err(e("download chosen experts"))?;
         self.stream.memcpy_dtoh(&*h, &mut hv).map_err(e("download h"))?;
+        let t_wait = std::time::Instant::now();
         self.stream.synchronize().map_err(e("sync"))?;
+        if clocking() {
+            cache.stats.clock_wait_ns += t_wait.elapsed().as_nanos() as u64;
+        }
         cache.stats.host_waits += 1;
         // The choices the span's routed kernels already ran: those of experts the card held in the
         // layer's routed format when its table was last written, which is cache.mats as it stands now (`write_tables`).
@@ -9097,6 +9210,8 @@ impl Gpu {
         let routed: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let hvr = &hv;
+        let t_launch = std::time::Instant::now();
+        let host0 = self.clock_mark()?;
         rayon::in_place_scope(|sc| -> Result<(), String> {
             for (rank, &ex) in routed.iter().enumerate() {
                 if ran[rank] {
@@ -9146,6 +9261,10 @@ impl Gpu {
             }
             Ok(())
         })?;
+        clock_pair(host0, self.clock_mark()?, CLOCK_CARD_HOST);
+        if clocking() {
+            cache.stats.clock_launch_ns += t_launch.elapsed().as_nanos() as u64;
+        }
         drop(tx);
         if !on_cpu.is_empty() {
             // The swiglu round trip and down; gate and up ran beside the card's launches.
@@ -9158,6 +9277,9 @@ impl Gpu {
             cache.stats.host_waits += waits;
             cache.stats.host_uploads += uploads;
             cache.ran_on_cpu(on_cpu.len() as u64, t.elapsed().as_nanos() as u64);
+            if clocking() {
+                cache.stats.clock_cpu_ns += t.elapsed().as_nanos() as u64;
+            }
         }
         Ok(())
     }
@@ -9266,6 +9388,7 @@ mod tests {
     #[test]
     fn a_card_opened_while_another_thread_captures_a_graph_leaves_the_capture_whole() {
         use std::sync::{Arc, Barrier};
+        let _card = super::card_alone();
         let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
         let stream = ctx.new_stream().unwrap();
         let (started, opened) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
@@ -12821,6 +12944,7 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
 
     #[test]
     fn a_second_launch_loads_every_kernel_from_the_cache_and_compiles_nothing() {
+        let _card = super::card_shared();
         let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
         let dir = std::env::temp_dir().join(format!("lemur-kernels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
