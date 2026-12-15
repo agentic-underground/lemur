@@ -1242,6 +1242,26 @@ the gain is under 0.6 s and turns into a loss past about 10,000 tokens, which is
 stops. Level 1's sense rail, run with this gear at its earlier, lower cap on both cards, matched
 published level 1.
 
+## Decode copies experts to the card while it has room — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `a81a283` against `3329996`, 2026-12-15
+
+From `a81a283`, decode copies experts onto the card on a thread of its own while the card has room
+for them, the experts it has been running on the CPU first, up to 16 a token. Before, decode copied
+an expert only once it had earned its room.
+
+Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, lemur's default placement, the board's
+1,008-token prompt, 144 tokens out, `--no-speculate --ignore-eos --experts-file none`. The two
+builds alternated over 3 rounds under an exclusive hold on the card, with nothing else on it.
+
+| build | decode tok/s, rounds 1 · 2 · 3 | median | expert choices run on the CPU in decode | experts copied to the card | text |
+|---|---|---|---|---|---|
+| `3329996` | 69.3 · 69.7 · 69.2 | 69.3 | 5,816 of 54,912 | 167 (798 MiB) | `590782cd401c` |
+| `a81a283` | 87.0 · 88.8 · 87.9 | **87.9** | 2,063 of 54,912 | 1,022 (4,886 MiB) | the same, byte for byte |
+
+**Decode is 1.27× faster after the board's 1,008-token prompt, with the text byte-identical in all
+six runs.** At 65k and 121,700 tokens, and on the RTX 3060 12 GB, the room for experts is already
+full when the prompt ends, so decode there does not change. The scoreboard's 1,064 row is not
+re-timed here; it moves after a timing hold of its own.
+
 ## A 65k document at STRICT, against llama.cpp — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `cfb0e71`, 2026-12-15
 
 The run line of the 2026-12-12 race below, re-run at STRICT on lemur's main: Qwen3-30B-A3B Q8_0 on

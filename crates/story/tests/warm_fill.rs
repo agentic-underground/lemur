@@ -1,12 +1,11 @@
-//! STORY — someone runs the 30B with every layer on their card, names no expert budget and turns the
-//! warm fill on (LEMUR_WARM_PER_TOKEN=16). lemur sizes the budget from the card's free VRAM, and after
-//! the first token it fills the card to that
-//! budget with the experts the prompt chose most, so decode runs fewer of its choices on the CPU; it
-//! says where it stopped and why: a card that filled before the budget, or a prompt whose experts
-//! all fit under it, is reported as such.
-//! The text is `--vram-experts 8`'s, byte for byte, and a short prompt answers the same three times:
-//! where an expert runs depends on the tokens, never on how fast a copy went. Unasked, there is no
-//! warm fill: the speed campaign decides whether it earns the default.
+//! STORY — someone runs the 30B with every layer on their card and names no expert budget. lemur
+//! sizes the budget from the card's free VRAM, and after the first token a copier on its own thread
+//! fills the card to that budget: first the experts decode just ran on the CPU, then the ones the
+//! prompt chose most, so decode runs fewer of its choices on the CPU. It says where it stopped and
+//! why: a card that filled before the budget, or a run whose experts all fit under it, is reported
+//! as such. The text is `--vram-experts 8`'s, byte for byte, and a short prompt answers the same
+//! three times: where an expert runs depends on the tokens, never on how fast a copy went. The fill
+//! is the default; LEMUR_WARM_PER_TOKEN=0 turns it off.
 //!
 //! The witnesses are lemur's own lines: the budget it fitted and what the card held at the end.
 //! The decode rate is printed, never asserted: a shared box moves it, and TUNE's hold proves it.
@@ -88,8 +87,8 @@ fn after_a_thousand_token_prompt_the_card_holds_the_whole_budget_it_fitted() {
         assert!(mib >= asked * 1024.0 - one, "the fill stopped at the budget, but the card held {mib} MiB of experts, short of the {asked} GiB it fitted by more than one expert ({one:.2} MiB)\n{err}");
     } else {
         assert!(
-            warm.ends_with(": the card is full") || warm.ends_with(": every expert the prompt chose is held"),
-            "the fill stopped short of the {asked} GiB budget at {mib} MiB, and not because the card was full or every expert the prompt chose was held: {warm}\n{err}"
+            warm.ends_with(": the card is full") || warm.ends_with(": every expert chosen is held"),
+            "the fill stopped short of the {asked} GiB budget at {mib} MiB, and not because the card was full or every expert chosen was held: {warm}\n{err}"
         );
         assert!(mib < asked * 1024.0, "the fill says it stopped short of the budget, yet the card held {mib} MiB of the {asked} GiB: {warm}");
     }
@@ -115,7 +114,7 @@ fn a_short_prompt_answers_the_same_three_times_while_the_card_fills() {
 }
 
 #[test]
-fn unasked_there_is_no_warm_fill() {
+fn unasked_the_card_fills_and_zero_turns_the_fill_off() {
     let _file = story::model_lock(MODEL_FILE);
     let path = match model(MODEL_FILE) {
         Ok(p) => p,
@@ -125,7 +124,11 @@ fn unasked_there_is_no_warm_fill() {
         return println!("{why}");
     }
     let prompt: String = (1..=10).map(|i| SENTENCE.replace("{i}", &i.to_string())).collect();
-    let (text, err) = run(path.to_str().unwrap(), &prompt, "32", &[], None);
+    let m = path.to_str().unwrap();
+    let (text, err) = run(m, &prompt, "32", &[], None);
     assert!(!text.is_empty(), "the run wrote no text");
-    assert!(!err.lines().any(|l| l.starts_with("lemur: warm fill — ")), "a run that did not ask for the warm fill made one:\n{err}");
+    assert!(err.lines().any(|l| l.starts_with("lemur: warm fill — ")), "a run with the default made no warm fill:\n{err}");
+    let (off, err) = run(m, &prompt, "32", &[], Some("0"));
+    assert!(off == text, "turning the fill off changed the text");
+    assert!(!err.lines().any(|l| l.starts_with("lemur: warm fill — ")), "LEMUR_WARM_PER_TOKEN=0 still made a warm fill:\n{err}");
 }

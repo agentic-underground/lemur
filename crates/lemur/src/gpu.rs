@@ -3299,6 +3299,9 @@ struct Ring {
     next: usize,
     /// Expert matrices this ring has copied to the card, from the arena or repacked.
     mats_copied: u64,
+    /// Repack on the calling thread alone, not the global pool: decode's copy worker, whose repack
+    /// must not take cores from the CPU experts running beside it.
+    serial: bool,
 }
 
 // SAFETY: the raw pointers address the slots' own pinned memory, written only behind the Gpu's
@@ -3347,7 +3350,7 @@ impl Stager {
         }
         // The copy stream may not write the spares before the compute stream has allocated them.
         copy.join(compute).map_err(e("staging wait"))?;
-        Ok(Stager { ring: Ring { copy, slots, slot_bytes, next: 0, mats_copied: 0 }, spares })
+        Ok(Stager { ring: Ring { copy, slots, slot_bytes, next: 0, mats_copied: 0, serial: false }, spares })
     }
 
     /// Copy `mats` into spare `s`, once the compute stream has finished with what it held.
@@ -3358,11 +3361,9 @@ impl Stager {
 }
 
 impl Ring {
-    /// A copy stream of its own, and STAGE_SLOTS pinned slots each as large as the largest of an
-    /// expert of `m`'s matrices.
-    fn new(compute: &Arc<CudaStream>, m: &crate::qwen3::Moe) -> Result<Ring, String> {
-        let slot_bytes = m.expert(0).iter().map(|x| x.bytes()).max().unwrap_or(0);
-        let ctx = compute.context();
+    /// A copy stream of its own, and STAGE_SLOTS pinned slots of `slot_bytes` each: an expert's
+    /// largest matrix.
+    fn sized(ctx: &Arc<CudaContext>, slot_bytes: usize) -> Result<Ring, String> {
         let copy = ctx.new_stream().map_err(e("create copy stream"))?;
         let mut slots = Vec::with_capacity(STAGE_SLOTS);
         for _ in 0..STAGE_SLOTS {
@@ -3372,7 +3373,7 @@ impl Ring {
             let done = copy.record_event(None).map_err(e("staging event"))?;
             slots.push((buf, ptr, done));
         }
-        Ok(Ring { copy, slots, slot_bytes, next: 0, mats_copied: 0 })
+        Ok(Ring { copy, slots, slot_bytes, next: 0, mats_copied: 0, serial: false })
     }
 
     /// Lay `mats` out in the ring and copy them into `dst` on the copy stream, or copy them straight
@@ -3399,7 +3400,9 @@ impl Ring {
             // SAFETY: the slot holds slot_bytes ≥ n, and its last copy has run.
             let slot = unsafe { std::slice::from_raw_parts_mut(*ptr, n) };
             let raw = &file[m.offset..m.offset + n];
-            if m.dtype == DType::Q8_0 {
+            if m.dtype == DType::Q8_0 && self.serial {
+                split_q8_0_serial(raw, slot);
+            } else if m.dtype == DType::Q8_0 {
                 split_q8_0_into(raw, m.cols, slot);
             } else {
                 slot.copy_from_slice(raw);
@@ -3425,6 +3428,119 @@ impl Drop for Ring {
 /// Blocks one task of [`split_q8_0_into`] repacks: 139 KB of GGUF, so an expert matrix of the 30B
 /// is a dozen tasks.
 const SPLIT_BLOCKS: usize = 4096;
+
+/// [`split_q8_0_into`] on the calling thread alone.
+fn split_q8_0_serial(raw: &[u8], out: &mut [u8]) {
+    assert_eq!(out.len(), raw.len(), "a split keeps the size");
+    let blocks = raw.len() / 34;
+    let (quants, scales) = out.split_at_mut(blocks * 32);
+    for (b, blk) in raw.chunks_exact(34).enumerate() {
+        scales[2 * b..2 * b + 2].copy_from_slice(&blk[..2]);
+        quants[32 * b..32 * b + 32].copy_from_slice(&blk[2..]);
+    }
+}
+
+/// Decode's warm fill copies on a thread of its own: it lays each expert out in its own pinned ring,
+/// repacking on that thread alone, and queues the copy on its own stream, so the decode thread only
+/// queues the expert and later lands it. Results come back in the order the jobs went in.
+struct CopyWorker {
+    jobs: Option<std::sync::mpsc::Sender<WarmJob>>,
+    done: std::sync::mpsc::Receiver<Result<WarmDone, String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Jobs sent; jobs the thread has finished, and the matrices its ring has copied by then.
+    sent: u64,
+    finished: Arc<std::sync::atomic::AtomicU64>,
+    copied: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// One expert for the copy worker: its matrices in the file, its room on the card, and the event
+/// the compute stream recorded once that room was allocated.
+struct WarmJob {
+    mats: [Mat; 3],
+    dst: [DevMat; 3],
+    after: CudaEvent,
+}
+
+/// A copy the worker queued: the room it fills, and the event that fires once it has landed.
+struct WarmDone {
+    dst: [DevMat; 3],
+    landed: CudaEvent,
+}
+
+/// The model file's mapping, for the copy worker.
+struct FileRef(*const u8, usize);
+
+// SAFETY: the mapping is read only, and outlives the worker: the cache stops it (and joins its
+// thread) at every prompt and when the model is dropped, before the mapping goes.
+unsafe impl Send for FileRef {}
+
+impl CopyWorker {
+    fn start(ctx: Arc<CudaContext>, slot_bytes: usize, file: &[u8], arena: Option<Arc<Arena>>) -> Result<CopyWorker, String> {
+        let (jobs, rx) = std::sync::mpsc::channel::<WarmJob>();
+        let (tx, done) = std::sync::mpsc::channel();
+        let mut ring = Ring::sized(&ctx, slot_bytes)?;
+        ring.serial = true;
+        let file = FileRef(file.as_ptr(), file.len());
+        let finished = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let copied = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (fin, cop) = (finished.clone(), copied.clone());
+        let thread = std::thread::Builder::new()
+            .name("lemur-warm".into())
+            .spawn(move || {
+                let file = file;
+                // SAFETY: see FileRef.
+                let file = unsafe { std::slice::from_raw_parts(file.0, file.1) };
+                if let Err(err) = ctx.bind_to_thread() {
+                    let _ = tx.send(Err(format!("GPU: the warm copier could not bind the card: {err:?}")));
+                    return;
+                }
+                for mut job in rx {
+                    let r = ring
+                        .copy
+                        .wait(&job.after)
+                        .map_err(e("warm wait"))
+                        .and_then(|_| ring.fill(file, job.mats, &mut job.dst, arena.as_deref()))
+                        .map(|landed| WarmDone { dst: job.dst, landed });
+                    cop.store(ring.mats_copied, std::sync::atomic::Ordering::Release);
+                    fin.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    if tx.send(r).is_err() {
+                        break;
+                    }
+                }
+                let _ = ring.copy.synchronize();
+            })
+            .map_err(|err| format!("GPU: the warm copier did not start: {err}"))?;
+        Ok(CopyWorker { jobs: Some(jobs), done, thread: Some(thread), sent: 0, finished, copied })
+    }
+
+    /// The matrices copied once every job sent is finished: the thread's count, waited for, so it
+    /// agrees with the arena's.
+    fn copied_settled(&self) -> u64 {
+        use std::sync::atomic::Ordering::Acquire;
+        while self.finished.load(Acquire) < self.sent && self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+        }
+        self.copied.load(Acquire)
+    }
+
+    /// Stops the thread once its jobs are done, and returns what its ring copied.
+    fn finish(mut self) -> u64 {
+        self.jobs.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.copied.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for CopyWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
 
 /// [`split_q8_0`] into `out`, which is `raw`'s size and is written whole, on every core.
 fn split_q8_0_into(raw: &[u8], cols: usize, out: &mut [u8]) {
@@ -4359,11 +4475,15 @@ struct ExpertCache {
     warm: std::collections::VecDeque<(usize, usize)>,
     /// The queue is built at decode's first token, from the prompt's counts.
     warm_due: bool,
-    /// The batch whose copies the last decode token started: each expert's matrices, bytes and
-    /// the event that fires once they have landed. They join the residents at the next token.
-    warming: Vec<((usize, usize), [DevMat; 3], u64, CudaEvent)>,
-    /// The warm fill's copy stream and pinned slots, kept only while it has copies to make.
-    warm_ring: Option<Ring>,
+    /// Warm copies handed to the worker, in the order it takes them: each expert, its bytes and the
+    /// decode token it joins the residents at, [`WARM_DELAY`] after the one that queued it.
+    warming: std::collections::VecDeque<((usize, usize), u64, u64)>,
+    /// The warm fill's copier, kept only while it has copies to make.
+    warm_worker: Option<CopyWorker>,
+    /// Matrices the copiers that have stopped copied: added to `mats_copied` when stats are read.
+    warm_copied: u64,
+    /// Decode tokens begun since the warm fill's queue was built.
+    warm_token: u64,
     /// Warm copies started in the token being decoded.
     warm_this_token: usize,
 }
@@ -4548,6 +4668,8 @@ pub struct ExpertStats {
     /// Experts decode's warm fill copied to the card after the first token, and their bytes.
     pub warm: u64,
     pub warm_bytes: u64,
+    /// Warm copies not yet landed when their token came, so the decode thread waited for them.
+    pub warm_stalls: u64,
     /// Where the warm fill stopped: the experts' bytes held then, and why — [`WARM_BUDGET_FULL`],
     /// [`WARM_CARD_FULL`] or [`WARM_ALL_HELD`]. None while it runs, or when there was none.
     pub warm_end: Option<(u64, u8)>,
@@ -4628,9 +4750,16 @@ const WARM_PER_STOP: usize = 2;
 
 /// Warm copies each decode token starts: up to [`WARM_PER_STOP`] at each MoE stop, and the rest after
 /// the token's last span is launched, before its final wait. A fixed count, so where an expert runs
-/// depends on the token count alone. 0, the default, is no warm fill; `LEMUR_WARM_PER_TOKEN=N` asks
-/// for N. Off until the speed campaign shows a count whose first tokens are no slower without it.
-const WARM_PER_TOKEN: usize = 0;
+/// depends on the token count alone. The copies run on [`CopyWorker`]'s thread and stream, so the
+/// decode thread only queues them. `LEMUR_WARM_PER_TOKEN=N` asks for N; 0 is no warm fill. On a 3090,
+/// board-1008 with 144 tokens out decoded at 69.4 tok/s with none, 73.9 at 8 and 84.7 at 16, every
+/// copy landed in time; 32 landed a third of its copies late, at 82.9, and 128 most of them, at 75.9.
+const WARM_PER_TOKEN: usize = 16;
+
+/// Decode tokens between a warm copy being queued and the expert joining the residents. A fixed
+/// count, so where an expert runs depends on the token count alone; a copy not landed by then is
+/// waited for, and counted in [`ExpertStats::warm_stalls`].
+const WARM_DELAY: u64 = 2;
 
 /// LEMUR_DECODE_CLOCK=1 times each decode token by where it goes (ExpertStats::clock_*). Its spans
 /// are launched one kernel at a time rather than replayed as graphs, so it costs launches; compare
@@ -4770,15 +4899,21 @@ impl ExpertCache {
         self.q4.is_some() && self.budget >= self.q4_total
     }
 
-    /// Decode's warm fill, at the start of each decode token. The batch the last token started
-    /// joins the residents (the compute stream waits for its copies first), and at the first
-    /// token the queue is built from the prompt's counts. Not with the 4-bit gears, which stream
-    /// every expert anyway. [`ExpertCache::warm_issue`] starts the copies.
+    /// Decode's warm fill, at the start of each decode token. Copies queued [`WARM_DELAY`] tokens
+    /// ago join the residents (the compute stream waits for each copy first), and at the first token
+    /// the queue is built from the prompt's counts. Not with the 4-bit gears, which stream every
+    /// expert anyway. [`ExpertCache::warm_issue`] queues the copies.
     fn warm_land(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
         self.warm_this_token = 0;
-        for (k, mats, bytes, landed) in std::mem::take(&mut self.warming) {
-            stream.wait(&landed).map_err(e("warm wait"))?;
-            self.mats.insert(k, (mats, bytes));
+        self.warm_token += 1;
+        while self.warming.front().is_some_and(|w| w.2 <= self.warm_token) {
+            let (k, bytes, _) = self.warming.pop_front().expect("checked above");
+            let (done, waited) = self.warm_take()?;
+            if waited || !done.landed.is_complete() {
+                self.stats.warm_stalls += 1;
+            }
+            stream.wait(&done.landed).map_err(e("warm wait"))?;
+            self.mats.insert(k, (done.dst, bytes));
             self.changed.insert(k.0);
         }
         if std::mem::take(&mut self.warm_due) && self.q4.is_none() && self.q4h.is_none() && self.budget > 0 {
@@ -4791,19 +4926,53 @@ impl ExpertCache {
             }
         }
         if self.warm.is_empty() && self.warming.is_empty() {
-            // Nothing left to copy or land: the fill's pinned slots and stream go.
-            self.warm_ring = None;
+            // Nothing left to copy or land: the copier, its pinned slots and its stream go.
+            self.warm_retire();
         }
         Ok(())
     }
 
-    /// Start copying the next `n` experts of the warm fill on its own stream, while the budget and
-    /// the card have room; each joins the residents at the next token's [`ExpertCache::warm_land`].
+    /// The next copy the worker queued, in the order they were handed to it, and whether the decode
+    /// thread had to wait for the worker to finish laying it out.
+    fn warm_take(&mut self) -> Result<(WarmDone, bool), String> {
+        let w = self.warm_worker.as_ref().ok_or("GPU: a warm copy in flight with no copier")?;
+        match w.done.try_recv() {
+            Ok(r) => r.map(|d| (d, false)),
+            Err(_) => {
+                let r = w.done.recv().map_err(|_| "GPU: the warm copier stopped with copies in flight".to_string())?;
+                r.map(|d| (d, true))
+            }
+        }
+    }
+
+    /// A decode miss the CPU runs is queued for the warm fill ahead of the prompt's counts, while
+    /// the budget has room for it, so a later token finds it on the card.
+    fn warm_wants(&mut self, k: (usize, usize), bytes: u64) {
+        if warm_per_token() == 0 {
+            return;
+        }
+        if self.q4.is_some() || self.q4h.is_some() || self.held + bytes > self.budget {
+            return;
+        }
+        if self.warming.iter().any(|w| w.0 == k) || self.warm.contains(&k) {
+            return;
+        }
+        self.warm.push_front(k);
+    }
+
+    /// Queue the next `n` experts of the warm fill with the copier, while the budget and the card
+    /// have room; each joins the residents [`WARM_DELAY`] tokens later, at [`ExpertCache::warm_land`].
+    /// The copier stopped, its jobs done, and what it copied kept for the stats.
+    fn warm_retire(&mut self) {
+        if let Some(w) = self.warm_worker.take() {
+            self.warm_copied += w.finish();
+        }
+    }
+
     fn warm_issue(&mut self, stream: &Arc<CudaStream>, file: &[u8], net: &Qwen3, n: usize) -> Result<(), String> {
         if self.warm.is_empty() {
             return Ok(());
         }
-        let arena = self.arena.clone();
         let mut started = 0;
         while started < n {
             let Some((li, ex)) = self.warm.pop_front() else {
@@ -4811,7 +4980,7 @@ impl ExpertCache {
                 break;
             };
             let Some(crate::qwen3::Ffn::Moe(m)) = net.layers.get(li).map(|l| &l.ffn) else { continue };
-            if self.mats.contains_key(&(li, ex)) {
+            if self.mats.contains_key(&(li, ex)) || self.warming.iter().any(|w| w.0 == (li, ex)) {
                 continue;
             }
             let bytes = self.expert_bytes(li, ex, m);
@@ -4828,19 +4997,24 @@ impl ExpertCache {
                     Err(err) => return Err(err),
                 }
             }
-            let Ok(mut mats) = <[DevMat; 3]>::try_from(mats) else {
+            let Ok(dst) = <[DevMat; 3]>::try_from(mats) else {
                 // The card is full short of the budget: the fill stops where it is.
                 self.stats.warm_end = Some((self.held, WARM_CARD_FULL));
                 self.warm.clear();
                 break;
             };
-            if self.warm_ring.is_none() {
-                self.warm_ring = Some(Ring::new(stream, m)?);
+            if self.warm_worker.is_none() {
+                let slot_bytes = m.expert(0).iter().map(|x| x.bytes()).max().unwrap_or(0);
+                self.warm_worker = Some(CopyWorker::start(stream.context().clone(), slot_bytes, file, self.arena.clone())?);
             }
-            let ring = self.warm_ring.as_mut().expect("made above");
             // The copy may not write the matrices before the compute stream has allocated them.
-            ring.copy.join(stream).map_err(e("warm wait"))?;
-            let landed = ring.fill(file, m.expert(ex), &mut mats, arena.as_deref())?;
+            let after = stream.record_event(None).map_err(e("warm event"))?;
+            let w = self.warm_worker.as_mut().expect("started above");
+            let sent = w.jobs.as_ref().map(|j| j.send(WarmJob { mats: m.expert(ex), dst, after }).is_ok()).unwrap_or(false);
+            if !sent {
+                return Err("GPU: the warm copier stopped".into());
+            }
+            w.sent += 1;
             self.held += bytes;
             if self.lent > 0 {
                 self.on_loan.push(((li, ex), bytes));
@@ -4849,32 +5023,48 @@ impl ExpertCache {
             self.stats.uploaded_bytes += bytes;
             self.stats.warm += 1;
             self.stats.warm_bytes += bytes;
-            self.warming.push(((li, ex), mats, bytes, landed));
+            self.warming.push_back(((li, ex), bytes, self.warm_token + WARM_DELAY));
             started += 1;
             self.warm_this_token += 1;
         }
         if self.warm.is_empty() && self.warming.is_empty() {
-            self.warm_ring = None;
+            self.warm_retire();
         }
         Ok(())
     }
 
-    /// A prompt begins: the warm fill's copies in flight land now, on the host, and what was
-    /// still queued is dropped; the next prompt's end queues its own.
+    /// A prompt begins, or the model goes: the warm fill's copies in flight land now, on the host,
+    /// what was still queued is dropped, and the copier stops; the next prompt's end queues its own.
     fn warm_stop(&mut self) {
-        for (k, mats, bytes, landed) in std::mem::take(&mut self.warming) {
-            let _ = landed.synchronize();
-            self.mats.insert(k, (mats, bytes));
-            self.changed.insert(k.0);
+        while let Some((k, bytes, _)) = self.warming.pop_front() {
+            match self.warm_take() {
+                Ok((done, _)) => {
+                    let _ = done.landed.synchronize();
+                    self.mats.insert(k, (done.dst, bytes));
+                    self.changed.insert(k.0);
+                }
+                // Its room went with the copier's result; the budget gives back its bytes.
+                Err(_) => self.held = self.held.saturating_sub(bytes),
+            }
         }
         self.warm.clear();
         self.warm_due = false;
-        self.warm_ring = None;
+        self.warm_retire();
+        self.warm_token = 0;
     }
 }
 
 /// The resident a newcomer would displace: the one of least `heat`, the lowest (layer, expert) among
 /// equals — never whichever the map yields first, whose order changes from run to run.
+/// What a missed expert has earned ([`ExpertCache::earns`]): nothing, a copy into the budget's free
+/// room, or the place of the resident named.
+#[derive(Debug, PartialEq, Eq)]
+enum Earned {
+    No,
+    Room,
+    Evict((usize, usize)),
+}
+
 fn coldest(residents: impl Iterator<Item = (usize, usize)>, heat: impl Fn((usize, usize)) -> u32) -> Option<(usize, usize)> {
     residents.min_by_key(|&k| (heat(k), k))
 }
@@ -5183,7 +5373,7 @@ impl ExpertCache {
             self.stats.in_vram += 1;
             return Ok(());
         }
-        // Its warm copy is in flight: it joins the residents at the next token, not before.
+        // Its warm copy is in flight: it joins the residents when its token comes, not before.
         if self.warming.iter().any(|w| w.0 == (li, ex)) {
             if left.is_none() {
                 self.stats.for_a_chunk += 1;
@@ -5199,21 +5389,52 @@ impl ExpertCache {
         if self.budget > 0 && (streams || self.fill_pays(left)) && self.copy_in(stream, file, li, ex, m)? {
             return Ok(());
         }
-        if let Some((l, x)) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)).filter(|_| !streams) {
-            if self.displaces(i, l * self.per_layer + x) {
-                self.evict((l, x));
-                if self.copy_in(stream, file, li, ex, m)? {
-                    return Ok(());
+        if !streams {
+            let room = self.held + self.expert_bytes(li, ex, m) <= self.budget;
+            match self.earns(i, room, self.mats.keys().copied()) {
+                Earned::No => {}
+                // Decode with the warm fill on: the CPU runs it now and the copier brings it in.
+                Earned::Room if left.is_some() && warm_per_token() > 0 => {}
+                Earned::Room => {
+                    if self.copy_in(stream, file, li, ex, m)? {
+                        return Ok(());
+                    }
+                }
+                Earned::Evict(k) => {
+                    self.evict(k);
+                    if self.copy_in(stream, file, li, ex, m)? {
+                        return Ok(());
+                    }
                 }
             }
         }
-        // A prompt's miss is copied to the card for its chunk; decode's runs on the CPU.
+        // A prompt's miss is copied to the card for its chunk; decode's runs on the CPU, and joins
+        // the warm fill's queue ahead of the prompt's counts while the budget has room for it.
         if left.is_none() {
             self.stats.for_a_chunk += 1;
         } else {
             self.stats.on_cpu += 1;
+            if !streams {
+                let bytes = self.expert_bytes(li, ex, m);
+                self.warm_wants((li, ex), bytes);
+            }
         }
         Ok(())
+    }
+
+    /// Whether the expert at count index `newcomer`, missed and not copied into free room for its
+    /// own sake, has earned a copy: chosen COPY_PRICE more times than the coldest of `residents`.
+    fn earns(&self, newcomer: usize, room: bool, residents: impl Iterator<Item = (usize, usize)>) -> Earned {
+        match coldest(residents, |(l, x)| self.heat(l * self.per_layer + x)) {
+            Some((l, x)) if self.displaces(newcomer, l * self.per_layer + x) => {
+                if room {
+                    Earned::Room
+                } else {
+                    Earned::Evict((l, x))
+                }
+            }
+            _ => Earned::No,
+        }
     }
 
     /// Whether the expert at count index `newcomer` has earned the place of the resident at `resident`.
@@ -6530,6 +6751,12 @@ impl Gpu {
         c.prompt_rows = Some(prompt_tokens);
     }
 
+    /// The warm fill's copier stops, its copies in flight landed: before the model's mapping goes,
+    /// since the copier reads it.
+    pub fn warm_stop(&self) {
+        self.cache.lock().unwrap().warm_stop();
+    }
+
     /// A prompt of `prompt_tokens` tokens has been read and decode begins: from here the prompt's
     /// expert counts weigh no more than PROMPT_WEIGHT_TOKENS tokens' worth, so its routing cannot
     /// freeze the cache against decode. `planar_next`: `make_planar` rewrites the cache straight after
@@ -6580,7 +6807,8 @@ impl Gpu {
             Some(Ok(st)) => st.ring.mats_copied,
             _ => 0,
         };
-        let mats_copied = c.stats.mats_copied + ring;
+        let warm = c.warm_copied + c.warm_worker.as_ref().map_or(0, |w| w.copied_settled());
+        let mats_copied = c.stats.mats_copied + ring + warm;
         ExpertStats { held: c.mats.len() as u64, held_bytes: c.held, margin: c.margin(), from_arena, arena_bytes, mats_copied, q4: c.q4.is_some(), ..c.stats }
     }
 
@@ -13150,6 +13378,29 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert!(!c.displaces(1, 0), "a newcomer short of what its copy costs displaced: {:?}", c.uses);
         c.uses[1] = super::COPY_PRICE;
         assert!(c.displaces(1, 0), "a newcomer that pays for its copy did not displace: {:?}", c.uses);
+    }
+
+    #[test]
+    fn a_newcomer_that_earns_a_copy_takes_free_room_and_evicts_nobody() {
+        // The 3090's board-1008 decode held 3,486 experts of a 4,497-expert budget and still evicted
+        // 190: a newcomer that earned its copy displaced a resident while the budget had room for both.
+        let c = ExpertCache { uses: vec![5, COPY_PRICE + 5, 0, 0], per_layer: 4, ..Default::default() };
+        let residents = || [(0, 0)].into_iter();
+        assert_eq!(c.earns(1, true, residents()), super::Earned::Room, "a resident was evicted while the budget had room");
+        assert_eq!(c.earns(1, false, residents()), super::Earned::Evict((0, 0)), "a full budget no longer makes way for a newcomer that pays");
+        assert_eq!(c.earns(2, true, residents()), super::Earned::No, "a newcomer short of the price was copied");
+    }
+
+    #[test]
+    fn an_expert_decode_ran_on_the_cpu_is_copied_ahead_of_the_prompts_counts_while_the_budget_has_room() {
+        let mut c = ExpertCache { budget: 100, held: 60, ..Default::default() };
+        c.warm = [(0, 1), (0, 2)].into_iter().collect();
+        c.warm_wants((3, 4), 30);
+        assert_eq!(c.warm.front(), Some(&(3, 4)), "a CPU-run expert was not queued first: {:?}", c.warm);
+        c.warm_wants((3, 4), 30);
+        assert_eq!(c.warm.len(), 3, "a queued expert was queued twice: {:?}", c.warm);
+        c.warm_wants((5, 6), 50);
+        assert!(!c.warm.contains(&(5, 6)), "an expert the budget has no room for was queued: {:?}", c.warm);
     }
 
     #[test]

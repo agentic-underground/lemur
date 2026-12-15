@@ -1717,11 +1717,17 @@ fn expert_report(model: &lemur::Model) {
             let why = match s.warm_end {
                 Some((_, lemur::gpu::WARM_BUDGET_FULL)) => "the budget is full",
                 Some((_, lemur::gpu::WARM_CARD_FULL)) => "the card is full",
-                Some(_) => "every expert the prompt chose is held",
+                Some(_) => "every expert chosen is held",
                 None => "still copying when the run ended",
             };
             let at = s.warm_end.map_or(s.held_bytes, |e| e.0);
-            eprintln!("lemur: warm fill — {} experts ({} MiB) copied after the first token; stopped at {} MiB: {why}", s.warm, s.warm_bytes >> 20, at >> 20);
+            eprintln!(
+                "lemur: warm fill — {} experts ({} MiB) copied after the first token, {} landed late; stopped at {} MiB: {why}",
+                s.warm,
+                s.warm_bytes >> 20,
+                s.warm_stalls,
+                at >> 20
+            );
         }
         if let Some(at) = s.ran_out_at {
             eprintln!("lemur: the card ran out of room at {} MiB of the {} MiB of experts asked for; the rest run on the CPU", at >> 20, s.asked_bytes >> 20);

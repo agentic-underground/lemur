@@ -372,6 +372,15 @@ fn not_built(level: u8) -> String {
     format!("warp level {level} is not built: the levels built are 1 to {WARP_BUILT}")
 }
 
+impl Drop for Model {
+    /// The card's warm copier reads the mapping, which goes before `gpu` does: it stops first.
+    fn drop(&mut self) {
+        if let Some(g) = &self.gpu {
+            g.warm_stop();
+        }
+    }
+}
+
 impl Model {
     /// Map the file and read its tables. The weights are not read: they page in as they are used.
     pub fn open(path: &Path) -> Result<Model, String> {
