@@ -1259,8 +1259,8 @@ builds alternated over 3 rounds under an exclusive hold on the card, with nothin
 
 **Decode is 1.27× faster after the board's 1,008-token prompt, with the text byte-identical in all
 six runs.** At 65k and 121,700 tokens, and on the RTX 3060 12 GB, the room for experts is already
-full when the prompt ends, so decode there does not change. The scoreboard's 1,064 row is not
-re-timed here; it moves after a timing hold of its own.
+full when decode starts, so the background copier has nothing to copy there; those rows are not
+re-timed here. The scoreboard's rows move after a timing hold of their own.
 
 ## A 65k document at STRICT, against llama.cpp — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `cfb0e71`, 2026-12-15
 

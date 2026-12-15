@@ -79,7 +79,7 @@ Experts that only a few tokens want never make the trip. On a short prompt they 
 
 The card does not wait for the copies either. It runs each expert while the next ones are still crossing, through a ring of page-locked buffers on a copy stream of their own. The 30B's first token comes sooner once the model is loaded, with the text unchanged: 0 of 29 test prompts differ.
 
-Decode keeps the card's spare room working. While there is room, a thread of its own copies experts onto the card in the background, the ones decode has been running on the CPU first. On one RTX 3090, after a 1,008-token prompt, the 30B now decodes 87.9 tok/s where it decoded 69.3, 1.27× faster, with the text byte for byte the same; decode runs 2,063 expert choices on the CPU where it ran 5,816. On long documents and on a 12 GB card the room is already full when the prompt ends, so they decode as before. The numbers are in [bench](docs/bench.md).
+Decode keeps the card's spare room working. While there is room, a thread of its own copies experts onto the card in the background, the ones decode has been running on the CPU first. On one RTX 3090, after a 1,008-token prompt, the 30B now decodes 87.9 tok/s where it decoded 69.3, 1.27× faster, with the text byte for byte the same; decode runs 2,063 expert choices on the CPU where it ran 5,816. On long documents and on a 12 GB card the room is already full when decode starts, so the background copier has nothing to copy there. The numbers are in [bench](docs/bench.md).
 
 ### Joined expert launches
 
