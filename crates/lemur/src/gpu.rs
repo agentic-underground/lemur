@@ -970,8 +970,11 @@ __device__ __forceinline__ uint4 kvp_read8(const unsigned char* slot, int r, int
 __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                   int nh, int nkv, const int* posp, float scale, int S,
                                                   const unsigned char* kslots = nullptr, const unsigned char* vslots = nullptr, int packed = 0) {
-    __shared__ __align__(16) unsigned short ks[ATT_RUN_LONG * 128];
-    __shared__ __align__(16) unsigned short vs[ATT_RUN_LONG * 128];
+    // One buffer for the run's K, then its V: K is read only before the scores' barrier and V only
+    // after it, so the block needs 16 KB for rows, not 32, and more blocks fit an SM.
+    __shared__ __align__(16) unsigned short kv[ATT_RUN_LONG * 128];
+    unsigned short* ks = kv;
+    unsigned short* vs = kv;
     __shared__ float sc[8][ATT_RUN_LONG];
     __shared__ float ml[8][2];
     const int hd = 128;
@@ -1017,10 +1020,7 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
 #pragma unroll
     for (int u = 0; u < 4; u++) {
         int i = threadIdx.x + 256 * u;
-        if ((i >> 4) < L) {
-            ((uint4*)ks)[i] = kr4[u];
-            ((uint4*)vs)[i] = vr4[u];
-        }
+        if ((i >> 4) < L) ((uint4*)ks)[i] = kr4[u];
     }
     __syncthreads();
     for (int t = w; t < L; t += 8) {
@@ -1044,6 +1044,12 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
                 if (j < G) sc[j][t] = a[j] * scale;
     }
     __syncthreads();
+    // Every warp is past its last K read: the run's V goes where its K was.
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int i = threadIdx.x + 256 * u;
+        if ((i >> 4) < L) ((uint4*)vs)[i] = vr4[u];
+    }
     if (threadIdx.x < G) {
         int j = threadIdx.x;
         float m = -3.0e38f, l = 0.0f;
@@ -1071,10 +1077,16 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
         }
     }
 }
+// Heads of 128, G = nh / nkv <= 8, blocks of 256 (partial_h_fits): attn_partial_h128 alone, so the
+// block's static shared is that path's and not also attn_partial_t's. Any other f16 shape takes
+// attn_partial_ht.
 extern "C" __global__ void attn_partial_h(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
                                           int nh, int nkv, int hd, const int* posp, float scale, int S) {
-    if (hd == 128 && nh / nkv <= 8 && blockDim.x == 256) attn_partial_h128(part, q, kc, vc, nh, nkv, posp, scale, S);
-    else attn_partial_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
+    attn_partial_h128(part, q, kc, vc, nh, nkv, posp, scale, S);
+}
+extern "C" __global__ void attn_partial_ht(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                           int nh, int nkv, int hd, const int* posp, float scale, int S) {
+    attn_partial_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S);
 }
 
 // A chunk's attention for hd == 128, its B rows at positions *posp.., written to att directly: one
@@ -1363,45 +1375,64 @@ extern "C" __global__ void attn_rows_h(float* part, const float* q, const unsign
     attn_rows_t(part, q, kc, vc, nh, nkv, hd, posp, scale, S, z0, B, R, pz);
 }
 
-#define ATT_COMBINE_TILE 1024
-// One block per query head, hd threads: the runs' partial softmaxes rescaled to their common max.
-// part holds S runs per head; those covering the position, at its run length, were written.
-// blockIdx.y is row zb + blockIdx.y of a chunk, its runs the blockIdx.y-th nh * S of part.
+#define ATT_COMBINE_X 8192
+// The runs' partial softmaxes rescaled to their common max. One block per (query head, row,
+// blockIdx.z), the z-th of gridDim.z equal slices of the head's hd dimensions, D = hd / gridDim.z
+// of them (combine_cfg: 32, in blocks of 256); blockDim.x >= D and <= 256. part holds S runs per
+// head; those covering the position, at its run length, were written. blockIdx.y is row
+// zb + blockIdx.y of a chunk, its runs the blockIdx.y-th nh * S of part.
+// Every thread loads a tile of runs into shared, coalesced, so many loads are in flight; then the
+// first D threads, a dimension each, add the tile's runs in order: num and den are the same sums of
+// the same products in the same order as one thread a dimension over the whole head, so the bits
+// do not depend on D, the tile or the block.
 extern "C" __global__ void attn_combine(float* out, const float* part, int hd, int S, const int* posp, int zb) {
-    int h = blockIdx.x, d = threadIdx.x, nh = gridDim.x;
+    int h = blockIdx.x, t = threadIdx.x, nh = gridDim.x, B = blockDim.x;
+    int D = hd / gridDim.z, d0 = blockIdx.z * D;
     part += (size_t)blockIdx.y * nh * S * (hd + 2);
     out += (size_t)(zb + blockIdx.y) * nh * hd;
     const float* p = part + (size_t)h * S * (hd + 2);
     int n = *posp + zb + blockIdx.y + 1, R = att_run(n);
     int used = (n + R - 1) / R;
-    // M: the largest run max, by a tree (fmaxf takes the same value in any order). Then, a tile of
-    // runs at a time, every run's c at once into shared; num and den still add the runs in order.
+    int TT = min(256, ATT_COMBINE_X / D);
+    // M: the largest run max, by a tree (fmaxf takes the same value in any order).
     __shared__ float red[256];
-    __shared__ float cs[ATT_COMBINE_TILE];
+    __shared__ float cs[256];
+    __shared__ float ls[256];
+    __shared__ float xs[ATT_COMBINE_X];
     float M = -3.0e38f;
-    for (int s = d; s < used; s += blockDim.x) M = fmaxf(M, p[s * (hd + 2)]);
-    red[d] = M;
+    for (int s = t; s < used; s += B) M = fmaxf(M, p[s * (hd + 2)]);
+    red[t] = M;
     __syncthreads();
     for (int o = 128; o > 0; o >>= 1) {
-        if (d < o && d + o < blockDim.x) red[d] = fmaxf(red[d], red[d + o]);
+        if (t < o && t + o < B) red[t] = fmaxf(red[t], red[t + o]);
         __syncthreads();
     }
     M = red[0];
     float num = 0.0f, den = 0.0f;
-    for (int s0 = 0; s0 < used; s0 += ATT_COMBINE_TILE) {
-        int T = min(used - s0, ATT_COMBINE_TILE);
+    for (int s0 = 0; s0 < used; s0 += TT) {
+        int T = min(used - s0, TT);
         __syncthreads();
-        for (int i = d; i < T; i += blockDim.x) cs[i] = LX_EXP(p[(s0 + i) * (hd + 2)] - M);
-        __syncthreads();
-#pragma unroll 8
-        for (int i = 0; i < T; i++) {
+        for (int i = t; i < T; i += B) {
             const float* ps = p + (s0 + i) * (hd + 2);
-            float c = cs[i];
-            num += c * ps[2 + d];
-            den += c * ps[1];
+            cs[i] = LX_EXP(ps[0] - M);
+            ls[i] = ps[1];
+        }
+#pragma unroll 8
+        for (int k = t; k < T * D; k += B) {
+            int i = k / D, j = k - i * D;
+            xs[k] = p[(s0 + i) * (hd + 2) + 2 + d0 + j];
+        }
+        __syncthreads();
+        if (t < D) {
+#pragma unroll 8
+            for (int i = 0; i < T; i++) {
+                float c = cs[i];
+                num += c * xs[i * D + t];
+                den += c * ls[i];
+            }
         }
     }
-    out[h * hd + d] = num / den;
+    if (t < D) out[h * hd + d0 + t] = num / den;
 }
 
 // Warp decode attention (G25): llama.cpp's shape, one long streaming block per (KV head, split), P
@@ -4269,6 +4300,7 @@ fn load_kernels_in(ctx: &Arc<CudaContext>, fast: bool, dir: Option<&std::path::P
         qk_rope_store_hw: k("qk_rope_store_hw")?,
         qk_rope_store_hwq: k("qk_rope_store_hwq")?,
         attn_partial_h: k("attn_partial_h")?,
+        attn_partial_ht: k("attn_partial_ht")?,
         attn_rows_h: k("attn_rows_h")?,
         attn_flash_h: k("attn_flash_h")?,
         attn_stream_h: k("attn_stream_h")?,
@@ -4370,6 +4402,7 @@ struct Kernels {
     /// qk_rope_store_hw that also rounds its query heads as queries_q8 does, for warp level 3's attention.
     qk_rope_store_hwq: CudaFunction,
     attn_partial_h: CudaFunction,
+    attn_partial_ht: CudaFunction,
     attn_rows_h: CudaFunction,
     attn_flash_h: CudaFunction,
     /// G25: warp's decode attention over an f16 cache, and its combine (`Gpu::stream_parts`).
@@ -4439,6 +4472,9 @@ struct ExpertCache {
     /// cache has mapped, so a context the run can never reach (`--ctx` past `--max-tokens`) is lent too.
     kv_fit: u64,
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
+    /// Every resident of `mats` by (heat, key), so the coldest is the first in [`coldest`]'s order:
+    /// kept as `count`, `resident_in`, `resident_out` and `rebase` change a heat or the residents.
+    cold: std::collections::BTreeSet<(u32, (usize, usize))>,
     /// This run's choices of each expert; what earlier runs chose is `carried`.
     uses: Vec<u32>,
     /// The counts earlier runs left, kept only to be saved with this run's: a run that chose its
@@ -4447,6 +4483,11 @@ struct ExpertCache {
     /// `uses` when the prompt ended; empty until then. Swaps are judged on the choices made since,
     /// so a long prompt's counts cannot hold the cache against what decode chooses.
     base: Vec<u32>,
+    /// Each expert's share of its heat from the prompt, as it stands: halved every
+    /// [`PROMPT_HALF_LIFE`] decode tokens, its loss added to `base`.
+    prompt_heat: Vec<u32>,
+    /// Decode tokens since the prompt ended.
+    decode_tokens: u64,
     per_layer: usize,
     /// Experts each token chooses in a layer.
     used: usize,
@@ -4960,7 +5001,7 @@ impl ExpertCache {
                 self.stats.warm_stalls += 1;
             }
             stream.wait(&done.landed).map_err(e("warm wait"))?;
-            self.mats.insert(k, (done.dst, bytes));
+            self.resident_in(k, (done.dst, bytes));
             self.changed.insert(k.0);
         }
         if std::mem::take(&mut self.warm_due) && self.q4.is_none() && self.q4h.is_none() && self.budget > 0 {
@@ -5087,7 +5128,7 @@ impl ExpertCache {
             match self.warm_take() {
                 Ok((done, _)) => {
                     let _ = done.landed.synchronize();
-                    self.mats.insert(k, (done.dst, bytes));
+                    self.resident_in(k, (done.dst, bytes));
                     self.changed.insert(k.0);
                 }
                 // Its room went with the copier's result; the budget gives back its bytes.
@@ -5139,6 +5180,10 @@ const ROOM_LEFT_FREE: u64 = 256 << 20;
 
 /// At the end of a prompt, its counts weigh against decode's as if it were at most this many tokens.
 const PROMPT_WEIGHT_TOKENS: usize = 256;
+
+/// Decode tokens over which the prompt's share of every expert's heat halves, so a resident decode
+/// never chooses becomes the one a decode-hot newcomer displaces, at the same COPY_PRICE.
+const PROMPT_HALF_LIFE: u64 = 8;
 
 impl ExpertCache {
     /// The format decode's routed kernels read this cache's experts in, from its gears.
@@ -5217,7 +5262,7 @@ impl ExpertCache {
             return Ok(false);
         }
         let Some(mats) = self.upload(stream, file, li, ex, m)? else { return Ok(false) };
-        self.mats.insert((li, ex), (mats, bytes));
+        self.resident_in((li, ex), (mats, bytes));
         self.changed.insert(li);
         self.held += bytes;
         if self.lent > 0 {
@@ -5237,7 +5282,7 @@ impl ExpertCache {
         if let Some(landed) = self.landed.remove(&k) {
             let _ = landed.synchronize();
         }
-        let (_, bytes) = self.mats.remove(&k).expect("a resident");
+        let (_, bytes) = self.resident_out(k);
         self.changed.insert(k.0);
         self.held -= bytes;
         self.on_loan.retain(|&(l, _)| l != k);
@@ -5342,7 +5387,7 @@ impl ExpertCache {
         self.stats.ran_out_at.get_or_insert(self.held);
         let floor = self.held.saturating_sub(ROOM_LEFT_FREE);
         while self.held > floor {
-            let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { break };
+            let Some(k) = self.coldest_resident() else { break };
             self.evict(k);
         }
         self.budget = self.held;
@@ -5366,7 +5411,7 @@ impl ExpertCache {
         };
         self.stats.ran_out_at.get_or_insert(self.held);
         while short > 0 {
-            let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { break };
+            let Some(k) = self.coldest_resident() else { break };
             short = short.saturating_sub(self.mats[&k].1);
             self.evict(k);
         }
@@ -5376,7 +5421,7 @@ impl ExpertCache {
 
     /// Free the coldest resident, for a copy that must reach the card; false with none held.
     fn make_room(&mut self) -> bool {
-        let Some(k) = coldest(self.mats.keys().copied(), |(l, x)| self.heat(l * self.per_layer + x)) else { return false };
+        let Some(k) = self.coldest_resident() else { return false };
         self.evict(k);
         self.budget = self.held;
         true
@@ -5423,8 +5468,40 @@ impl ExpertCache {
     /// Count a choice of expert `ex` of layer `li`. Every choice is counted, in the order tokens make
     /// them, however it is then placed.
     fn count(&mut self, li: usize, ex: usize) {
-        self.uses[li * self.per_layer + ex] += 1;
+        let i = li * self.per_layer + ex;
+        let resident = self.cold.remove(&(self.heat(i), (li, ex)));
+        self.uses[i] += 1;
+        if resident {
+            self.cold.insert((self.heat(i), (li, ex)));
+        }
         self.stats.chosen += 1;
+    }
+
+    /// Expert `k` joins the residents.
+    fn resident_in(&mut self, k: (usize, usize), entry: ([DevMat; 3], u64)) {
+        self.mats.insert(k, entry);
+        self.cold_in(k);
+    }
+
+    /// Resident `k` leaves; its matrices and bytes.
+    fn resident_out(&mut self, k: (usize, usize)) -> ([DevMat; 3], u64) {
+        self.cold_out(k);
+        self.mats.remove(&k).expect("a resident")
+    }
+
+    /// Resident `k` into the index, at its heat now.
+    fn cold_in(&mut self, k: (usize, usize)) {
+        self.cold.insert((self.heat(k.0 * self.per_layer + k.1), k));
+    }
+
+    /// Resident `k` out of the index.
+    fn cold_out(&mut self, k: (usize, usize)) {
+        self.cold.remove(&(self.heat(k.0 * self.per_layer + k.1), k));
+    }
+
+    /// The coldest resident in [`coldest`]'s order, from the index.
+    fn coldest_resident(&self) -> Option<(usize, usize)> {
+        self.cold.first().map(|&(_, k)| k)
     }
 
     /// Run a counted choice of expert `ex` of layer `li` where it now belongs: in VRAM if resident,
@@ -5455,7 +5532,7 @@ impl ExpertCache {
         }
         if !streams {
             let room = self.held + self.expert_bytes(li, ex, m) <= self.budget;
-            match self.earns(i, room, self.mats.keys().copied()) {
+            match self.earns_over(i, room, self.coldest_resident()) {
                 Earned::No => {}
                 // Decode with the warm fill on: the CPU runs it now and the copier brings it in.
                 Earned::Room if left.is_some() && warm_per_token() > 0 => {}
@@ -5489,7 +5566,12 @@ impl ExpertCache {
     /// Whether the expert at count index `newcomer`, missed and not copied into free room for its
     /// own sake, has earned a copy: chosen COPY_PRICE more times than the coldest of `residents`.
     fn earns(&self, newcomer: usize, room: bool, residents: impl Iterator<Item = (usize, usize)>) -> Earned {
-        match coldest(residents, |(l, x)| self.heat(l * self.per_layer + x)) {
+        self.earns_over(newcomer, room, coldest(residents, |(l, x)| self.heat(l * self.per_layer + x)))
+    }
+
+    /// [`Self::earns`], given the coldest resident.
+    fn earns_over(&self, newcomer: usize, room: bool, coldest: Option<(usize, usize)>) -> Earned {
+        match coldest {
             Some((l, x)) if self.displaces(newcomer, l * self.per_layer + x) => {
                 if room {
                     Earned::Room
@@ -5545,12 +5627,32 @@ impl ExpertCache {
     /// swaps are judged on keep the prompt's choices scaled to PROMPT_WEIGHT_TOKENS tokens' worth. A
     /// prompt no longer than that is left as it is.
     fn rebase(&mut self, prompt_tokens: usize) {
-        if prompt_tokens <= PROMPT_WEIGHT_TOKENS {
-            self.base.clear();
+        self.decode_tokens = 0;
+        let (w, p) = (PROMPT_WEIGHT_TOKENS as u64, prompt_tokens.max(PROMPT_WEIGHT_TOKENS) as u64);
+        self.prompt_heat = self.uses.iter().map(|&u| (u64::from(u) * w / p) as u32).collect();
+        self.base = self.uses.iter().zip(&self.prompt_heat).map(|(&u, &h)| u - h).collect();
+        self.reindex();
+    }
+
+    /// A decode token begins: every [`PROMPT_HALF_LIFE`] of them, the prompt's share of each heat halves.
+    fn decode_token(&mut self) {
+        self.decode_tokens += 1;
+        if !self.decode_tokens.is_multiple_of(PROMPT_HALF_LIFE) || self.prompt_heat.is_empty() {
             return;
         }
-        let (w, p) = (PROMPT_WEIGHT_TOKENS as u64, prompt_tokens as u64);
-        self.base = self.uses.iter().map(|&u| u - (u64::from(u) * w / p) as u32).collect();
+        for (h, b) in self.prompt_heat.iter_mut().zip(self.base.iter_mut()) {
+            let lost = *h - *h / 2;
+            *h -= lost;
+            *b += lost;
+        }
+        self.reindex();
+    }
+
+    /// Every resident's heat read again into the index, after the counts it is judged on moved.
+    fn reindex(&mut self) {
+        let pl = self.per_layer;
+        let keys: Vec<(usize, usize)> = self.cold.iter().map(|&(_, k)| k).collect();
+        self.cold = keys.into_iter().map(|(l, x)| (self.heat(l * pl + x), (l, x))).collect();
     }
 }
 
@@ -5728,6 +5830,20 @@ const STREAM_ATTN_LEVEL: u8 = 1;
 /// cache, not of the position, so decode and a verify sum in the same order at every step.
 fn stream_splits(sms: usize, cap: usize) -> usize {
     (2 * sms).min(att_runs(cap)).max(1)
+}
+
+/// attn_combine's launch for `nh` heads and `rows` rows of heads of `hd`: blocks of 256 threads,
+/// each taking 32 of a head's dimensions, so a decode step at the 30B's shape is 128 blocks rather
+/// than 32. A head whose hd is not a multiple of 32 is one block of hd threads.
+fn combine_cfg(nh: usize, rows: usize, hd: usize) -> LaunchConfig {
+    let (z, threads) = if hd.is_multiple_of(32) { (hd / 32, 256) } else { (1, hd) };
+    LaunchConfig { grid_dim: (nh as u32, rows as u32, z as u32), block_dim: (threads as u32, 1, 1), shared_mem_bytes: 0 }
+}
+
+/// Whether heads of `hd`, `nh` query heads over `nkv` KV heads, take attn_partial_h (attn_partial_h128:
+/// heads of 128, at most 8 query heads a KV head) rather than attn_partial_ht.
+fn partial_h_fits(hd: usize, nh: usize, nkv: usize) -> bool {
+    hd == 128 && nkv > 0 && nh / nkv <= 8
 }
 
 /// Rows of a chunk attended at once by `attn_rows`: a slice's runs share one part buffer, which
@@ -7048,6 +7164,12 @@ impl Gpu {
 
     /// `begin`, the KV cache f16 when `kv16`: half the bytes a token of context reads, and output
     /// that may differ from the f32 cache's.
+    /// The f16 cache's decode-attention kernel for this model's heads: attn_partial_h where it fits
+    /// (partial_h_fits), else attn_partial_ht. Both are launched in blocks of 256.
+    fn partial_h(&self) -> &CudaFunction {
+        if partial_h_fits(self.cfg.head_dim, self.cfg.n_head, self.cfg.n_kv) { &self.f.attn_partial_h } else { &self.f.attn_partial_ht }
+    }
+
     pub fn begin_kv(&self, cap: usize, kv16: bool) -> Result<(), String> {
         let c = &self.cfg;
         let kvd = c.n_kv * c.head_dim;
@@ -7934,7 +8056,7 @@ impl Gpu {
         let rows = b as u32;
         let f = &self.f;
         let (store_f, flash_f, rows_f, partial_f) = if st.kv16 {
-            (&f.qk_rope_store_h, &f.attn_flash_h, &f.attn_rows_h, &f.attn_partial_h)
+            (&f.qk_rope_store_h, &f.attn_flash_h, &f.attn_rows_h, self.partial_h())
         } else {
             (&f.qk_rope_store, &f.attn_flash, &f.attn_rows, &f.attn_partial)
         };
@@ -8343,7 +8465,7 @@ impl Gpu {
                     unsafe { l2.launch(cfg) }.map_err(e("attn_partial"))?;
                 }
                 let zb = s0 as i32;
-                let cfg = LaunchConfig { grid_dim: (nh as u32, sb as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+                let cfg = combine_cfg(nh as usize, sb, hd as usize);
                 let mut l2 = self.stream.launch_builder(&self.f.attn_combine);
                 l2.arg(&mut att).arg(&part).arg(&hd).arg(&runs).arg(p).arg(&zb);
                 // SAFETY: part holds the slice's sb*nh*runs runs, each position's written above; att
@@ -9228,6 +9350,7 @@ impl Gpu {
                 let mut cache = self.cache.lock().unwrap();
                 cache.left = st.cap - pos;
                 if cache.prompt_rows.is_none() && cache.at_decode.is_some() {
+                    cache.decode_token();
                     cache.warm_land(&self.stream)?;
                     clock = decode_clock();
                 }
@@ -9346,7 +9469,7 @@ impl Gpu {
         let c = &self.cfg;
         let (d, dff, hd, nh, nkv) = (c.d_model as i32, c.d_ff as i32, c.head_dim as i32, c.n_head as i32, c.n_kv as i32);
         let runs = att_runs(st.cap) as i32;
-        let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, &self.f.attn_partial_h) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
+        let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, self.partial_h()) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
         let stream = self.stream_parts(st).map(|p| p as i32);
         let tcap = st.cap.div_ceil(crate::kv_pack::TILE_ROWS);
         let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, slots, slot_w, route_ids, tables, part, kc, vc, pos: p, next, am_v, am_i, planar, slot_views, packed_dev, kept, .. } = st;
@@ -9446,7 +9569,7 @@ impl Gpu {
                 // With slots (heads of 128, 256 threads): every tile below *packed_dev has its slot
                 // mapped and written, and the f16 of any other tile is mapped (pack_cache).
                 unsafe { b.launch(cfg) }.map_err(e("attn_partial"))?;
-                let cfg = LaunchConfig { grid_dim: (nh as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+                let cfg = combine_cfg(nh as usize, 1, hd as usize);
                 let mut b = self.stream.launch_builder(&self.f.attn_combine);
                 b.arg(&mut *att).arg(&*part).arg(&hd).arg(&runs).arg(&*p).arg(&0i32);
                 // SAFETY: part holds nh*runs runs, those up to the position written above; att holds nh*hd floats.
@@ -12786,6 +12909,43 @@ extern "C" __global__ void attn_combine_main(float* out, const float* part, int 
     }
     out[h * hd + d] = num / den;
 }
+// main 9376774's attn_combine, for combine_bench's before: a block a head, a thread a dimension,
+// each run's c staged in shared a tile at a time, the runs' V read straight from part.
+#define ATT_COMBINE_TILE 1024
+extern "C" __global__ void attn_combine_tile(float* out, const float* part, int hd, int S, const int* posp, int zb) {
+    int h = blockIdx.x, d = threadIdx.x, nh = gridDim.x;
+    part += (size_t)blockIdx.y * nh * S * (hd + 2);
+    out += (size_t)(zb + blockIdx.y) * nh * hd;
+    const float* p = part + (size_t)h * S * (hd + 2);
+    int n = *posp + zb + blockIdx.y + 1, R = att_run(n);
+    int used = (n + R - 1) / R;
+    __shared__ float red[256];
+    __shared__ float cs[ATT_COMBINE_TILE];
+    float M = -3.0e38f;
+    for (int s = d; s < used; s += blockDim.x) M = fmaxf(M, p[s * (hd + 2)]);
+    red[d] = M;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (d < o && d + o < blockDim.x) red[d] = fmaxf(red[d], red[d + o]);
+        __syncthreads();
+    }
+    M = red[0];
+    float num = 0.0f, den = 0.0f;
+    for (int s0 = 0; s0 < used; s0 += ATT_COMBINE_TILE) {
+        int T = min(used - s0, ATT_COMBINE_TILE);
+        __syncthreads();
+        for (int i = d; i < T; i += blockDim.x) cs[i] = LX_EXP(p[(s0 + i) * (hd + 2)] - M);
+        __syncthreads();
+#pragma unroll 8
+        for (int i = 0; i < T; i++) {
+            const float* ps = p + (s0 + i) * (hd + 2);
+            float c = cs[i];
+            num += c * ps[2 + d];
+            den += c * ps[1];
+        }
+    }
+    out[h * hd + d] = num / den;
+}
 "#;
 
     /// One decode step's inputs on the card, as Gpu::decode holds them: q, the caches (f16 when
@@ -12829,14 +12989,26 @@ extern "C" __global__ void attn_combine_main(float* out, const float* part, int 
         unsafe { b.launch(cfg) }.unwrap();
     }
 
-    /// One launch of a combine kernel over `part`, as Gpu::decode launches attn_combine, into `att`.
+    /// One launch of attn_combine over `part`, as Gpu::decode launches it (combine_cfg), into `att`.
     fn decode_combine(stream: &std::sync::Arc<cudarc::driver::CudaStream>, f: &cudarc::driver::CudaFunction, d: &DecodeIn,
                       part: &cudarc::driver::CudaSlice<f32>, att: &cudarc::driver::CudaSlice<f32>) {
-        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        combine_launch(stream, f, d, part, att, super::combine_cfg(32, 1, 128));
+    }
+
+    /// One launch of a combine kernel of main's shape (attn_combine_main, attn_combine_tile): a
+    /// block a head, a thread a dimension.
+    fn decode_combine_main(stream: &std::sync::Arc<cudarc::driver::CudaStream>, f: &cudarc::driver::CudaFunction, d: &DecodeIn,
+                           part: &cudarc::driver::CudaSlice<f32>, att: &cudarc::driver::CudaSlice<f32>) {
+        let cfg = cudarc::driver::LaunchConfig { grid_dim: (32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        combine_launch(stream, f, d, part, att, cfg);
+    }
+
+    fn combine_launch(stream: &std::sync::Arc<cudarc::driver::CudaStream>, f: &cudarc::driver::CudaFunction, d: &DecodeIn,
+                      part: &cudarc::driver::CudaSlice<f32>, att: &cudarc::driver::CudaSlice<f32>, cfg: cudarc::driver::LaunchConfig) {
+        use cudarc::driver::PushKernelArg;
         let (hd, runs) = (128i32, super::att_runs(d.n) as i32);
         let mut b = stream.launch_builder(f);
         b.arg(att).arg(part).arg(&hd).arg(&runs).arg(&d.pos).arg(&0i32);
-        let cfg = LaunchConfig { grid_dim: (32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: part holds 32*runs runs of hd + 2, those up to the position written; att 32*hd floats.
         unsafe { b.launch(cfg) }.unwrap();
     }
@@ -12870,6 +13042,22 @@ extern "C" __global__ void attn_combine_main(float* out, const float* part, int 
         }
     }
 
+    /// O-40: decode attention over an f16 cache at the 30B's shape fits at least 3 blocks of 256 an
+    /// SM, so more of a run's loads are in flight. Its static shared memory held it to 2 (45,184 B:
+    /// K and V each a buffer, and attn_partial_t's arrays beside them in the same kernel).
+    #[test]
+    fn decode_attention_fits_three_blocks_an_sm() {
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap();
+        let k = m.load_function("attn_partial_h").unwrap();
+        let blocks = k.occupancy_max_active_blocks_per_multiprocessor(256, 0, None).unwrap();
+        println!("attn_partial_h: {} registers, {} B spilled, {} B static shared, {blocks} blocks of 256 an SM",
+                 k.num_regs().unwrap(), k.local_size_bytes().unwrap(), k.shared_size_bytes().unwrap());
+        assert!(super::partial_h_fits(128, 32, 4), "the 30B's heads take attn_partial_h");
+        assert!(blocks >= 3, "attn_partial_h fits {blocks} blocks of 256 an SM, under 3");
+    }
+
     /// Decode attention keeps main's bits: attn_partial against main's copy, partial for partial,
     /// and attn_combine against main's copy over the same (main's) partials, at short runs (ATT_SHORT
     /// and either side of it), 16k, 65.5k and 121.7k positions, f16 and f32 caches, STRICT and warp
@@ -12899,7 +13087,7 @@ extern "C" __global__ void attn_combine_main(float* out, const float* part, int 
                 decode_partial(&stream, &pf_main, &d, &pm);
                 decode_partial(&stream, &pf, &d, &pn);
                 let (am, an) = (stream.alloc_zeros::<f32>(32 * 128).unwrap(), stream.alloc_zeros::<f32>(32 * 128).unwrap());
-                decode_combine(&stream, &comb_main, &d, &pm, &am);
+                decode_combine_main(&stream, &comb_main, &d, &pm, &am);
                 decode_combine(&stream, &comb, &d, &pm, &an);
                 let (pm, pn) = (stream.clone_dtoh(&pm).unwrap(), stream.clone_dtoh(&pn).unwrap());
                 same_bits(&format!("{what} partials"), &pn, &pm);
@@ -12918,6 +13106,50 @@ extern "C" __global__ void attn_combine_main(float* out, const float* part, int 
             }
         }
         assert_eq!(checked, 16, "cases checked");
+    }
+
+    /// How long one token's combine takes on one layer of the 30B (32 heads, hd 128) at 65.5k and
+    /// 121.7k cached positions, over the same partials: main 17da01a's (attn_combine_main), main
+    /// 9376774's (attn_combine_tile) and attn_combine at combine_cfg, in turn twice; with its output
+    /// held to the tile's bits.  just remote quiet gpu-test combine_bench
+    #[test]
+    #[ignore]
+    fn combine_bench() {
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let module = ctx.load_module(cudarc::nvrtc::compile_ptx(format!("{}\n{ATTN_DECODE_MAIN}", super::KERNELS)).unwrap()).unwrap();
+        let f = |s: &str| module.load_function(s).unwrap();
+        let (pm, seq, tile, comb) = (f("attn_partial_main_h"), f("attn_combine_main"), f("attn_combine_tile"), f("attn_combine"));
+        let stream = ctx.new_stream().unwrap();
+        let time = |reps: usize, f: &dyn Fn()| -> f64 {
+            f();
+            stream.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t.elapsed().as_secs_f64() / reps as f64
+        };
+        for n in [65_502usize, 121_716] {
+            let (q, kc, vc) = flash_inputs(7, 32, 4, n - 1, 1);
+            let d = decode_in(&stream, &q, &kc, &vc, n, true);
+            let runs = super::att_runs(n);
+            let part = stream.alloc_zeros::<f32>(32 * runs * 130).unwrap();
+            decode_partial(&stream, &pm, &d, &part);
+            let (at, an) = (stream.alloc_zeros::<f32>(32 * 128).unwrap(), stream.alloc_zeros::<f32>(32 * 128).unwrap());
+            decode_combine_main(&stream, &tile, &d, &part, &at);
+            decode_combine(&stream, &comb, &d, &part, &an);
+            same_bits(&format!("combine_bench n {n}"), &stream.clone_dtoh(&an).unwrap(), &stream.clone_dtoh(&at).unwrap());
+            let bytes = (32 * runs * 130 * 4) as f64;
+            for round in 0..2 {
+                let ts = time(50, &|| decode_combine_main(&stream, &seq, &d, &part, &at));
+                let tt = time(50, &|| decode_combine_main(&stream, &tile, &d, &part, &at));
+                let tn = time(50, &|| decode_combine(&stream, &comb, &d, &part, &an));
+                println!("combine_bench n {n} round {round}: {runs} runs, part {:.1} MB · 17da01a {:.1} µs · 9376774 {:.1} µs ({:.0} GB/s) · this {:.1} µs ({:.0} GB/s, {:.2}x) · 48 layers {:.2} ms against {:.2} ms",
+                         bytes / 1e6, ts * 1e6, tt * 1e6, bytes / tt / 1e9, tn * 1e6, bytes / tn / 1e9, tt / tn, tn * 48e3, tt * 48e3);
+            }
+        }
     }
 
     /// How long one token's decode attention takes on one layer of the 30B (32 heads, 4 KV heads,
@@ -12980,9 +13212,10 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
                      4 * runs, (32 * runs * 130 * 4) as f64 / 1e6, tr * 1e3, bytes / tr / 1e9);
             // main, this, main, this: a slot that is slower whichever kernel fills it is the bench's.
             for (who, p, c) in [("main", &pm, &cm), ("this", &pn, &cn), ("main", &pm, &cm), ("this", &pn, &cn)] {
+                let dc = if who == "main" { decode_combine_main } else { decode_combine };
                 let tp = time(20, &|| decode_partial(&stream, p, &d, &part));
-                let tc = time(20, &|| decode_combine(&stream, c, &d, &part, &att));
-                let both = time(20, &|| { decode_partial(&stream, p, &d, &part); decode_combine(&stream, c, &d, &part, &att); });
+                let tc = time(20, &|| dc(&stream, c, &d, &part, &att));
+                let both = time(20, &|| { decode_partial(&stream, p, &d, &part); dc(&stream, c, &d, &part, &att); });
                 println!("decode_attn_bench n {n} {who}: partial {:.3} ms ({:.0} GB/s) · combine {:.3} ms · both {:.3} ms · 48 layers {:.1} ms",
                          tp * 1e3, bytes / tp / 1e9, tc * 1e3, both * 1e3, both * 48e3);
             }
@@ -13090,7 +13323,7 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
                 let mut l = stream.launch_builder(&combine);
                 l.arg(&att).arg(&part).arg(&hdi).arg(&runsi).arg(&pos).arg(&0i32);
                 // SAFETY: part holds k*nh*runs runs, each up to its row's position written; att k*nh*hd.
-                unsafe { l.launch(LaunchConfig { grid_dim: (nh as u32, k as u32, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                unsafe { l.launch(super::combine_cfg(nh, k, hd)) }.unwrap();
             };
             let t = time(10, &go);
             println!("verify_attn_bench n {n} k {k}: {:.3} ms = {:.2}x the decode step, {:.3} ms a row; {groups} groups, the cache read {groups} times",
@@ -13137,7 +13370,7 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
                 let part = stream.alloc_zeros::<f32>(32 * runs * 130).unwrap();
                 let (want, got) = (stream.alloc_zeros::<f32>(32 * 128).unwrap(), stream.alloc_zeros::<f32>(32 * 128).unwrap());
                 decode_partial(&stream, &pm, &d, &part);
-                decode_combine(&stream, &cm, &d, &part, &want);
+                decode_combine_main(&stream, &cm, &d, &part, &want);
                 decode_stream(&stream, &sf, &sc, &d, &part, &got, p);
                 let (want, got) = (stream.clone_dtoh(&want).unwrap(), stream.clone_dtoh(&got).unwrap());
                 let big = want.iter().fold(0f32, |a, x| a.max(x.abs()));
@@ -13187,7 +13420,7 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
             let p = stream_splits(sms, n);
             let part = stream.alloc_zeros::<f32>(32 * runs * 130).unwrap();
             let att = stream.alloc_zeros::<f32>(32 * 128).unwrap();
-            let main = || { decode_partial(&stream, &pm, &d, &part); decode_combine(&stream, &cm, &d, &part, &att); };
+            let main = || { decode_partial(&stream, &pm, &d, &part); decode_combine_main(&stream, &cm, &d, &part, &att); };
             let warp = || decode_stream(&stream, &sf, &sc, &d, &part, &att, p);
             let (_, _) = (time(20, &main), time(20, &warp));
             let (m1, w1, m2, w2) = (time(20, &main), time(20, &warp), time(20, &main), time(20, &warp));
@@ -13498,6 +13731,60 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         c.uses[1] += 1;
         assert!(c.displaces(1, 0), "the long prompt's counts still hold the cache: {:?}", c.uses);
         assert_eq!(c.uses, vec![1600, 100 + COPY_PRICE, 0, 0], "the lifetime counts changed");
+    }
+
+    #[test]
+    fn the_index_names_the_coldest_resident_the_scan_would_through_choices_arrivals_evictions_and_a_prompt_end() {
+        // A small generator, so the walk is the same every run.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (layers, pl) = (6, 16);
+        let mut c = ExpertCache { uses: vec![0; layers * pl], per_layer: pl, ..Default::default() };
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        for step in 0..4000 {
+            let k = (next(layers), next(pl));
+            match next(10) {
+                0..=5 => c.count(k.0, k.1),
+                6 | 7 if !held.contains(&k) => {
+                    c.cold_in(k);
+                    held.push(k);
+                }
+                8 if !held.is_empty() => {
+                    let out = held.swap_remove(next(held.len()));
+                    c.cold_out(out);
+                }
+                9 if step % 500 == 9 => c.rebase(PROMPT_WEIGHT_TOKENS * 4),
+                _ => c.count(k.0, k.1),
+            }
+            let scan = super::coldest(held.iter().copied(), |(l, x)| c.heat(l * pl + x));
+            assert_eq!(c.coldest_resident(), scan, "step {step}: the index and the scan disagree on the coldest of {} residents", held.len());
+        }
+        assert!(held.len() > 10, "the walk never held enough residents to tell them apart");
+    }
+
+    #[test]
+    fn a_resident_decode_never_chooses_loses_its_place_to_a_decode_hot_newcomer_within_twenty_tokens() {
+        // The prompt chose expert 0 often: a quarter of its 80 choices survive the prompt's weighting,
+        // heat 20. Decode never chooses it, and chooses expert 1 once a token.
+        let mut c = ExpertCache { uses: vec![80, 0, 0, 0], per_layer: 4, ..Default::default() };
+        c.rebase(PROMPT_WEIGHT_TOKENS * 4);
+        assert_eq!(c.heat(0), 20, "the prompt's weighting moved");
+        let mut displaced = None;
+        for t in 1..=64 {
+            c.decode_token();
+            c.count(0, 1);
+            if displaced.is_none() && c.displaces(1, 0) {
+                displaced = Some(t);
+            }
+        }
+        let t = displaced.expect("the decode-hot newcomer never displaced the resident decode never chose");
+        assert!(t <= 20, "the newcomer needed {t} tokens to displace a resident decode never chose");
+        assert_eq!(c.uses, vec![80, 64, 0, 0], "aging changed the lifetime counts");
     }
 
     #[test]

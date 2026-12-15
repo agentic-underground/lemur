@@ -513,6 +513,41 @@ the performance cores cost lemur 2.7% at its default 10 threads and 1.1% at 8, a
 tokens per second quiet, with identical texts. The rest of the 13% is not yet explained. This is
 lemur's to fix.
 
+## STRICT with lemur's own fit, re-timed — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `e98d97b`, 2026-12-15
+
+The method of the `a81a283` table below, unchanged: `--vram 48` and no `--vram-experts`,
+`--experts-file none`, greedy, 256 tokens with the end of text ignored, one hold, each run in a quiet
+window (other cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows
+are one run each. Every text is byte for byte the text of the `a81a283` table for its row, the same in
+every run.
+
+| row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
+|---|---|---|---|---|---|---|
+| 240 | 240 | 21 GiB · 21,501 MiB | **89.76** | 88.43 · 89.76 · 90.43 | **2.038 s** | 2.004 · 2.050 · 2.038 |
+| 1,064 | 1,008 | 21 GiB · 21,501 MiB | **83.57** | 82.13 · 83.76 · 83.57 | **2.442 s** | 2.417 · 2.442 · 2.473 |
+| 65k | 65,498 | 15 GiB · 15,357 MiB | 26.02 | one run | 91.116 s | one run |
+| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 15.26 | one run | 242.872 s | one run |
+
+Decode is faster on every row: 240 from 86.57, 1,064 from 81.45, 65k from 23.96 and 121,700 from 14.05
+tok/s. The rows moved with everything that landed on main since `a81a283`, which includes decode
+attention's combine reading its runs a tile at a time, decode attention fitting more blocks on each
+multiprocessor, and the coldest resident expert coming from an ordered index. First tokens are within
+2% of the `a81a283` table either way. At 240 and 1,064 tokens decode's warm fill copied 1,085 and
+1,011 experts (5,187 and 4,833 MiB) after the first token, 0 and 4 of them late; at 65k and 121,700 it
+copied none.
+
+Against llama.cpp's server, whose figures are unchanged and not re-raced:
+
+- **Decode after 240 and 1,008 tokens:** lemur 3.01× and 2.82× llama.cpp's 29.8 and 29.6 tok/s.
+- **First token from a ready model:** at 240 tokens lemur is still behind, 2.038 s against 1.55 s
+  (1.31×); at 1,008 it is ahead, 2.442 s against 2.96 s (1.21×).
+- **65k document:** lemur's 16 tokens are done at about 91.7 s (first token plus 15 at its decode
+  rate), against llama.cpp's 130.8 s, 1.43×; it decodes 26.02 tok/s against the 22.2 recorded for
+  llama.cpp there.
+- **121,700-token document:** lemur's 16 tokens are done first, at about 243.9 s against 271.2 s
+  (1.11×), because its first token comes sooner; llama.cpp still decodes 1.28× faster, 19.5 against
+  15.26 tok/s. 33,991 of lemur's 97,920 decode expert choices ran on the CPU.
+
 ## STRICT with lemur's own fit, re-timed — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `a81a283`, 2026-12-15
 
 The method of the `9a927c7` table below, unchanged: `--vram 48` and no `--vram-experts`,
