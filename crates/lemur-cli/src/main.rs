@@ -935,7 +935,7 @@ fn prepare(args: &mut RunArgs, answer: impl FnOnce(&lemur::Model) -> Option<usiz
 fn room_for_experts(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> tune::Placement {
     let Some((device, free_mib)) = tune::card_free_mib() else { return place };
     let prompt = prompt_ids(m, a).len();
-    let positions = a.ctx.unwrap_or(prompt + a.max_tokens);
+    let positions = reachable(m, a);
     let gib = tune::expert_room_gib(free_mib, &demand(m, prompt, positions, a.kv_f32), place.vram, positions);
     if gib == 0 {
         return place;
@@ -979,12 +979,19 @@ fn chosen_placement(a: &RunArgs) -> Result<Option<(tune::Placement, Option<PathB
     file.map(|p| Ok((tune::read_winner(&p)?, Some(p)))).transpose()
 }
 
+/// The positions a run can reach: `--ctx`, or its prompt and `--max-tokens`. What the fit sizes
+/// the KV for, what YaRN reaches, and what the expert budget borrows against.
+fn reachable(m: &lemur::Model, a: &RunArgs) -> usize {
+    a.ctx.unwrap_or_else(|| prompt_ids(m, a).len() + a.max_tokens)
+}
+
 /// What fits the run's card now ([`tune::fit_to_card`]): its layers, head and experts beside the KV
-/// cache its prompt and `--max-tokens` grow; None without a card or a model to measure.
+/// cache of the context it can reach, `--ctx` or its prompt and `--max-tokens`; None without a card
+/// or a model to measure.
 fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
     let (device, free_mib) = tune::card_free_mib()?;
     let prompt = prompt_ids(m, a).len();
-    let positions = prompt + a.max_tokens;
+    let positions = reachable(m, a);
     let c = &m.net.cfg;
     let p = tune::fit_to_card(free_mib, &demand(m, prompt, positions, a.kv_f32), positions);
     eprintln!(
@@ -1490,7 +1497,7 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
     }
     // Past the native context, YaRN: on before placement, so the card computes the same rope.
-    model.reach(a.ctx.unwrap_or_else(|| prompt_ids(&model, a).len() + a.max_tokens));
+    model.reach(reachable(&model, a));
     // From level 4 a MoE token runs fewer experts (G09): before placement, which sizes the card's
     // buffers by the count.
     if let Some(WarpSpeed(level)) = a.warp_speed {
@@ -1634,6 +1641,10 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         eprintln!("lemur: {e}");
         return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
     }
+    // A budget lemur fitted beside the reachable context, not one named or a placement file's,
+    // borrows the KV of that context the run has not written yet: the positions the fit read.
+    let fitted = a.vram_experts.is_none() && matches!(chosen_placement(a), Ok(None) | Ok(Some((_, None))));
+    model.lend_kv_room(fitted.then(|| reachable(&model, a)));
     // From level 5 the card's experts run in 4 bits from the .warp sidecar (G05), built here once if
     // it is missing; a sidecar that cannot serve them leaves the experts as they were, and says why.
     if let Some(WarpSpeed(level)) = a.warp_speed {
@@ -1689,8 +1700,9 @@ fn experts_line(s: &lemur::gpu::ExpertStats) -> String {
     } else {
         ("", format!("{} ({} MiB)", s.held, s.held_bytes >> 20))
     };
+    let kv = if s.kv_maps > 0 { format!("; the KV grew {} times, {} evicted to make its room", s.kv_maps, s.kv_evicted) } else { String::new() };
     format!(
-        "lemur: experts — chosen {}, in VRAM {}, copied in {}, copied for one chunk {}, on the CPU {}{cpu}; uploaded {} ({} MiB), evicted {}, holding {held}",
+        "lemur: experts — chosen {}, in VRAM {}, copied in {}, copied for one chunk {}, on the CPU {}{cpu}; uploaded {} ({} MiB), evicted {}, holding {held}{kv}",
         s.chosen,
         s.in_vram,
         s.copied_in,

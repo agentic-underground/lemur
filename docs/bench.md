@@ -1284,6 +1284,22 @@ the gain is under 0.6 s and turns into a loss past about 10,000 tokens, which is
 stops. Level 1's sense rail, run with this gear at its earlier, lower cap on both cards, matched
 published level 1.
 
+## A large context lends its unwritten cache to experts — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `780a880` against `e84959a`, 2026-12-15
+
+The attention cache `--ctx` sets aside is lent to the fitted experts until the reply writes into it, and
+handed back as the reply grows. The board's 1,008-token prompt with a chat-shaped context: `--vram 48
+--ctx 33792`, `--experts-file none`, greedy, 400 tokens with the end of text ignored, the two builds
+alternated in one hold. Two runs each: the first round of both builds stopped before decoding, cleanly,
+with 0.7 GiB free on the card at that moment, and is not counted.
+
+| build | decode tok/s | runs | expert choices on the CPU (of 153,216) | experts copied by the background copier | text |
+|---|---|---|---|---|---|
+| `e84959a` | 84.9 | 85.1 · 84.7 | 7,997 | 643 (3,074 MiB) | `9d18e4263fbe` |
+| `780a880` | **99.4** | 99.6 · 99.3 | 3,630 | 1,082 (5,173 MiB) | `9d18e4263fbe` |
+
+Decode is 1.17× faster with the text byte for byte the same in all four runs. The board's rows do not set
+`--ctx` and are not changed by this.
+
 ## Decode copies experts to the card while it has room — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `a81a283` against `3329996`, 2026-12-15
 
 From `a81a283`, decode copies experts onto the card on a thread of its own while the card has room

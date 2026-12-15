@@ -595,6 +595,16 @@ impl Model {
         self.pin_experts = on;
     }
 
+    /// O-41: the expert budget was fitted beside the KV of `fitted` positions (`--ctx`, or the prompt
+    /// and `--max-tokens`), so the card's f16 KV is mapped as it is written, and while decode runs
+    /// what of those positions' KV it has not mapped is lent to the experts, given back coldest
+    /// first as it maps. None lends nothing; nothing without a card.
+    pub fn lend_kv_room(&self, fitted: Option<usize>) {
+        if let Some(g) = &self.gpu {
+            g.lend_kv_room(fitted);
+        }
+    }
+
     /// TEAL's count so far (G24, warp level 7): decode's matrix input entries zeroed, and seen. None
     /// where the packing holds no TEAL.
     pub fn teal_stats(&self) -> Option<(u64, u64)> {

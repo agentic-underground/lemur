@@ -4428,6 +4428,16 @@ struct ExpertCache {
     /// admitted while it was lent, oldest first, with their bytes.
     lent: u64,
     on_loan: Vec<((usize, usize), u64)>,
+    /// O-41: with `kv_lends`, the bytes of the reachable context's f16 KV not mapped yet, lent to a
+    /// budget that was fitted beside all of it; each segment decode maps takes its share back.
+    kv_unmapped: u64,
+    kv_lends: bool,
+    /// The loan is open between a prompt's end and the next prompt: a prompt reads under the budget
+    /// fitted, so its chunks' scratch finds the room it was fitted beside.
+    kv_open: bool,
+    /// The KV bytes of the context the budget was fitted beside: what is lent is this less what the
+    /// cache has mapped, so a context the run can never reach (`--ctx` past `--max-tokens`) is lent too.
+    kv_fit: u64,
     mats: HashMap<(usize, usize), ([DevMat; 3], u64)>,
     /// This run's choices of each expert; what earlier runs chose is `carried`.
     uses: Vec<u32>,
@@ -4670,6 +4680,10 @@ pub struct ExpertStats {
     pub warm_bytes: u64,
     /// Warm copies not yet landed when their token came, so the decode thread waited for them.
     pub warm_stalls: u64,
+    /// O-41: times the f16 KV mapped more of its reachable context, and the experts that went to
+    /// make its room (a part of `evicted`).
+    pub kv_maps: u64,
+    pub kv_evicted: u64,
     /// Where the warm fill stopped: the experts' bytes held then, and why — [`WARM_BUDGET_FULL`],
     /// [`WARM_CARD_FULL`] or [`WARM_ALL_HELD`]. None while it runs, or when there was none.
     pub warm_end: Option<(u64, u8)>,
@@ -4821,9 +4835,23 @@ impl ExpertCache {
     fn limit(&mut self) {
         // A loan (BS-14) adds to a budget, and gives none to a run that keeps no experts on the card.
         let base = expert_limit(self.asked, self.q4_total);
-        let lent = if base == 0 { 0 } else { base.saturating_add(self.lent) };
+        let kv = self.kv_loan();
+        let lent = if base == 0 { 0 } else { base.saturating_add(self.lent).saturating_add(kv) };
         self.budget = if self.q4_total > 0 { lent.min(self.q4_total) } else { lent };
         self.stats.asked_bytes = self.budget;
+    }
+
+    /// O-41: the bytes of the budget that are the KV's loan, open while decode runs.
+    fn kv_loan(&self) -> u64 {
+        if self.kv_lends && self.kv_open { self.kv_unmapped } else { 0 }
+    }
+
+    /// O-41: whether a decode miss of `bytes` fits only in the KV's loan, not the budget fitted. That
+    /// room goes to the warm fill's copier, off the decode thread; room in the fitted budget is
+    /// copied in now, as without a loan.
+    fn only_the_loan_fits(&self, bytes: u64) -> bool {
+        let loan = self.kv_loan();
+        loan > 0 && warm_per_token() > 0 && self.held + bytes > self.budget.saturating_sub(loan)
     }
 
     /// WB05: bytes of 4-bit experts the run asked for that the card does not hold; None without the
@@ -4836,6 +4864,25 @@ impl ExpertCache {
     fn lend(&mut self, bytes: u64) {
         self.lent = bytes;
         self.limit();
+    }
+
+    /// O-41: `unmapped` bytes of the reachable context's KV are not mapped yet, and are lent to the
+    /// budget; the coldest residents go until what is held fits it. A budget running out of room
+    /// cut is never raised by the loan. The experts freed.
+    fn kv_give_back(&mut self, unmapped: u64) -> usize {
+        let before = self.budget;
+        self.kv_unmapped = unmapped;
+        self.limit();
+        if self.stats.ran_out_at.is_some() {
+            self.budget = self.budget.min(before);
+        }
+        let heat = |(l, x): (usize, usize)| self.heat(l * self.per_layer + x);
+        let out = give_back(self.mats.iter().map(|(&k, &(_, b))| (k, b)), heat, self.held, self.budget);
+        for &k in &out {
+            self.evict(k);
+        }
+        self.stats.kv_evicted += out.len() as u64;
+        out.len()
     }
 
     /// BS-14: the experts to evict, newest on loan first, before the loan is taken back.
@@ -5067,6 +5114,22 @@ enum Earned {
 
 fn coldest(residents: impl Iterator<Item = (usize, usize)>, heat: impl Fn((usize, usize)) -> u32) -> Option<(usize, usize)> {
     residents.min_by_key(|&k| (heat(k), k))
+}
+
+/// The residents to free, coldest first in [`coldest`]'s order, until what is `held` fits `budget`.
+fn give_back(residents: impl Iterator<Item = ((usize, usize), u64)>, heat: impl Fn((usize, usize)) -> u32, held: u64, budget: u64) -> Vec<(usize, usize)> {
+    let mut order: Vec<((usize, usize), u64)> = residents.collect();
+    order.sort_by_key(|&(k, _)| (heat(k), k));
+    let mut held = held;
+    order
+        .into_iter()
+        .take_while(|&(_, bytes)| {
+            let over = held > budget;
+            held = held.saturating_sub(bytes);
+            over
+        })
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// What the expert cache frees when the card runs out of room, for the buffers a prompt chunk
@@ -5386,7 +5449,8 @@ impl ExpertCache {
         // keeps it: the copy always pays, and nothing is evicted for it. Short of room, its experts
         // earn their places as Q8_0's do.
         let streams = self.streams_all();
-        if self.budget > 0 && (streams || self.fill_pays(left)) && self.copy_in(stream, file, li, ex, m)? {
+        let fills = self.fill_pays(left) && !(left.is_some() && self.only_the_loan_fits(self.expert_bytes(li, ex, m)));
+        if self.budget > 0 && (streams || fills) && self.copy_in(stream, file, li, ex, m)? {
             return Ok(());
         }
         if !streams {
@@ -5592,6 +5656,9 @@ struct State {
     /// BS-14 (`kv_pack`): each layer's K then V range, whose views are `kc` and `vc`; empty when
     /// the cache is plain allocations.
     regions: Vec<crate::kv_region::KvRegion>,
+    /// O-41: `regions` are reserved for the whole reachable context and mapped a segment at a time
+    /// as positions are written ([`Gpu::kv_grow`]), the rest lent to the expert budget.
+    lazy: bool,
     /// BS-14: the furthest position a prompt has written (`prompt_close`).
     written: usize,
     /// BS-14: each layer's K then V slots (kv_pack::SLOT_BYTES a tile and KV head), mapped as
@@ -6746,9 +6813,39 @@ impl Gpu {
     /// A prompt of `prompt_tokens` tokens is about to be read in chunks: its length bounds the share
     /// of it an expert the CPU runs may be chosen by ([`CPU_EXPERT_SHARE`]).
     pub fn prompt_begins(&self, prompt_tokens: usize) {
+        let unlent = self.kv_unlent();
         let mut c = self.cache.lock().unwrap();
         c.warm_stop();
         c.prompt_rows = Some(prompt_tokens);
+        // O-41: a prompt reads under the budget fitted; decode's loan goes back, coldest first.
+        if let Some(u) = unlent {
+            c.kv_open = false;
+            if c.kv_give_back(u) > 0 {
+                let _ = self.stream.synchronize();
+            }
+        }
+    }
+
+    /// O-41: the expert budget was fitted beside the f16 KV of `fitted` positions, so the KV is
+    /// mapped as it is written, and while decode runs, what of those positions' KV it has not mapped
+    /// is lent to the experts. None lends nothing. Before `begin`.
+    pub fn lend_kv_room(&self, fitted: Option<usize>) {
+        let per_position = 2 * self.layers.len() * self.cfg.n_kv * self.cfg.head_dim * 2;
+        let mut c = self.cache.lock().unwrap();
+        c.kv_lends = fitted.is_some();
+        c.kv_fit = fitted.map_or(0, |n| (n * per_position) as u64);
+        c.kv_unmapped = 0;
+        c.kv_open = false;
+        c.limit();
+    }
+
+    /// O-41: the KV bytes of the fitted context a lazily mapped cache has not mapped; None when the
+    /// cache is not lazily mapped.
+    fn kv_unlent(&self) -> Option<u64> {
+        let guard = self.state.lock().unwrap();
+        let st = guard.as_ref().filter(|st| st.lazy)?;
+        let mapped: usize = st.regions.iter().map(|r| r.mapped_bytes()).sum();
+        Some(self.cache.lock().unwrap().kv_fit.saturating_sub(mapped as u64))
     }
 
     /// The warm fill's copier stops, its copies in flight landed: before the model's mapping goes,
@@ -6775,6 +6872,12 @@ impl Gpu {
         c.at_decode = Some(c.stats);
         c.warm_due = warm_per_token() > 0;
         drop(c);
+        // O-41: decode borrows the fitted context's KV not mapped yet.
+        if let Some(u) = self.kv_unlent() {
+            let mut c = self.cache.lock().unwrap();
+            c.kv_open = true;
+            c.kv_give_back(u);
+        }
         // BS-14: the prompt's full tiles packed for decode. A failure leaves the cache f16, correct.
         if self.kv_pack.is_some() && !planar_next {
             if let Some(st) = self.state.lock().unwrap().as_mut() {
@@ -6957,15 +7060,26 @@ impl Gpu {
             Some(segments) if kv16 => 2 * cap * words >= segments * crate::kv_region::KvRegion::granularity(&self.stream)?,
             _ => false,
         };
+        let lazy = kv16 && !pays && self.experts > 0 && self.cache.lock().unwrap().kv_lends;
         let regions: Vec<crate::kv_region::KvRegion> = if pays {
             (0..2 * self.layers.len()).map(|_| crate::kv_region::KvRegion::new(&self.stream, cap * words)).collect::<Result<_, _>>()?
+        } else if lazy {
+            (0..2 * self.layers.len()).map(|_| crate::kv_region::KvRegion::reserve(&self.stream, 2 * cap * words)).collect::<Result<_, _>>()?
         } else {
             Vec::new()
         };
+        if lazy {
+            let mut c = self.cache.lock().unwrap();
+            c.kv_open = false;
+            let fit = c.kv_fit;
+            if c.kv_give_back(fit) > 0 {
+                self.stream.synchronize().map_err(e("sync after the KV's experts"))?;
+            }
+        }
         // Its slots are reserved now, nothing mapped, so decode reads through them (attn_partial_hp)
         // from its first step, the graphs it captures included. Heads of 128 only.
         let (tcap, slot_bytes) = (cap.div_ceil(crate::kv_pack::TILE_ROWS), cap.div_ceil(crate::kv_pack::TILE_ROWS) * self.cfg.n_kv * crate::kv_pack::SLOT_BYTES);
-        let kv_slots: Vec<crate::kv_region::KvRegion> = if !regions.is_empty() && self.cfg.head_dim == 128 {
+        let kv_slots: Vec<crate::kv_region::KvRegion> = if pays && self.cfg.head_dim == 128 {
             (0..2 * self.layers.len()).map(|_| crate::kv_region::KvRegion::reserve(&self.stream, slot_bytes)).collect::<Result<_, _>>()?
         } else {
             Vec::new()
@@ -7024,6 +7138,7 @@ impl Gpu {
             stored_refused: None,
             cap,
             regions,
+            lazy,
             written: 0,
             kv_slots,
             slot_views,
@@ -7782,6 +7897,7 @@ impl Gpu {
         }
         // BS-14: a prompt (and a verify) reads and writes f16 only.
         self.ensure_f16(st, pos0)?;
+        self.kv_grow(st, pos0 + b)?;
         let runs = att_runs(st.cap) as i32;
         // A verify (`every`) attends as decode does, never in flash tiles: its tokens are decode's.
         let n = ChunkFloats::of_rows(c, self.experts, net.moe_layers().first().map_or(0, |m| m.used), b, st.cap, !every);
@@ -9040,6 +9156,30 @@ impl Gpu {
         unsafe { l.launch(cfg) }.map_err(e("elementwise")).map(|_| ())
     }
 
+    /// O-41: a lazily mapped cache holds positions `0..end`: the segments under them not mapped yet
+    /// are, after the coldest experts have given back their share of the budget's loan.
+    fn kv_grow(&self, st: &mut State, end: usize) -> Result<(), String> {
+        if !st.lazy {
+            return Ok(());
+        }
+        let bytes = 2 * end.min(st.cap) * self.cfg.n_kv * self.cfg.head_dim;
+        let need: usize = st.regions.iter().map(|r| r.unmapped_bytes(0, bytes)).sum();
+        if need == 0 {
+            return Ok(());
+        }
+        let mapped: usize = st.regions.iter().map(|r| r.mapped_bytes()).sum();
+        {
+            let mut c = self.cache.lock().unwrap();
+            c.stats.kv_maps += 1;
+            let left = c.kv_fit.saturating_sub((mapped + need) as u64);
+            if c.kv_give_back(left) > 0 {
+                // The frees are stream-ordered: the memory is the driver's again after a sync.
+                self.stream.synchronize().map_err(e("sync after the KV's experts"))?;
+            }
+        }
+        st.regions.iter_mut().try_for_each(|r| r.map_bytes(0, bytes))
+    }
+
     /// Run the placed layers on `x` at position `pos`. With the head placed, returns the greedy next
     /// token, picked on the device so only its four bytes come back; otherwise writes the hidden
     /// state back into `x` and returns None. A MoE layer's experts run here when cached in VRAM, and
@@ -9051,6 +9191,7 @@ impl Gpu {
         if pos >= st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
+        self.kv_grow(st, pos + 1)?;
         let t_token = std::time::Instant::now();
         let mut clock = false;
         self.stream.memcpy_htod(x, &mut st.x).map_err(e("upload x"))?;
@@ -13293,6 +13434,47 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         c.limit();
         c.lend(50);
         assert_eq!(c.budget, 120, "never past every 4-bit expert");
+    }
+
+    #[test]
+    fn the_budget_borrows_the_kv_not_yet_mapped_and_gives_it_back_coldest_first_as_the_kv_grows() {
+        // A budget fitted beside the whole reachable context: 100. 60 of that context's KV is not
+        // mapped yet, so the experts may hold 160; as 40 of it maps, the budget falls to 120 and the
+        // coldest residents go until what is held fits. With every segment mapped it is 100 again.
+        let mut c = ExpertCache { asked: 100, kv_lends: true, per_layer: 4, uses: vec![9, 1, 5, 0], ..Default::default() };
+        c.limit();
+        c.kv_unmapped = 60;
+        c.limit();
+        assert_eq!(c.budget, 100, "a prompt reads under the budget fitted: the loan opens for decode");
+        c.kv_open = true;
+        c.limit();
+        assert_eq!(c.budget, 160, "the KV not yet mapped is lent to decode's experts");
+        let residents = [((0, 0), 50), ((0, 1), 50), ((0, 2), 50)];
+        let heat = |(l, x): (usize, usize)| c.heat(l * c.per_layer + x);
+        use super::give_back;
+        assert_eq!(give_back(residents.into_iter(), heat, 150, 120), vec![(0, 1)], "the coldest goes until 120 holds what is left");
+        assert_eq!(give_back(residents.into_iter(), heat, 150, 100), vec![(0, 1)], "100 holds the two left exactly");
+        assert_eq!(give_back(residents.into_iter(), heat, 150, 90), vec![(0, 1), (0, 2)], "then the next coldest");
+        assert!(give_back(residents.into_iter(), heat, 150, 160).is_empty(), "nothing goes while it fits");
+        let mut off = ExpertCache { asked: 100, kv_open: true, ..Default::default() };
+        off.kv_unmapped = 60;
+        off.limit();
+        assert_eq!(off.budget, 100, "a budget the run asked for by name borrows nothing");
+        let mut none = ExpertCache { kv_lends: true, kv_open: true, ..Default::default() };
+        none.kv_unmapped = 60;
+        none.limit();
+        assert_eq!(none.budget, 0, "a run that keeps no experts on the card is lent none");
+    }
+
+    #[test]
+    fn decode_copies_a_miss_into_the_budget_fitted_now_and_leaves_the_kv_loan_to_the_copier() {
+        let mut c = ExpertCache { budget: 160, held: 40, kv_lends: true, kv_unmapped: 60, ..Default::default() };
+        assert!(!c.only_the_loan_fits(50), "a miss with room in the 100 fitted waited for the copier");
+        c.kv_open = true;
+        assert!(!c.only_the_loan_fits(60), "a miss filling the fitted budget exactly waited for the copier");
+        assert!(c.only_the_loan_fits(61), "a miss in the loan's room was copied on the decode thread");
+        c.kv_open = false;
+        assert!(!c.only_the_loan_fits(61), "a closed loan sent a miss to the copier");
     }
 
     #[test]
