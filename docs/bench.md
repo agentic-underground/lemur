@@ -517,31 +517,37 @@ lemur's to fix.
 
 The method of the `9a927c7` table below, unchanged: `--vram 48` and no `--vram-experts`,
 `--experts-file none`, greedy, 256 tokens with the end of text ignored, one hold, each run in a quiet
-window (other cores' mean under 1). The 240 row is a median of 3; the 65k and 121,700 rows are one
-run each. Each of these three texts is the same as STRICT's recorded text for its row. The 1,064 row
-was timed on main in the same hold and is not moved. Its answer is STRICT's recorded answer byte for
-byte, through the end-of-answer token: "The special magic number for recondite-diaper mentioned in
-the provided text is **5193295**." What differs comes after it, in the turn that `--ignore-eos`
-forces the model to go on writing, from byte 208. That difference is the same with decode's warm
-fill off and on the build before it, so it comes from a change before this release, and it is under
-investigation. The `9a927c7` row stands.
+window (other cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,700
+rows are one run each. Every text is STRICT's reference text for its row, the same in every run.
+
+The 1,064 row's text differs from the one recorded at `9a927c7`, and the cause is known: from
+`05f0383` (BS-05), the 30B's STRICT prompt attends on the tensor cores in two f16 halves. Under a
+recorded ruling, STRICT on the 30B's prompt attention is bounded by accuracy rather than by bytes: a
+kernel enters when its error against f64 is at or below the previous kernel's on every measured
+shape, and the 30B's STRICT reference texts are taken again on that build. The 1,064 reference had
+not been taken again until this hold. Its answer is unchanged byte for byte, through the
+end-of-answer token: "The special magic number for recondite-diaper mentioned in the provided text is
+**5193295**." What moved is the turn that `--ignore-eos` forces the model to go on writing after it,
+from byte 208; a bisect between the two builds names `05f0383` as the first commit with the new
+text, and the warm fill does not change it.
 
 | row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
 |---|---|---|---|---|---|---|
 | 240 | 240 | 21 GiB · 21,501 MiB | **86.57** | 84.55 · 86.57 · 89.63 | **2.057 s** | 2.057 · 2.058 · 2.052 |
+| 1,064 | 1,008 | 21 GiB · 21,501 MiB | **81.45** | 81.45 · 80.54 · 83.34 | **2.407 s** | 2.427 · 2.407 · 2.380 |
 | 65k | 65,498 | 15 GiB · 15,357 MiB | 23.96 | one run | 90.923 s | one run |
 | 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 14.05 | one run | 243.745 s | one run |
 
-At 240 tokens decode's warm fill copied 1,085 experts (5,187 MiB) after the first token, none of them
-late, until the budget was full. At 65k and 121,700 it copied none: the budget is already full when
+At 240 and 1,064 tokens decode's warm fill copied 1,085 and 1,011 experts (5,187 and 4,833 MiB)
+after the first token, 0 and 3 of them late, until the budget was full. At 65k and 121,700 it copied none: the budget is already full when
 decode starts. Those two rows moved with everything that landed on main since `9a927c7`, not with the
 warm fill.
 
 Against llama.cpp's server, whose figures are unchanged and not re-raced:
 
-- **Decode after 240 tokens:** lemur 2.91× llama.cpp's 29.8 tok/s.
-- **First token from a ready model at 240 tokens:** lemur is still behind, 2.057 s against 1.55 s
-  (1.33×).
+- **Decode after 240 and 1,008 tokens:** lemur 2.91× and 2.75× llama.cpp's 29.8 and 29.6 tok/s.
+- **First token from a ready model:** at 240 tokens lemur is still behind, 2.057 s against 1.55 s
+  (1.33×); at 1,008 it is ahead, 2.407 s against 2.96 s (1.23×).
 - **65k document:** lemur is ahead. Its 16 tokens are done at about 91.5 s (first token plus 15 at
   its decode rate), against llama.cpp's 130.8 s, 1.43×; it decodes 23.96 tok/s against the 22.2
   recorded for llama.cpp there.
