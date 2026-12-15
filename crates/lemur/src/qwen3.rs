@@ -2056,10 +2056,11 @@ pub(crate) fn attention_chunk_at<E: KvElem>(level: u8, q: &[f32], kc: &[E], vc: 
 
 /// `attention_chunk` at --warp's CPU level `level`: from 1 the warp softmax, and, where the CPU has
 /// FMA, every score and weighted sum a chain of fused multiply-adds (G20: one rounding a step, not
-/// two); from 3, where the CPU has AVX-VNNI, int8 scores (`attn8`, G15): the queries rounded to one scale a row, the keys
+/// two); from 3, where the CPU has AVX-VNNI, a prompt chunk's int8 scores (`attn8`, G15; decode, one
+/// query, keeps level 1's): the queries rounded to one scale a row, the keys
 /// centred by their mean and rounded to one scale a position a head; from 6 the softmax
 /// `softmax_q`, the integer base-2 exponential the card shares (`attn8::exp_q`, G15 W-L6a); from 9, where the CPU has
-/// AVX-VNNI and the head is a multiple of 8 wide, u8 P x i8 V weighted sums (`attn8::ValsQ8`, G15
+/// AVX-VNNI and the head is a multiple of 8 wide, a prompt chunk's u8 P x i8 V weighted sums (`attn8::ValsQ8`, G15
 /// W-L9a): each softmax row rounded to u8 with a dither by position, the values to i8 at one scale a
 /// dimension; at 10 the softmax `softmax_s`, the first-order exponential (`attn8::exp_s`, §3 [A]).
 /// Level 0 is the default's bits. The int8 scores only where `int8` is true too: the CPU holds them
@@ -2100,9 +2101,14 @@ pub(crate) fn attention_chunk_gear<E: KvElem>(level: u8, int8: bool, q: &[f32], 
     // Level 3's int8 keys are made from the widened keys, so it never reads the cache in place.
     // The queries round a head at a time (`TokQ8`), which takes 32 at once: another head size keeps
     // level 1's f32 scores rather than stopping.
-    let int8 = int8 && level >= 3 && hd % 32 == 0 && quant::Packed8::available();
+    // Both round the prompt's keys and values, never decode's: one query (a decode step, b == 1) would
+    // round every key and value in the cache again, every layer, every token, for one score row, which
+    // costs more than the integer dots save; the card's decode never takes them either. Decode keeps the
+    // level below's bits: level 1's scores, level 8's sums.
+    let prompt = b > 1;
+    let int8 = int8 && prompt && level >= 3 && hd % 32 == 0 && quant::Packed8::available();
     // Level 9's i8 values are made from the widened values, so it never reads the cache in place either.
-    let pv8 = level >= 9 && hd % 8 == 0 && quant::Packed8::available();
+    let pv8 = prompt && level >= 9 && hd % 8 == 0 && quant::Packed8::available();
     let fma = fma_on(level);
     let in_place = match (E::as_f16(kc), E::as_f16(vc)) {
         (Some(kh), Some(vh)) if f16_in_place() && !int8 && !pv8 => Some((kh, vh)),
@@ -6133,6 +6139,40 @@ pub(crate) mod tests {
         }
         check::<f32>(&q, &kf, &vf, pos0, b, s, &team);
         check::<f16>(&q, &kh, &vh, pos0, b, s, &team);
+    }
+
+    /// --warp levels 3 and 9 round the prompt's keys and values, not decode's: one query (a decode
+    /// step) would round every key and value in the cache again, every layer, every token, for one
+    /// score row, and the card's decode never takes them either. So decode at level 3 has level 1's
+    /// bits and at level 9 level 8's, with either cache, while a chunk of two queries still differs.
+    #[test]
+    fn decode_keeps_the_scores_and_sums_of_the_level_below_int8_attention() {
+        if !quant::Packed8::available() {
+            return println!("SKIPPED — no AVX-VNNI for the int8 scores");
+        }
+        let mut rnd = xorshift(0x0015_dec0_de00_0003);
+        let mut f = move || (rnd() % 20001) as f32 * 1e-4 - 1.0;
+        let s = Heads { hd: 128, nh: 16, nkv: 8 };
+        let (kvd, qd, cap, pos0) = (s.nkv * s.hd, s.nh * s.hd, 300, 211);
+        let kf: Vec<f32> = (0..k_cache_len(cap, kvd)).map(|_| f() + 2.0).collect();
+        let vf: Vec<f32> = (0..cap * kvd).map(|_| f()).collect();
+        let q: Vec<f32> = (0..2 * qd).map(|_| 6.0 * f()).collect();
+        fn check<E: KvElem>(q: &[f32], kc: &[E], vc: &[E], pos0: usize, s: Heads) {
+            let qd = s.nh * s.hd;
+            let run = |level: u8, b: usize| {
+                let mut att = vec![f32::NAN; b * qd];
+                attention_chunk_at(level, &q[..b * qd], kc, vc, pos0, b, s, &mut att, None);
+                att.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()
+            };
+            let name = std::any::type_name::<E>();
+            assert!(run(3, 1) == run(1, 1), "{name}: level 3's decode is not level 1's bits: it rounds the cache's keys for one query");
+            assert!(run(9, 1) == run(8, 1), "{name}: level 9's decode is not level 8's bits: it rounds the cache's values for one query");
+            assert!(run(3, 2) != run(1, 2), "{name}: a chunk of two at level 3 gave level 1's bits, so the prompt lost its int8 scores");
+            assert!(run(9, 2) != run(8, 2), "{name}: a chunk of two at level 9 gave level 8's bits, so the prompt lost its int8 sums");
+        }
+        check::<f32>(&q, &kf, &vf, pos0, s);
+        let (kh, vh): (Vec<f16>, Vec<f16>) = (kf.iter().map(|&x| f16::from_f32(x)).collect(), vf.iter().map(|&x| f16::from_f32(x)).collect());
+        check::<f16>(&q, &kh, &vh, pos0, s);
     }
 
     /// --warp level 9 (G15 W-L9a): a prompt chunk's weighted sums are u8 P x i8 V. With either cache
