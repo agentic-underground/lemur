@@ -5555,6 +5555,10 @@ impl ExpertCache {
         if self.held + bytes > self.budget {
             return Ok(false);
         }
+        // A budget the card cannot hold fills it before the budget runs out: colder residents make the
+        // room the chunk's own buffers need beside this copy, before it is made, so the newcomer the
+        // chunk is about to read is never the one freed.
+        self.keep_room(stream, bytes)?;
         let Some(mats) = self.upload(stream, file, li, ex, m)? else { return Ok(false) };
         self.resident_in((li, ex), (mats, bytes));
         self.changed.insert(li);
@@ -5700,27 +5704,29 @@ impl ExpertCache {
         stream.alloc_zeros::<u8>(n).map_err(e(what))
     }
 
-    /// A copy that fits can still leave the card short of what the chunk then allocates: under half
-    /// of [`ROOM_LEFT_FREE`] free, the coldest residents are freed until all of it is, and the budget
-    /// becomes what is still held, as [`Self::out_of_room`] leaves it. The count is the driver's,
-    /// taken again once every stream has run, so memory freed but still queued is not paid twice.
-    fn keep_room(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
+    /// A copy that fits can still leave the card short of what the chunk then allocates: with under
+    /// half of [`ROOM_LEFT_FREE`] free beside the `copy` bytes about to land, the coldest residents are
+    /// freed until all of it is, and the budget becomes what is still held plus that copy, as
+    /// [`Self::out_of_room`] leaves it. The count is the driver's, taken again once every stream has
+    /// run, so memory freed but still queued is not paid twice.
+    fn keep_room(&mut self, stream: &Arc<CudaStream>, copy: u64) -> Result<(), String> {
         let free = || cudarc::driver::result::mem_get_info().map(|(f, _)| f as u64).map_err(e("free memory on the card"));
-        if free()? >= ROOM_LEFT_FREE / 2 {
+        if free()? >= copy + ROOM_LEFT_FREE / 2 {
             return Ok(());
         }
         stream.context().synchronize().map_err(e("sync before counting free memory"))?;
         let mut short = match free()? {
-            f if f >= ROOM_LEFT_FREE / 2 => return Ok(()),
-            f => ROOM_LEFT_FREE - f,
+            f if f >= copy + ROOM_LEFT_FREE / 2 => return Ok(()),
+            f => copy + ROOM_LEFT_FREE - f,
         };
         self.stats.ran_out_at.get_or_insert(self.held);
         while short > 0 {
             let Some(k) = self.coldest_resident() else { break };
-            short = short.saturating_sub(self.mats[&k].1);
+            let held = self.held;
             self.evict(k);
+            short = short.saturating_sub(held - self.held);
         }
-        self.budget = self.held;
+        self.budget = self.budget.min(self.held + copy);
         stream.context().synchronize().map_err(e("sync after freeing expert room"))
     }
 
@@ -5738,7 +5744,7 @@ impl ExpertCache {
     fn upload_spare(&mut self, stream: &Arc<CudaStream>, file: &[u8], li: usize, ex: usize, m: &crate::qwen3::Moe) -> Result<[DevMat; 3], String> {
         loop {
             if let Some(mats) = self.upload(stream, file, li, ex, m)? {
-                self.keep_room(stream)?;
+                self.keep_room(stream, 0)?;
                 return Ok(mats);
             }
             if !self.make_room() {
@@ -14592,6 +14598,63 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert_eq!(got, Ok(need), "the buffer was not allocated on the full card");
         assert!(c.stats.evicted > evicted && c.held < held, "no expert was freed for it: evicted {evicted} → {}, held {held} → {}", c.stats.evicted, c.held);
         assert!(c.budget <= c.held, "the budget stayed above what the full card holds: budget {} held {}", c.budget, c.held);
+    }
+
+    #[test]
+    fn an_expert_copied_in_keeps_the_room_a_chunk_allocates_after_it() {
+        // The 3090 at 121,700 tokens and warp 7: 4-bit experts copied in under a budget the card could
+        // not hold left it a few MiB, and the next chunk's int8 queries ended the run "out of memory".
+        // 40 hot experts held, the card filled to 30 MiB over half of ROOM_LEFT_FREE, then 24 cold ones
+        // (~120 MiB) admitted: each newcomer is the coldest on the card, and the chunk that admitted it reads it.
+        let _card = super::card_alone();
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let mut seed = 0x0c4d_f011_ca2d_0457u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let experts = 64usize;
+        let (_net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[true], experts, 2048, 768);
+        let Some(crate::qwen3::Ffn::Moe(m)) = _net.layers.first().map(|l| &l.ffn) else { panic!("the layer is a MoE layer") };
+        let uses = (0..experts).map(|ex| if ex < 40 { 50 } else { 0 }).collect();
+        let mut c = ExpertCache { uses, per_layer: experts, used: 2, budget: u64::MAX, ..Default::default() };
+        for ex in 0..40 {
+            assert!(c.admit(&stream, &file, 0, ex, m).unwrap(), "expert {ex} is held");
+        }
+        ctx.synchronize().unwrap();
+        let spare = (super::ROOM_LEFT_FREE / 2 + (30 << 20)) as usize;
+        // SAFETY: freed below, before the context is.
+        let kept = unsafe { cudarc::driver::result::malloc_sync(spare) }.unwrap();
+        let (mut ballast, mut piece) = (Vec::new(), 1usize << 34);
+        while piece >= 1 << 20 {
+            // SAFETY: freed below, before the context is.
+            match unsafe { cudarc::driver::result::malloc_sync(piece) } {
+                Ok(p) => ballast.push(p),
+                Err(_) => piece /= 2,
+            }
+        }
+        // SAFETY: allocated above, and nothing queued reads it.
+        unsafe { cudarc::driver::result::free_sync(kept) }.unwrap();
+        let evicted = c.stats.evicted;
+        let (mut least, mut lost) = (u64::MAX, Vec::new());
+        for ex in 40..experts {
+            if c.admit(&stream, &file, 0, ex, m).unwrap() && !c.mats.contains_key(&(0, ex)) {
+                lost.push(ex);
+            }
+            ctx.synchronize().unwrap();
+            least = least.min(cudarc::driver::result::mem_get_info().unwrap().0 as u64);
+        }
+        for p in ballast {
+            // SAFETY: allocated above, and nothing queued reads it.
+            unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+        }
+        assert!(lost.is_empty(), "experts {lost:?} were admitted and then freed to keep the room, before their chunk read them");
+        assert!(least >= super::ROOM_LEFT_FREE / 2, "an admitted expert left the card {} MiB free, under the {} MiB a chunk keeps", least >> 20, super::ROOM_LEFT_FREE >> 21);
+        assert!(c.stats.evicted > evicted, "no resident was freed to keep the room: evicted {evicted} → {}", c.stats.evicted);
+        assert!(c.budget <= c.held, "the budget stayed above what the card holds: budget {} held {}", c.budget, c.held);
     }
 
     #[test]
