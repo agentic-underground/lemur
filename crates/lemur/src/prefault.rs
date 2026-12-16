@@ -34,6 +34,7 @@ impl Prefault {
         let done = std::thread::Builder::new()
             .name("lemur-prefault".into())
             .spawn(move || {
+                crate::threads::off_the_decode_pin();
                 for (off, n) in ranges {
                     let start = off / page * page;
                     let end = (off + n).min(len);

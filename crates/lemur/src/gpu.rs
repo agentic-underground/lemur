@@ -3543,6 +3543,7 @@ impl CopyWorker {
         let thread = std::thread::Builder::new()
             .name("lemur-warm".into())
             .spawn(move || {
+                crate::threads::off_the_decode_pin();
                 let file = file;
                 // SAFETY: see FileRef.
                 let file = unsafe { std::slice::from_raw_parts(file.0, file.1) };

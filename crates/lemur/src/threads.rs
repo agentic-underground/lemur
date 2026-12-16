@@ -148,13 +148,30 @@ pub fn init() {
 /// on the CPUs it had before. Threads started meanwhile inherit the performance CPUs.
 pub struct OnPerformanceCpus {
     before: Option<Vec<usize>>,
+    recorded: bool,
 }
+
+/// The CPUs the outermost held `OnPerformanceCpus` took away from its thread; None while none is held.
+static DECODE_TOOK: Mutex<Option<Vec<usize>>> = Mutex::new(None);
 
 impl Drop for OnPerformanceCpus {
     fn drop(&mut self) {
         if let Some(cpus) = &self.before {
             keep_on(cpus);
         }
+        if self.recorded {
+            *DECODE_TOOK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+}
+
+/// Called first by a long-lived helper thread — the warm copier, the prefaulter — so one started
+/// during a decode runs on the CPUs the decode's thread had before, not on the performance CPUs it
+/// inherited. Does nothing while no decode holds `on_performance_cpus`.
+pub fn off_the_decode_pin() {
+    let took = DECODE_TOOK.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(cpus) = took {
+        keep_on(&cpus);
     }
 }
 
@@ -163,18 +180,21 @@ impl Drop for OnPerformanceCpus {
 /// changes on a chip with one kind of core, where no allowed CPU is a performance one, or with
 /// `RAYON_NUM_THREADS` set.
 pub fn on_performance_cpus() -> OnPerformanceCpus {
+    let none = OnPerformanceCpus { before: None, recorded: false };
     if std::env::var_os("RAYON_NUM_THREADS").is_some() {
-        return OnPerformanceCpus { before: None };
+        return none;
     }
     let performance = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok().and_then(|s| parse_cpu_list(&s));
     let before = allowed_cpus();
-    match before.as_deref().and_then(|cpus| pin_cpus(cpus, performance.as_deref())) {
-        Some(pin) => {
-            keep_on(&pin);
-            OnPerformanceCpus { before }
-        }
-        None => OnPerformanceCpus { before: None },
+    let Some(pin) = before.as_deref().and_then(|cpus| pin_cpus(cpus, performance.as_deref())) else { return none };
+    let mut took = DECODE_TOOK.lock().unwrap_or_else(|p| p.into_inner());
+    let recorded = took.is_none();
+    if recorded {
+        *took = before.clone();
     }
+    drop(took);
+    keep_on(&pin);
+    OnPerformanceCpus { before, recorded }
 }
 
 /// How many threads the CPU path's parallel work uses: `RAYON_NUM_THREADS` when set, else
@@ -606,6 +626,26 @@ mod tests {
         assert!(during.iter().all(|c| p.contains(c)), "during the decode the thread may run on {during:?}, outside the performance CPUs {p:?}");
         assert!(child.iter().all(|c| p.contains(c)), "a thread started during the decode may run on {child:?}, outside {p:?}");
         assert_eq!(after, before, "after the decode the thread runs on {after:?}, not the {before:?} it had");
+    }
+
+    #[test]
+    fn on_a_hybrid_chip_a_helper_started_during_a_decode_runs_on_every_cpu_the_decoding_thread_had() {
+        let Some(p) = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok().and_then(|s| parse_cpu_list(&s)) else {
+            return println!("SKIPPED — no /sys/devices/cpu_core/cpus: not a hybrid chip");
+        };
+        let (before, helper) = std::thread::spawn(|| {
+            let before = allowed_cpus().expect("this thread's affinity");
+            let _on = on_performance_cpus();
+            let helper = std::thread::spawn(|| {
+                off_the_decode_pin();
+                allowed_cpus().expect("a helper's affinity")
+            });
+            (before, helper.join().expect("the helper"))
+        })
+        .join()
+        .expect("the decoding thread");
+        assert!(before.iter().any(|c| !p.contains(c)), "the test needs an allowed CPU that is not a performance one: allowed {before:?}");
+        assert_eq!(helper, before, "a helper started during the decode runs on {helper:?}, not the {before:?} the decoding thread had");
     }
 
     #[test]
