@@ -513,6 +513,36 @@ the performance cores cost lemur 2.7% at its default 10 threads and 1.1% at 8, a
 tokens per second quiet, with identical texts. The rest of the 13% is not yet explained. This is
 lemur's to fix.
 
+## STRICT's prompt attention launches a KV head's blocks together — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `70284fa`, 2026-12-17
+
+**The 30B reaches its first token 21.54 s sooner at 121,700 tokens, with the same text.** STRICT's
+prompt attention now orders its blocks so that the blocks on the card at once read one KV head's
+keys and values. Its arithmetic is unchanged, and both rows wrote the texts of the `8d10745` table,
+`d13102c9e762` and `a6d2aa836f46`.
+
+The method is the `8d10745` table's, at lemur's own fit with `--experts-file none`: `--vram 48` for
+the 65k row and `--ctx 122880` for the 121,700 row. Greedy, 256 tokens with the end of text ignored,
+decode timed without lemur's tracer, one hold, each run in a quiet window (other cores' mean under
+1). Each row is the median of 2 runs, where the `8d10745` rows were one run each.
+
+| row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
+|---|---|---|---|---|---|---|
+| 65k | 65,498 | 15 GiB · 15,357 MiB | **41.8** | 41.9 · 41.7 | **88.093 s** | 88.177 · 88.008 |
+| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | **28.85** | 28.8 · 28.9 | **218.712 s** | 218.668 · 218.756 |
+
+Against the `8d10745` table, the first token comes 1.77 s (2.0%) sooner at 65k and 21.54 s (9.0%)
+sooner at 121,700. Decode is unchanged within a run's spread. One traced run a row, as a witness:
+40.94 and 27.75 tok/s, first token 86.537 and 220.726 s.
+
+Against llama.cpp's server, whose figures are unchanged and not re-raced:
+
+- **65k document:** lemur's first token comes at 88.1 s against llama.cpp's 130.0 s, 1.48×. It
+  decodes 41.8 tok/s against 22.2, 1.88×. Its 16 tokens are done at about 88.5 s (first token plus
+  15 at its decode rate), against llama.cpp's 130.8 s, 1.48×.
+- **121,700-token document:** lemur's first token comes at 218.7 s against llama.cpp's 270.5 s,
+  1.24×. It decodes 28.85 tok/s against 19.5, 1.48×. Its 16 tokens are done at about 219.2 s
+  against 271.2 s, 1.24×.
+
 ## STRICT's decode attention on the tensor cores — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `8d10745`, 2026-12-16
 
 **STRICT's 30B decode attention now runs on the tensor cores, held to f32-class accuracy.** Its
