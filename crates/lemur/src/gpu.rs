@@ -5243,6 +5243,22 @@ impl ExpertCache {
     }
 }
 
+/// Whether warp `level` over an f16 cache (`kv16`) of this model's shape stores a long prompt's keys
+/// (WB10): level 3 and up, heads of 128 grouped evenly. The card adds its kernels ([`Gpu::stored_keys_here`]).
+fn stores_keys(c: &Config, level: u8, kv16: bool) -> bool {
+    kv16 && level >= 3 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv)
+}
+
+/// The card bytes WB10's stored keys take for a warp `level` prompt reaching `positions` over an f16
+/// cache (`kv16`), WB11's pages included at the levels that read them; 0 where the level stores none.
+/// The prompt allocates them before its experts are copied, so the fit reserves them beside the experts.
+pub fn stored_keys_bytes(c: &Config, level: u8, kv16: bool, positions: usize) -> u64 {
+    if !stores_keys(c, level, kv16) {
+        return 0;
+    }
+    stored::Store::bytes(c.n_layer, positions, c.n_kv, crate::planar_prefill::gamma(level, usize::MAX).is_some())
+}
+
 /// The VRAM the experts may hold: `asked` (0 = none asked), never more than `q4_total`, every 4-bit
 /// expert's bytes (0 = no 4-bit gear). The card's cache and the model's prompt plan both take it.
 pub fn expert_limit(asked: u64, q4_total: u64) -> u64 {
@@ -5671,6 +5687,17 @@ impl ExpertCache {
         self.budget = self.held;
         // The frees run on the compute stream, whichever stream asked: wait for every stream.
         stream.context().synchronize().map_err(e("sync after freeing expert room"))
+    }
+
+    /// `n` bytes on the card for a buffer a chunk multiplies its experts through. Where the card is
+    /// full, the coldest experts are freed as a copy that finds no room frees them ([`Self::out_of_room`])
+    /// and it is asked once more: a card the fit overfilled costs some experts, not the run.
+    fn alloc_or_free(&mut self, stream: &Arc<CudaStream>, n: usize, what: &'static str) -> Result<CudaSlice<u8>, String> {
+        if let Ok(buf) = stream.alloc_zeros::<u8>(n) {
+            return Ok(buf);
+        }
+        self.out_of_room(stream)?;
+        stream.alloc_zeros::<u8>(n).map_err(e(what))
     }
 
     /// A copy that fits can still leave the card short of what the chunk then allocates: under half
@@ -8062,9 +8089,7 @@ impl Gpu {
     /// Whether this card and model read a long enough warp prompt's scores from stored int8 keys
     /// over a cache of f16 (`kv16`): the one condition, for the prompt and for the run's banner.
     pub fn stored_keys_here(&self, kv16: bool) -> bool {
-        let c = &self.cfg;
-        let shape = kv16 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv);
-        shape && self.warp >= 3 && self.f.attn_q8.is_some() && self.f.attn_q8s.is_some() && self.tensor_prompt_attn()
+        stores_keys(&self.cfg, self.warp, kv16) && self.f.attn_q8.is_some() && self.f.attn_q8s.is_some() && self.tensor_prompt_attn()
     }
 
     /// Whether, past the length the stored keys engage at, some layer of this level reads far blocks
@@ -9098,6 +9123,16 @@ impl Gpu {
                             continue;
                         }
                         flush!();
+                        // The int8 rows matmul_expert multiplies through, grown here before this
+                        // expert's matrices are borrowed from the cache, so a full card can free its
+                        // coldest experts for them (alloc_or_free); matmul_expert then finds them big enough.
+                        if n >= GEMM_MIN && self.fast() {
+                            let need = m.expert(ex).iter().map(|s| s.rows * s.cols + 4 * s.rows).max().unwrap_or(0);
+                            if rows_buf.as_ref().is_none_or(|w| w.len() < need) {
+                                rows_buf = None;
+                                rows_buf = Some(cache.alloc_or_free(&self.stream, need, "alloc an expert's int8 rows")?);
+                            }
+                        }
                         let ri = ri_all.slice(starts[i]..starts[i] + n);
                         let si = si_all.slice(starts[i]..starts[i] + n);
                         let grid = (c.d_model as u32).div_ceil(256);
@@ -14513,6 +14548,50 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert!(c.stats.evicted > evicted, "the earned newcomer evicted no resident: evicted {} → {}", evicted, c.stats.evicted);
         assert_eq!(c.stats.copied_in, copied + 1, "the earned newcomer was not copied in: copied in {} → {}", copied, c.stats.copied_in);
         assert!(c.mats.contains_key(&(0, 62)), "the earned newcomer is not held");
+    }
+
+    #[test]
+    fn an_expert_buffer_that_finds_the_card_full_frees_the_coldest_experts_and_is_allocated() {
+        // The 3090 at 121,700 tokens and warp 5: the fit's experts filled the card to its last 5 MiB,
+        // and the next expert's int8 rows (1.5 MiB) ended the run "out of memory". 60 experts of the
+        // 30B's shape held, the card filled to under 1 MiB, then the rows of one matrix are asked for.
+        let _card = super::card_alone();
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let mut seed = 0x0c4d_f011_ca2d_0123u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let experts = 64usize;
+        let (_net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[true], experts, 2048, 768);
+        let Some(crate::qwen3::Ffn::Moe(m)) = _net.layers.first().map(|l| &l.ffn) else { panic!("the layer is a MoE layer") };
+        let mut c = ExpertCache { uses: vec![0; experts], per_layer: experts, used: 2, budget: u64::MAX, ..Default::default() };
+        for ex in 0..60 {
+            assert!(c.admit(&stream, &file, 0, ex, m).unwrap(), "expert {ex} is held");
+        }
+        ctx.synchronize().unwrap();
+        let (mut ballast, mut piece) = (Vec::new(), 1usize << 34);
+        while piece >= 1 << 20 {
+            // SAFETY: freed below, before the context is.
+            match unsafe { cudarc::driver::result::malloc_sync(piece) } {
+                Ok(p) => ballast.push(p),
+                Err(_) => piece /= 2,
+            }
+        }
+        let need = 2048 * 768 + 4 * 2048;
+        let (held, evicted) = (c.held, c.stats.evicted);
+        let got = c.alloc_or_free(&stream, need, "alloc an expert's int8 rows").map(|b| b.len());
+        ctx.synchronize().unwrap();
+        for p in ballast {
+            // SAFETY: allocated above, and nothing queued reads it.
+            unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+        }
+        assert_eq!(got, Ok(need), "the buffer was not allocated on the full card");
+        assert!(c.stats.evicted > evicted && c.held < held, "no expert was freed for it: evicted {evicted} → {}, held {held} → {}", c.stats.evicted, c.held);
+        assert!(c.budget <= c.held, "the budget stayed above what the full card holds: budget {} held {}", c.budget, c.held);
     }
 
     #[test]

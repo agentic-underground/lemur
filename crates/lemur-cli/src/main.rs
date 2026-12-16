@@ -936,7 +936,7 @@ fn room_for_experts(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> tu
     let Some((device, free_mib)) = tune::card_free_mib() else { return place };
     let prompt = prompt_ids(m, a).len();
     let positions = reachable(m, a);
-    let gib = tune::expert_room_gib(free_mib, &demand(m, prompt, positions, a.kv_f32), place.vram, positions);
+    let gib = tune::expert_room_gib(free_mib, &demand(m, prompt, positions, a.kv_f32, warp_of(a)), place.vram, positions);
     if gib == 0 {
         return place;
     }
@@ -993,7 +993,7 @@ fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
     let prompt = prompt_ids(m, a).len();
     let positions = reachable(m, a);
     let c = &m.net.cfg;
-    let p = tune::fit_to_card(free_mib, &demand(m, prompt, positions, a.kv_f32), positions);
+    let p = tune::fit_to_card(free_mib, &demand(m, prompt, positions, a.kv_f32, warp_of(a)), positions);
     eprintln!(
         "lemur: fitted {} of {} layers + {} GiB experts to {free_mib:.0} MiB free on card {device}, for {positions} positions of context — no placement file; `lemur tune` measures the fastest",
         p.vram, c.n_layer, p.experts_gib
@@ -1002,8 +1002,9 @@ fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
 }
 
 /// What `m` asks of a card for a prompt of `prompt` tokens and `positions` of context, its KV cache
-/// f32 when `kv_f32`: read by the fit ([`fitted`]) and the KV check ([`fits_card`]) alike.
-fn demand(m: &lemur::Model, prompt: usize, positions: usize, kv_f32: bool) -> tune::Demand {
+/// f32 when `kv_f32`, at warp `level` with its planar cache from `planar_from` tokens ([`warp_of`]):
+/// read by the fit ([`fitted`]) and the KV check ([`fits_card`]) alike.
+fn demand(m: &lemur::Model, prompt: usize, positions: usize, kv_f32: bool, (level, planar_from): (u8, usize)) -> tune::Demand {
     let mib = |b: usize| b as f64 / f64::from(1u32 << 20);
     let (layers, head) = m.net.vram_bytes();
     let experts: u64 = m.expert_ranges().map_or(0, |(_, l)| l.iter().flatten().flatten().map(|(a, b)| b - a).sum());
@@ -1013,9 +1014,24 @@ fn demand(m: &lemur::Model, prompt: usize, positions: usize, kv_f32: bool) -> tu
         head_mib: mib(head),
         experts_mib: experts as f64 / f64::from(1u32 << 20),
         kv_mib_per_position: tune::kv_mib_per_position(c.n_layer, c.n_kv, c.head_dim, if kv_f32 { 4 } else { 2 }),
-        prompt_mib: mib(m.prompt_buffer_bytes(prompt, positions)),
+        prompt_mib: mib(m.prompt_buffer_bytes(prompt, positions)) + stored_mib(c, level, kv_f32, prompt, planar_from),
         decode_mib: mib(4 * lemur::gpu::decode_part_floats(c, positions)),
     }
+}
+
+/// MiB of WB10's stored keys a warp `level` prompt of `prompt` tokens allocates on the card before its
+/// experts are copied: from `planar_from` tokens on, over an f16 cache; 0 otherwise.
+fn stored_mib(c: &lemur::qwen3::Config, level: u8, kv_f32: bool, prompt: usize, planar_from: usize) -> f64 {
+    if prompt < planar_from {
+        return 0.0;
+    }
+    lemur::gpu::stored_keys_bytes(c, level, !kv_f32, prompt) as f64 / f64::from(1u32 << 20)
+}
+
+/// The warp level the run asks for (0 = off) and the prompt length its planar cache and stored keys
+/// engage at: what the card's fit reserves for them.
+fn warp_of(a: &RunArgs) -> (u8, usize) {
+    (a.warp_speed.map_or(0, |w| w.0), a.warp_planar_from.unwrap_or(lemur::PLANAR_FROM))
 }
 
 /// Free MiB a refusal's advice leaves unused beyond the check's own margin: 5% of the card's free
@@ -1075,7 +1091,9 @@ fn fits_card(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> Result<()
     let prompt = prompt_ids(m, a).len();
     let need = |tokens: usize, kv_f32: bool| {
         let positions = prompt + tokens;
-        tune::card_need_mib(&demand(m, prompt, positions, kv_f32), place.vram, 0.0, positions)
+        // Without the stored keys: a prompt that finds no room for them reads without them, so they
+        // never make a run that fits refuse.
+        tune::card_need_mib(&demand(m, prompt, positions, kv_f32, (0, usize::MAX)), place.vram, 0.0, positions)
     };
     // The one test: the refusal below and every length it names. With the fit's margin: on the 0.6B
     // --kv-f32 the sum without it named 105 965, which main's alloc KV cache could not hold.
@@ -1908,6 +1926,32 @@ fn serde_json_string(r: &lemur_trace::Report) -> String {
 mod tests {
     use super::*;
     use lemur::warp_held;
+
+    /// The 30B's shape: 48 layers, 32 query heads over 4 KV heads of 128.
+    fn qwen3_30b() -> lemur::qwen3::Config {
+        lemur::qwen3::Config { n_layer: 48, d_model: 2048, d_ff: 6144, n_head: 32, n_kv: 4, head_dim: 128, rope_theta: 1e6, eps: 1e-6, vocab: 151_936, ctx_max: 40_960, yarn: None }
+    }
+
+    /// Measured on a 24 GiB card: at 121,820 positions the store took 2,947 MiB before the experts
+    /// were copied, and a fit that left it out offered 10 GiB of experts into the ~7 left, so warp 5
+    /// ran out of memory reading the prompt. The fit reserves it at every level that stores keys, and
+    /// nowhere else: STRICT and levels 1-2 store none, nor a prompt short of the planar length, nor an
+    /// f32 cache.
+    #[test]
+    fn the_fit_reserves_the_stored_keys_a_long_warp_prompt_allocates_before_its_experts() {
+        let c = qwen3_30b();
+        let mib = |level, kv_f32, prompt| stored_mib(&c, level, kv_f32, prompt, lemur::PLANAR_FROM);
+        for level in [3, 4, 5] {
+            assert_eq!(mib(level, false, 121_820).floor(), 2947.0, "level {level}");
+        }
+        assert!(mib(6, false, 121_820) > mib(5, false, 121_820), "level 6 adds WB11's pages");
+        for level in [0, 1, 2] {
+            assert_eq!(mib(level, false, 121_820), 0.0, "level {level} stores no keys");
+        }
+        assert_eq!(mib(5, false, lemur::PLANAR_FROM - 1), 0.0, "short of the planar length");
+        assert!(mib(5, false, lemur::PLANAR_FROM) > 0.0, "from the planar length");
+        assert_eq!(mib(5, true, 121_820), 0.0, "an f32 cache stores none");
+    }
 
     /// A person told "it fits --max-tokens N" runs N next, and the card's free memory has moved by
     /// then. For every card size and cache cost, the length advised passes the same check that
