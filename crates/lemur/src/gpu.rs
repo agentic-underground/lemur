@@ -857,6 +857,7 @@ extern "C" __global__ void __launch_bounds__(128) qk_rope_store_hwq(float* q, fl
 // output element is one thread's fmaf over the run's positions in order.
 #define ATT_RUN_SHORT 16
 #define ATT_RUN_LONG 64
+#define ATT_KS 136
 #define ATT_SHORT 1024
 __device__ __forceinline__ int att_run(int n) { return n <= ATT_SHORT ? ATT_RUN_SHORT : ATT_RUN_LONG; }
 
@@ -972,7 +973,10 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
                                                   const unsigned char* kslots = nullptr, const unsigned char* vslots = nullptr, int packed = 0) {
     // One buffer for the run's K, then its V: K is read only before the scores' barrier and V only
     // after it, so the block needs 16 KB for rows, not 32, and more blocks fit an SM.
-    __shared__ __align__(16) unsigned short kv[ATT_RUN_LONG * 128];
+    // A row of K or V is ATT_KS halves apart: 272 bytes, so the 8 rows a quarter-warp reads 16
+    // bytes of land on 8 different groups of 4 banks.
+    __shared__ __align__(16) unsigned short kv[ATT_RUN_LONG * ATT_KS];
+    __shared__ __align__(16) float qs[8][128];
     unsigned short* ks = kv;
     unsigned short* vs = kv;
     __shared__ float sc[8][ATT_RUN_LONG];
@@ -1010,59 +1014,80 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
             vr4[u] = *(const uint4*)&vc[o];
         }
     }
-    // A lane's query values, the same for every position it scores: dimensions lane + 32i of each head.
     int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    float qr[8][4];
 #pragma unroll
-    for (int j = 0; j < 8; j++)
-#pragma unroll
-        for (int i = 0; i < 4; i++) qr[j][i] = j < G ? q[(kvh * G + j) * hd + lane + 32 * i] : 0.0f;
+    for (int u = 0; u < 4; u++) {
+        int i = threadIdx.x + 256 * u, j = i >> 7;
+        qs[j][i & 127] = j < G ? q[(kvh * G + j) * hd + (i & 127)] : 0.0f;
+    }
 #pragma unroll
     for (int u = 0; u < 4; u++) {
         int i = threadIdx.x + 256 * u;
-        if ((i >> 4) < L) ((uint4*)ks)[i] = kr4[u];
+        if ((i >> 4) < L) ((uint4*)ks)[(i >> 4) * (ATT_KS / 8) + (i & 15)] = kr4[u];
     }
     __syncthreads();
-    for (int t = w; t < L; t += 8) {
-        float kr[4];
+    // Warp w scores head w, a position a lane. Partial l is lane l's sum in a warp-wide score,
+    // fmaf over dimensions l, l + 32, l + 64, l + 96 in that order; the 31 adds pair them as the
+    // shuffle tree does (offsets 16, 8, 4, 2, 1), so each score keeps its bits.
+    if (w < G)
+        for (int h = 0; h < ATT_RUN_LONG / 32; h++) {
+            int t = h * 32 + lane;
+            if (t >= L) break;
+            float pl[32];
 #pragma unroll
-        for (int i = 0; i < 4; i++) kr[i] = kv_ld(ks, t * 128 + lane + 32 * i);
-        float a[8];
+            for (int l = 0; l < 32; l++) pl[l] = 0.0f;
+#pragma unroll 1
+            for (int i = 0; i < 4; i++)
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            a[j] = 0.0f;
+                for (int c = 0; c < 4; c++) {
+                    uint4 k4 = ((const uint4*)ks)[t * (ATT_KS / 8) + 4 * i + c];
+                    const unsigned short* kh = (const unsigned short*)&k4;
+                    float4 qa = *(const float4*)&qs[w][32 * i + 8 * c], qb = *(const float4*)&qs[w][32 * i + 8 * c + 4];
+                    pl[8 * c + 0] = fmaf(qa.x, kv_ld(kh, 0), pl[8 * c + 0]);
+                    pl[8 * c + 1] = fmaf(qa.y, kv_ld(kh, 1), pl[8 * c + 1]);
+                    pl[8 * c + 2] = fmaf(qa.z, kv_ld(kh, 2), pl[8 * c + 2]);
+                    pl[8 * c + 3] = fmaf(qa.w, kv_ld(kh, 3), pl[8 * c + 3]);
+                    pl[8 * c + 4] = fmaf(qb.x, kv_ld(kh, 4), pl[8 * c + 4]);
+                    pl[8 * c + 5] = fmaf(qb.y, kv_ld(kh, 5), pl[8 * c + 5]);
+                    pl[8 * c + 6] = fmaf(qb.z, kv_ld(kh, 6), pl[8 * c + 6]);
+                    pl[8 * c + 7] = fmaf(qb.w, kv_ld(kh, 7), pl[8 * c + 7]);
+                }
 #pragma unroll
-            for (int i = 0; i < 4; i++) a[j] = fmaf(qr[j][i], kr[i], a[j]);
+            for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                for (int l = 0; l < o; l++) pl[l] = pl[l] + pl[l + o];
+            sc[w][t] = pl[0] * scale;
         }
+    // The same warp's softmax over head w: a max is the same in any order, each exp is its own, and
+    // lane 0 adds them in position order as one thread did.
+    if (w < G) {
+        __syncwarp();
+        float s0 = lane < L ? sc[w][lane] : -3.0e38f, s1 = lane + 32 < L ? sc[w][lane + 32] : -3.0e38f;
+        float m = fmaxf(s0, s1);
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1)
-#pragma unroll
-            for (int j = 0; j < 8; j++) a[j] = a[j] + __shfl_down_sync(0xffffffffu, a[j], o);
-        if (lane == 0)
-#pragma unroll
-            for (int j = 0; j < 8; j++)
-                if (j < G) sc[j][t] = a[j] * scale;
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane < L) sc[w][lane] = LX_EXP(s0 - m);
+        if (lane + 32 < L) sc[w][lane + 32] = LX_EXP(s1 - m);
+        __syncwarp();
+        if (lane == 0) {
+            float l = 0.0f;
+            for (int t = 0; t < L; t++) l = l + sc[w][t];
+            ml[w][0] = m;
+            ml[w][1] = l;
+        }
     }
     __syncthreads();
     // Every warp is past its last K read: the run's V goes where its K was.
 #pragma unroll
     for (int u = 0; u < 4; u++) {
         int i = threadIdx.x + 256 * u;
-        if ((i >> 4) < L) ((uint4*)vs)[i] = vr4[u];
-    }
-    if (threadIdx.x < G) {
-        int j = threadIdx.x;
-        float m = -3.0e38f, l = 0.0f;
-        for (int t = 0; t < L; t++) m = fmaxf(m, sc[j][t]);
-        for (int t = 0; t < L; t++) { float e = LX_EXP(sc[j][t] - m); sc[j][t] = e; l = l + e; }
-        ml[j][0] = m;
-        ml[j][1] = l;
+        if ((i >> 4) < L) ((uint4*)vs)[(i >> 4) * (ATT_KS / 8) + (i & 15)] = vr4[u];
     }
     __syncthreads();
     int d = threadIdx.x & 127, jh = threadIdx.x >> 7;
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int t = 0; t < L; t++) {
-        float v = kv_ld(vs, t * 128 + d);
+        float v = kv_ld(vs, t * ATT_KS + d);
 #pragma unroll
         for (int u = 0; u < 4; u++)
             if (jh + 2 * u < G) a[u] = fmaf(sc[jh + 2 * u][t], v, a[u]);
@@ -1080,7 +1105,7 @@ __device__ __forceinline__ void attn_partial_h128(float* part, const float* q, c
 // Heads of 128, G = nh / nkv <= 8, blocks of 256 (partial_h_fits): attn_partial_h128 alone, so the
 // block's static shared is that path's and not also attn_partial_t's. Any other f16 shape takes
 // attn_partial_ht.
-extern "C" __global__ void attn_partial_h(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
+extern "C" __global__ void __launch_bounds__(256, 3) attn_partial_h(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
                                           int nh, int nkv, int hd, const int* posp, float scale, int S) {
     attn_partial_h128(part, q, kc, vc, nh, nkv, posp, scale, S);
 }
@@ -3684,6 +3709,28 @@ fn mem_available() -> Option<u64> {
 
 /// RAM left to the rest of the machine once the arena is locked.
 const ARENA_HEADROOM: u64 = 8 << 30;
+
+/// The context a run reaches from which [`pin_hint`] speaks: the board's long-row band. The gain it
+/// quotes was measured at 121,700 tokens, and none was measured at chat length.
+const PIN_HINT_FROM: usize = 65_536;
+
+/// The line that tells a run not asking for --pin-experts what it would buy: only on a long
+/// `context`, where the card's experts are copied during the run (`budget` of the card's `all`
+/// expert bytes) and the host has `ram` for the arena with its headroom left. None otherwise.
+pub(crate) fn pin_hint(asked: bool, context: usize, budget: u64, all: u64, ram: Option<u64>) -> Option<String> {
+    if asked || context < PIN_HINT_FROM || budget == 0|| budget >= all || ram? < all + ARENA_HEADROOM {
+        return None;
+    }
+    Some(format!(
+        "lemur: --pin-experts would lock ~{:.0} GiB of RAM so expert copies are a pure transfer: about 1.4% faster decode, measured at 121,700 tokens of the 30B on an RTX 3090",
+        all as f64 / (1u64 << 30) as f64
+    ))
+}
+
+/// [`pin_hint`] on this host's RAM now.
+pub(crate) fn pin_hint_here(asked: bool, context: usize, budget: u64, all: u64) -> Option<String> {
+    pin_hint(asked, context, budget, all, mem_available())
+}
 
 /// Copy `src` into `dst` on `stream`; `src` must stay as it is until the copy has run.
 fn copy_from_arena(stream: &CudaStream, src: &[u8], dst: &mut CudaSlice<u8>) -> Result<(), String> {
@@ -13645,6 +13692,22 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         c.reopen(Some(1000));
         assert_eq!(c.budget, 80, "never past what the run asked");
         assert_eq!(ExpertCache { held: 60, budget: 60, ..Default::default() }.unheld_q4(), None, "no 4-bit gear");
+    }
+
+    #[test]
+    fn a_long_run_whose_experts_are_copied_is_told_what_pinning_them_would_lock_and_buy() {
+        let (gib, long, chat) = (1u64 << 30, 122_880, 33_792);
+        let all = 29 * gib + gib / 2;
+        let hint = super::pin_hint(false, long, 20 * gib, all, Some(116 * gib));
+        let line = hint.expect("a long run copying experts, with the RAM to pin them, was told nothing");
+        assert!(line.contains("--pin-experts") && line.contains("~30 GiB") && line.contains("1.4%"), "{line}");
+        assert!(super::pin_hint(false, 65_536, 20 * gib, all, Some(116 * gib)).is_some(), "the long-row band starts at 65,536");
+        assert_eq!(super::pin_hint(false, chat, 20 * gib, all, Some(116 * gib)), None, "a chat-length fit: no gain measured there, no hint");
+        assert_eq!(super::pin_hint(false, long, all, all, Some(116 * gib)), None, "every expert on the card: no copies, no hint");
+        assert_eq!(super::pin_hint(false, long, 0, all, Some(116 * gib)), None, "no expert cache: no hint");
+        assert_eq!(super::pin_hint(false, long, 20 * gib, all, Some(all + 4 * gib)), None, "RAM short of the headroom: no hint");
+        assert_eq!(super::pin_hint(false, long, 20 * gib, all, None), None, "RAM unknown: no hint");
+        assert_eq!(super::pin_hint(true, long, 20 * gib, all, Some(116 * gib)), None, "already asked for: no hint");
     }
 
     #[test]

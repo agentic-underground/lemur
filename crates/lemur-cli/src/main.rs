@@ -1641,6 +1641,9 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
         eprintln!("lemur: {e}");
         return Err(ExitCode::from(EXIT_BAD_PLACEMENT));
     }
+    if let Some(hint) = model.pin_hint(reachable(&model, a).max(prompt_ids(&model, a).len())) {
+        eprintln!("{hint}");
+    }
     // A budget lemur fitted beside the reachable context, not one named or a placement file's,
     // borrows the KV of that context the run has not written yet: the positions the fit read.
     let fitted = a.vram_experts.is_none() && matches!(chosen_placement(a), Ok(None) | Ok(Some((_, None))));

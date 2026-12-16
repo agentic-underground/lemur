@@ -595,6 +595,12 @@ impl Model {
         self.pin_experts = on;
     }
 
+    /// The line telling a run of `context` positions what --pin-experts would lock and buy, on this
+    /// host's RAM now; None where it would not help or cannot be afforded. After `cache_experts_in_vram`.
+    pub fn pin_hint(&self, context: usize) -> Option<String> {
+        gpu::pin_hint_here(self.pin_experts, context, self.expert_budget, self.expert_total)
+    }
+
     /// O-41: the expert budget was fitted beside the KV of `fitted` positions (`--ctx`, or the prompt
     /// and `--max-tokens`), so the card's f16 KV is mapped as it is written, and while decode runs
     /// what of those positions' KV it has not mapped is lent to the experts, given back coldest
