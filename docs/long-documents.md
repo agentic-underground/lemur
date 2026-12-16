@@ -4,6 +4,8 @@ Qwen3-30B-A3B (Q8_0) on one RTX 3090, `--vram 48 --vram-experts 21`, main 298773
 
 WARP levels are opt-in; STRICT, the default, is the reference text.
 
+**Measured against an older STRICT build, before its decode attention moved to the tensor cores; the [scoreboard](../README.md) has STRICT's current figures against llama.cpp.**
+
 ## What the rows show
 
 - **16,272 tokens:** STRICT reaches its first token in 16.02 s and decodes 46.25 tok/s; the levels reach theirs in 49–72% of STRICT's time, and decode at level 1 1.04×, level 2 1.04×, level 3 1.02×, level 4 1.06×, level 5 1.42×, level 6 1.36×, level 7 1.33×, level 8 1.84×, level 9 1.84×, level 10 1.86×.
@@ -17,19 +19,6 @@ WARP levels are opt-in; STRICT, the default, is the reference text.
 - **Levels 3, 4 and 5:** each recall the number on the 121,808-token document, as STRICT does (one run each).
 - **Level 6:** finds the number in a 121k document but does not meet the quality bar there.
 - **Levels 2 and 3:** where the *ran* column says *ran as level 1*, lemur ran level 1's arithmetic for that level on that document, so the row times level 1.
-
-## Against llama.cpp on the 121,808-token document
-
-lemur STRICT, the default with no flags, on main 041b530, and llama.cpp's server at build aa16847 (`-ngl 999 --n-cpu-moe 34`, YaRN factor 4 over 32,768, `-c 122880`), on the same card and document, 16 greedy tokens each. Both found the number and wrote the same text: " 48213", then "Okay, let's try to figure out what". lemur's 16 tokens are its first token plus 15 at its decode rate; llama.cpp's are its server's own time for the whole answer.
-
-| runtime | build | first token | prompt tok/s | decode tok/s | 16 tokens done |
-|---|---|---|---|---|---|
-| lemur STRICT (default) | main 041b530 | 242.49 s | 502.3 | 7.9 | 244.39 s |
-| llama.cpp server | aa16847 | 270.16 s | 450.9 | 20.27 | 270.9 s |
-
-- **lemur's exact default answers first:** its first token comes 27.7 s sooner, and its 16-token answer 26.5 s sooner (1.11×).
-- **llama.cpp writes 2.6× faster once started**, so on this run it is ahead for answers longer than about 360 tokens.
-- **Caveats:** One run each. The placements differ: lemur fitted 9 GiB of experts beside a small resident service on the card, and llama.cpp keeps 34 layers' experts on the CPU. lemur's clock runs from the model being ready; llama.cpp's is its server's whole answer.
 
 ## Every row
 

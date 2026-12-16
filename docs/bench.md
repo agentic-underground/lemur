@@ -513,6 +513,45 @@ the performance cores cost lemur 2.7% at its default 10 threads and 1.1% at 8, a
 tokens per second quiet, with identical texts. The rest of the 13% is not yet explained. This is
 lemur's to fix.
 
+## STRICT's decode attention on the tensor cores — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `8d10745`, 2026-12-16
+
+**STRICT's 30B decode attention now runs on the tensor cores, held to f32-class accuracy.** Its
+error against f64 stays within 2× the previous decode kernel's on every measured shape, so on long
+documents its text can change. The texts of the 65k and 121,700 rows and of the chat run were taken
+again once, on this build: `d13102c9e762`, `a6d2aa836f46` and `0dc3a84c2cf6`, which were
+`8b92b646aabf`, `1cc9910ead80` and `9d18e4263fbe`. The 240 and 1,064 rows keep their texts,
+`fefddb5841ba` and `693fd04dca82`.
+
+The method is the `552b226` table's: `--vram 48`, `--experts-file none`, greedy, 256 tokens with the
+end of text ignored, decode timed without lemur's tracer, one hold, each run in a quiet window (other
+cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows are one run
+each. The experts lemur fitted, and where decode's expert choices ran, are the `552b226` table's: the
+gain is the attention.
+
+| row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
+|---|---|---|---|---|---|---|
+| 240 | 240 | 21 GiB · 21,501 MiB | **105.00** | 104.80 · 105.00 · 105.20 | **2.054 s** | 2.054 · 2.053 · 2.128 |
+| 1,064 | 1,008 | 21 GiB · 21,501 MiB | **98.40** | 98.40 · 98.40 · 98.60 | **2.470 s** | 2.470 · 2.467 · 2.485 |
+| 65k | 65,498 | 15 GiB · 15,357 MiB | **41.80** | one run | **89.86 s** | one run |
+| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | **28.90** | one run | **240.252 s** | one run |
+
+Against the `552b226` table, decode is 45.1% faster at 65k (41.80 against 28.80 tok/s) and 63.3%
+faster at 121,700 (28.90 against 17.70), and 2.3% and 3.5% faster at 240 and 1,064. One traced run a
+row, as a witness: 92.84, 86.48, 40.83 and 28.22 tok/s. A chat run, twice, decoded 106.2 and 105.6
+tok/s over 399 tokens, its first token 2.499 and 2.504 s after ready.
+
+Against llama.cpp's server, whose figures are unchanged and not re-raced:
+
+- **Decode after 240 and 1,008 tokens:** lemur 3.52× and 3.32× llama.cpp's 29.8 and 29.6 tok/s.
+- **First token from a ready model:** at 240 tokens lemur is still behind, 2.054 s against 1.55 s
+  (1.33×); at 1,008 it is ahead, 2.470 s against 2.96 s (1.20×).
+- **65k document:** lemur decodes 41.80 tok/s against the 22.2 recorded for llama.cpp there, 1.88×,
+  and its 16 tokens are done at about 90.2 s (first token plus 15 at its decode rate), against
+  llama.cpp's 130.8 s, 1.45×.
+- **121,700-token document:** lemur decodes 28.90 tok/s against llama.cpp's 19.5, 1.48×, and its 16
+  tokens are done at about 240.8 s against 271.2 s, 1.13×. 22,757 of lemur's 97,920 decode expert
+  choices ran on the CPU, as at `552b226`.
+
 ## STRICT with lemur's own fit, timed without the tracer — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `552b226`, 2026-12-16
 
 **The method changed: decode is now timed without lemur's tracer.** llama.cpp's server carries no

@@ -4670,6 +4670,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);
@@ -4716,6 +4717,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);
@@ -4759,6 +4761,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);
@@ -4807,6 +4810,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);
@@ -4858,6 +4862,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);
@@ -4905,6 +4910,7 @@ pub(crate) mod tests {
         assert!(cap / crate::kv_pack::TILE_ROWS * tile_slots > granule, "the run's end fills more than one slot granule");
         let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
         gpu.set_kv_pack(true);
+        gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
         gpu.cache_experts(u64::MAX / 2, None).unwrap();
         gpu.begin_kv(cap, true).unwrap();
         let mut s = net.session(cap, KvType::F16);
@@ -4914,6 +4920,43 @@ pub(crate) mod tests {
         let at_end = gpu.kv_pack_stats();
         assert!(at_end.packed > 0 && at_end.freed_bytes == 0, "the prompt's tile packed and freed no segment: {at_end:?}");
         assert_eq!(at_end.slot_bytes, (2 * net.cfg.n_layer * granule) as u64, "the slots mapped for one tile: {at_end:?}");
+    }
+
+    #[test]
+    fn a_strict_decode_with_experts_in_splits_reserves_no_slots_and_packs_nothing() {
+        let _card = crate::gpu::card_alone();
+        // O-40, the user's ruling B of 16 Dec: a model with experts decodes STRICT on the tensor cores
+        // in splits (attn_stream_dh_h), which read the f16 alone, so its cache never packs: packing asked
+        // for, at a cap that pays, it reserves no slot and maps none as decode fills its tiles.
+        // On a card with the tensor-core decode kernels (sm_80 up).
+        let mut rnd = xorshift(0x0b51_4000_0000_0d48);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        net.cfg.ctx_max = cap;
+        let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
+        gpu.set_kv_pack(true);
+        gpu.cache_experts(u64::MAX / 2, None).unwrap();
+        gpu.begin_kv(cap, true).unwrap();
+        assert_eq!(gpu.kv_slots_reserved(), 0, "the cache began with slots reserved for a decode in splits");
+        let mut s = net.session(cap, KvType::F16);
+        let mut history = prompt.clone();
+        gpu.prompt_begins(prompt.len());
+        let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+        gpu.prompt_done(prompt.len(), false);
+        let mut n = 0;
+        net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |_| {
+            n += 1;
+            n < 100
+        })
+        .unwrap();
+        let st = gpu.kv_pack_stats();
+        assert_eq!((st.packed, st.freed_bytes, st.slot_bytes), (0, 0, 0), "the cache packed: {st:?}");
+        assert_eq!(gpu.kv_slots_reserved(), 0, "decode held slots reserved: {st:?}");
     }
 
     #[test]
@@ -4945,6 +4988,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);
@@ -4994,6 +5038,7 @@ pub(crate) mod tests {
         for pack in [false, true] {
             let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             assert!(gpu.planar_takes(gears), "the card takes this cache planar");
@@ -5044,6 +5089,7 @@ pub(crate) mod tests {
                 Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
             };
             gpu.set_kv_pack(pack);
+            gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin_kv(cap, true).unwrap();
             let mut s = net.session(cap, KvType::F16);

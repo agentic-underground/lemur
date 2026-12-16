@@ -3109,6 +3109,228 @@ extern "C" __global__ void __launch_bounds__(128) attn_mma_hq(signed char* aq, f
     attn_mma_body<false, 0, false, true>(nullptr, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B, aq, ad);
 }
 
+// O-40: decode attention on the tensor cores, in attn_stream_h's splits and partials (attn_stream_combine
+// reads them): K and V the cache's halves, every sum in f32 on m16n8k16. A KV head's G <= 8 query heads are rows 0..G-1 of the A fragment (rows
+// 8..15 are zero), positions its columns, so each K and V row is read from shared once for all G.
+// A block of 4 warps walks its split in tiles of 64 positions, warp w the tile's positions
+// 16w..16w+15, each warp an online softmax of its own. K and V come into shared by cp.async: the
+// tile's V while its scores are taken, the next tile's K while its P V is. The warps are merged at
+// the end as attn_stream_h merges them. blockIdx.z is a row of a verify, as attn_stream_h's.
+// DH takes Q and P each as two f16 halves (dhalf::split), as attn_mma_hh does: every tile's
+// low-half products summed apart from zero and folded in at 2^-11. The high halves' scores are summed
+// eight products at a time from zero (m16n8k8) and added in f32, because the tensor cores' chained
+// accumulator rounds its adds coarser than f32 does: chained, the decode erred 3 to 4.6 times
+// attn_partial_h against f64; so, 0.6 to 1.9 times. P8 (attn_stream_dh_h, the one launched) sums the
+// high half of P V the same way; without it P V is sixteen at a time: 4% faster, and 1.93 times on the worst seed.
+// Without DH, Q and P are rounded to f16 alone (attn_mma_h's rounding): about 1,000 times
+// attn_partial_h's error against f64, which changes the 30B's text.
+__device__ __forceinline__ void cp_async16(void* dst, const void* src, bool on) {
+    unsigned sa = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(src), "r"(on ? 16 : 0) : "memory");
+}
+// d0, d1 += rows 0..7 of A times B, where A's rows 8..15 are zero and their sums are dropped.
+__device__ __forceinline__ void mma16816_top(float& d0, float& d1, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
+    float z2 = 0.0f, z3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d0), "+f"(d1), "+f"(z2), "+f"(z3)
+                 : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+}
+// d0, d1 = rows 0..7 of A (16x8, rows 8..15 zero) times B (8x8), from zero.
+__device__ __forceinline__ void mma1688_top(float& d0, float& d1, unsigned a0, unsigned b0) {
+    float z2 = 0.0f, z3 = 0.0f;
+    d0 = 0.0f;
+    d1 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(d0), "+f"(d1), "+f"(z2), "+f"(z3)
+                 : "r"(a0), "r"(0u), "r"(b0));
+}
+#define ASM_TILE 64
+// A tile's 64 rows of one KV head from t0 into dst, 16 bytes a copy, 8 copies a thread of 128, then
+// one commit; rows at or past b are zeros (a copy of none of its source).
+__device__ __forceinline__ void asm_load(unsigned short* dst, const unsigned short* src, int t0, int a, int b, int kvd) {
+#pragma unroll
+    for (int u = 0; u < 8; u++) {
+        int i = threadIdx.x + 128 * u, row = i >> 4, col = (i & 15) * 8, t = t0 + row;
+        bool on = t < b;
+        cp_async16(&dst[row * AM_P + col], src + (size_t)(on ? t : a) * kvd + col, on);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+template <bool DH, bool P8 = false>
+__device__ __forceinline__ void attn_stream_mma_body(float* part, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                     int nh, int nkv, const int* posp, float scale, int P) {
+    __shared__ __align__(16) unsigned short kvs[2 * ASM_TILE * AM_P];
+    unsigned short* Ks = kvs;
+    unsigned short* Vs = kvs + ASM_TILE * AM_P;
+    int kvh = blockIdx.x, sp = blockIdx.y, G = nh / nkv, kvd = nkv * 128, n = *posp + blockIdx.z + 1;
+    q += (size_t)blockIdx.z * nh * 128;
+    part += (size_t)blockIdx.z * nh * P * 130;
+    int per = ((n + P - 1) / P + ASM_TILE - 1) / ASM_TILE * ASM_TILE;
+    int a = sp * per, b = min(n, a + per);
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = lane >> 2, c = lane & 3;
+    // attn_mma_h's A fragment of Q, row r its query head r, dimensions 16ks + 2c.. and 8 on.
+    const float* qa = r < G ? q + (size_t)(kvh * G + r) * 128 : nullptr;
+    unsigned qf[8][2], ql[DH ? 8 : 1][2];
+#pragma unroll
+    for (int ks = 0; ks < 8; ks++) {
+        int d = 16 * ks + 2 * c;
+        float2 x0 = qa ? *(const float2*)&qa[d] : make_float2(0.0f, 0.0f), x2 = qa ? *(const float2*)&qa[d + 8] : make_float2(0.0f, 0.0f);
+        qf[ks][0] = h2(x0.x, x0.y);
+        qf[ks][1] = h2(x2.x, x2.y);
+        if (DH) {
+            ql[ks][0] = h2(h_lo(x0.x), h_lo(x0.y));
+            ql[ks][1] = h2(h_lo(x2.x), h_lo(x2.y));
+        }
+    }
+    float ma = -3.0e38f, la = 0.0f, o[16][2];
+#pragma unroll
+    for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = 0.0f;
+    const unsigned short* kb = kc + kvh * 128;
+    const unsigned short* vb = vc + kvh * 128;
+    if (a < b) asm_load(Ks, kb, a, a, b, kvd);
+    for (int t0 = a; t0 < b; t0 += ASM_TILE) {
+        // The tile's K is in; every warp is past the last tile's P V, so its V may be overwritten.
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        asm_load(Vs, vb, t0, a, b, kvd);
+        // Scores of warp w's 16 positions, two n-tiles of 8: B is K's row (position) r, dimensions
+        // 16ks + 2c.. and 8 on, as attn_mma_h reads it.
+        int tw = t0 + 16 * warp;
+        float s[2][2];
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            s[nt][0] = s[nt][1] = 0.0f;
+            const unsigned short* kr = &Ks[(16 * warp + 8 * nt + r) * AM_P + 2 * c];
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) {
+                if (DH) {
+                    float z0, z1, w0, w1;
+                    mma1688_top(z0, z1, qf[ks][0], *(const unsigned*)&kr[16 * ks]);
+                    mma1688_top(w0, w1, qf[ks][1], *(const unsigned*)&kr[16 * ks + 8]);
+                    s[nt][0] += z0 + w0;
+                    s[nt][1] += z1 + w1;
+                } else {
+                    mma16816_top(s[nt][0], s[nt][1], qf[ks][0], qf[ks][1], *(const unsigned*)&kr[16 * ks], *(const unsigned*)&kr[16 * ks + 8]);
+                }
+            }
+            if (DH) {
+                float l0 = 0.0f, l1 = 0.0f;
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++)
+                    mma16816_top(l0, l1, ql[ks][0], ql[ks][1], *(const unsigned*)&kr[16 * ks], *(const unsigned*)&kr[16 * ks + 8]);
+                s[nt][0] += l0 * (1.0f / 2048.0f);
+                s[nt][1] += l1 * (1.0f / 2048.0f);
+            }
+        }
+        __syncthreads();
+        if (t0 + ASM_TILE < b) asm_load(Ks, kb, t0 + ASM_TILE, a, b, kvd);
+        // The online softmax of head r over this warp's positions; a position past the split weighs 0.
+        float x = ma;
+        bool in[2][2];
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                in[nt][e] = tw + 8 * nt + 2 * c + e < b;
+                s[nt][e] = s[nt][e] * scale;
+                if (in[nt][e]) x = fmaxf(x, s[nt][e]);
+            }
+        x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
+        x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+        float al = LX_EXP(ma - x);
+        ma = x;
+        la *= al;
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                s[nt][e] = in[nt][e] ? LX_EXP(s[nt][e] - x) : 0.0f;
+                la += s[nt][e];
+            }
+#pragma unroll
+        for (int j = 0; j < 16; j++) {
+            o[j][0] *= al;
+            o[j][1] *= al;
+        }
+        // The tile's V is in (the next tile's K may not be).
+        if (t0 + ASM_TILE < b) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        // P V: the scores' accumulators are the A fragment of one k-step of the warp's 16 positions;
+        // V's rows by ldmatrix.trans, as attn_mma_h reads them.
+        unsigned p0 = h2(s[0][0], s[0][1]), p2 = h2(s[1][0], s[1][1]);
+        unsigned q0 = DH ? h2(h_lo(s[0][0]), h_lo(s[0][1])) : 0u, q2 = DH ? h2(h_lo(s[1][0]), h_lo(s[1][1])) : 0u;
+        const unsigned short* vr = &Vs[(16 * warp + (lane & 15)) * AM_P + ((lane >> 4) << 3)];
+#pragma unroll
+        for (int j = 0; j < 16; j += 2) {
+            unsigned b0, b1, b2, b3;
+            unsigned addr = (unsigned)__cvta_generic_to_shared(vr + 8 * j);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+            if (DH) {
+                // The tile's products, high and low apart from zero, then folded into o.
+                float h0 = 0.0f, h1 = 0.0f, h2_ = 0.0f, h3 = 0.0f, l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+                if (P8) {
+                    float e0, e1, f0, f1, e2, e3, f2, f3;
+                    mma1688_top(e0, e1, p0, b0);
+                    mma1688_top(f0, f1, p2, b1);
+                    mma1688_top(e2, e3, p0, b2);
+                    mma1688_top(f2, f3, p2, b3);
+                    h0 = e0 + f0;
+                    h1 = e1 + f1;
+                    h2_ = e2 + f2;
+                    h3 = e3 + f3;
+                } else {
+                    mma16816_top(h0, h1, p0, p2, b0, b1);
+                    mma16816_top(h2_, h3, p0, p2, b2, b3);
+                }
+                mma16816_top(l0, l1, q0, q2, b0, b1);
+                mma16816_top(l2, l3, q0, q2, b2, b3);
+                o[j][0] += h0 + l0 * (1.0f / 2048.0f);
+                o[j][1] += h1 + l1 * (1.0f / 2048.0f);
+                o[j + 1][0] += h2_ + l2 * (1.0f / 2048.0f);
+                o[j + 1][1] += h3 + l3 * (1.0f / 2048.0f);
+            } else {
+                mma16816_top(o[j][0], o[j][1], p0, p2, b0, b1);
+                mma16816_top(o[j + 1][0], o[j + 1][1], p0, p2, b2, b3);
+            }
+        }
+    }
+    la += __shfl_xor_sync(0xffffffffu, la, 1);
+    la += __shfl_xor_sync(0xffffffffu, la, 2);
+    // Every warp is past its last read of the tiles: they become the merge's wm[4][8], wl[4][8], wo[4][8][128].
+    __syncthreads();
+    float* fs = (float*)kvs;
+    if (c == 0) {
+        fs[warp * 8 + r] = ma;
+        fs[32 + warp * 8 + r] = la;
+    }
+#pragma unroll
+    for (int j = 0; j < 16; j++) *(float2*)&fs[64 + (warp * 8 + r) * 128 + 8 * j + 2 * c] = make_float2(o[j][0], o[j][1]);
+    __syncthreads();
+    int d = threadIdx.x;
+    for (int j = 0; j < G; j++) {
+        float M = fmaxf(fmaxf(fs[j], fs[8 + j]), fmaxf(fs[16 + j], fs[24 + j])), num = 0.0f, den = 0.0f;
+#pragma unroll
+        for (int x = 0; x < 4; x++) {
+            float cw = LX_EXP(fs[x * 8 + j] - M);
+            num = fmaf(cw, fs[64 + (x * 8 + j) * 128 + d], num);
+            den = fmaf(cw, fs[32 + x * 8 + j], den);
+        }
+        float* p = part + ((size_t)(kvh * G + j) * P + sp) * 130;
+        p[2 + d] = num;
+        if (d == 0) {
+            p[0] = M;
+            p[1] = den;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(128, 2) attn_stream_dh_h(float* part, const float* q, const unsigned short* kc,
+                                                                      const unsigned short* vc, int nh, int nkv, const int* posp,
+                                                                      float scale, int P) {
+    attn_stream_mma_body<true, true>(part, q, kc, vc, nh, nkv, posp, scale, P);
+}
+
 // Level 3: queries_q8's and keys_q8's bytes and scales for the scores, the f16 cache's values.
 extern "C" __global__ void __launch_bounds__(128) attn_mma_q8(float* att, const signed char* qq, const float* qd, const signed char* kq, const float* ks,
                                                               const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) {
@@ -4271,6 +4493,7 @@ fn load_kernels_in(ctx: &Arc<CudaContext>, fast: bool, dir: Option<&std::path::P
         fast_swiglu: km("swiglu_tokens")?,
         attn_mma: km("attn_mma_h")?,
         attn_mma_hh: km("attn_mma_hh")?,
+        attn_stream_dh: km("attn_stream_dh_h")?,
         attn_mma_q: km("attn_mma_hq")?,
         attn_q8: match (
             km("key_centre")?,
@@ -4391,6 +4614,9 @@ struct Kernels {
     attn_mma: Option<CudaFunction>,
     /// The same with Q and P in two f16 halves (BS-05): STRICT's prompt attention for a model with experts.
     attn_mma_hh: Option<CudaFunction>,
+    /// O-40: decode attention on the tensor cores in attn_stream_h's splits, Q and P in two f16 halves,
+    /// f32-class against f64: the 30B's STRICT decode, and every warp level's.
+    attn_stream_dh: Option<CudaFunction>,
     /// The same, writing its output rounded to int8 for o (quant_q8's bytes and scales) in its place.
     attn_mma_q: Option<CudaFunction>,
     /// Warp level 3's: key_centre, keys_q8, queries_q8 and attn_mma_q8, on a card with mma over s8;
@@ -5873,6 +6099,35 @@ pub fn decode_part_floats(cfg: &Config, cap: usize) -> usize {
 /// that measurement sets this.
 const STREAM_ATTN_LEVEL: u8 = 1;
 
+/// The shortest cache whose decode attends on the tensor cores (`decode_attn`, O-40); below it, G25's
+/// attn_stream_h under warp and attn_partial_h at STRICT. Every cache: decode_dh_bar measured
+/// the tensor cores ahead at 300 positions (10.3 against 11.1 µs a layer) and at 1,064 (17.1 against 22.1).
+const MMA_DECODE_FROM: usize = 1;
+
+/// Which kernel a decode step (and a verify's rows) attends with over an f16 cache of 128-wide heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeAttn {
+    /// attn_partial_h + attn_combine: f32 on the CUDA cores, in runs.
+    Partial,
+    /// G25's attn_stream_h: f32 on the CUDA cores, in splits.
+    Stream,
+    /// attn_stream_dh_h: Q and P as two f16 halves on the tensor cores, in splits, every product summed
+    /// eight at a time from zero and added in f32: f32-class against f64. The 30B's STRICT, and warp's.
+    MmaHalves,
+}
+
+/// The decode attention for a card that has the tensor-core decode kernels (`tensor_cores`), a model
+/// with `experts` experts a layer, at warp `level`, over a cache of `cap` positions.
+pub fn decode_attn(tensor_cores: bool, experts: usize, level: u8, cap: usize) -> DecodeAttn {
+    let tc = tensor_cores && cap >= MMA_DECODE_FROM;
+    match (tc, experts, level) {
+        (true, 1.., 0) => DecodeAttn::MmaHalves,
+        (true, _, l) if l >= STREAM_ATTN_LEVEL => DecodeAttn::MmaHalves,
+        (false, _, l) if l >= STREAM_ATTN_LEVEL => DecodeAttn::Stream,
+        _ => DecodeAttn::Partial,
+    }
+}
+
 /// The splits attn_stream_h takes for a cache of `cap` on a card of `sms` multiprocessors: about two
 /// blocks an SM, and no more than the runs `decode_part_floats` keeps room for. A function of the
 /// cache, not of the position, so decode and a verify sum in the same order at every step.
@@ -6457,6 +6712,12 @@ impl Gpu {
     pub fn kv_segment_positions(&self) -> Result<usize, String> {
         let row = 2 * self.cfg.n_kv * self.cfg.head_dim;
         Ok(crate::kv_region::KvRegion::granularity(&self.stream)? / row)
+    }
+
+    /// The half-layers whose BS-14 slots the cache holds reserved: 0 where it never packs.
+    #[cfg(test)]
+    pub(crate) fn kv_slots_reserved(&self) -> usize {
+        self.state.lock().unwrap().as_ref().map_or(0, |st| st.kv_slots.len())
     }
 
     /// What packing the cache has done since `begin`.
@@ -7247,9 +7508,10 @@ impl Gpu {
             }
         }
         // Its slots are reserved now, nothing mapped, so decode reads through them (attn_partial_hp)
-        // from its first step, the graphs it captures included. Heads of 128 only.
+        // from its first step, the graphs it captures included. Heads of 128 only. None where decode
+        // attends in splits (`splits`): warp's, and the 30B's STRICT on the tensor cores, never pack.
         let (tcap, slot_bytes) = (cap.div_ceil(crate::kv_pack::TILE_ROWS), cap.div_ceil(crate::kv_pack::TILE_ROWS) * self.cfg.n_kv * crate::kv_pack::SLOT_BYTES);
-        let kv_slots: Vec<crate::kv_region::KvRegion> = if pays && self.cfg.head_dim == 128 {
+        let kv_slots: Vec<crate::kv_region::KvRegion> = if pays && self.cfg.head_dim == 128 && self.splits(cap, kv16).is_none() {
             (0..2 * self.layers.len()).map(|_| crate::kv_region::KvRegion::reserve(&self.stream, slot_bytes)).collect::<Result<_, _>>()?
         } else {
             Vec::new()
@@ -7845,21 +8107,42 @@ impl Gpu {
         int8_prompt_from(sm_count(), c.n_head, c.n_kv, self.warp)
     }
 
-    /// Whether warp's decode attends in G25's attn_stream_h where it can (`stream_parts`); on by
-    /// default. Off, warp decodes in attn_partial_h as STRICT does: to time the two, or to see it engage.
+    /// Whether decode attends in splits where `decode_attn` has it (`stream_parts`); on by default.
+    /// Off, every level decodes in attn_partial_h: to time the two, or to see it engage.
     pub fn set_stream_attn(&mut self, on: bool) {
         self.stream_attn = on;
     }
 
-    /// The splits G25's decode attention takes over `st`'s cache, or None where decode attends in
-    /// attn_partial: below STREAM_ATTN_LEVEL or with it turned off; an f32 cache; heads not 128 wide;
-    /// more than 8 query heads to a KV head; a card whose multiprocessors cannot be read. Decode and a
-    /// verify both ask it, so a verify's rows keep decode's bits.
+    /// `decode_attn` for `st`'s cache on this card and model.
+    fn decode_attn(&self, st: &State) -> DecodeAttn {
+        let tc = self.f.attn_stream_dh.is_some();
+        decode_attn(tc, self.experts, self.warp, st.cap)
+    }
+
+    /// The splits decode attention takes over `st`'s cache, or None where it attends in attn_partial:
+    /// `decode_attn` says so, or splits are turned off; an f32 cache; heads not 128 wide; more than 8
+    /// query heads to a KV head; a card whose multiprocessors cannot be read. Decode and a verify both
+    /// ask it, so a verify's rows keep decode's bits.
     fn stream_parts(&self, st: &State) -> Option<usize> {
+        self.splits(st.cap, st.kv16)
+    }
+
+    /// `stream_parts` for a cache of `cap` positions, f16 or not, before it is made: `begin_kv` asks it
+    /// too, and reserves no BS-14 slots where decode will attend in splits, which read the f16 alone.
+    fn splits(&self, cap: usize, kv16: bool) -> Option<usize> {
         let c = &self.cfg;
-        let shape = st.kv16 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv) && c.n_head / c.n_kv <= 8;
-        let on = self.stream_attn && self.warp >= STREAM_ATTN_LEVEL && shape;
-        on.then(sm_count).flatten().map(|sms| stream_splits(sms, st.cap))
+        let shape = kv16 && c.head_dim == 128 && c.n_kv > 0 && c.n_head.is_multiple_of(c.n_kv) && c.n_head / c.n_kv <= 8;
+        let tc = self.f.attn_stream_dh.is_some();
+        let on = self.stream_attn && shape && decode_attn(tc, self.experts, self.warp, cap) != DecodeAttn::Partial;
+        on.then(sm_count).flatten().map(|sms| stream_splits(sms, cap))
+    }
+
+    /// The kernel decode's splits are taken in where `stream_parts` gives some.
+    fn stream_kernel(&self, st: &State) -> &CudaFunction {
+        match (self.decode_attn(st), &self.f.attn_stream_dh) {
+            (DecodeAttn::MmaHalves, Some(f)) => f,
+            _ => &self.f.attn_stream_h,
+        }
     }
 
     /// Whether a prompt chunk over an f16 cache attends on the tensor cores in plain f16 (`attn_mma_h`):
@@ -8111,6 +8394,7 @@ impl Gpu {
         let tensor_attn = st.kv16 && self.tensor_prompt_attn();
         // A verify attends as decode does: in G25's attn_stream_h with decode's splits where decode does.
         let stream = self.stream_parts(st).filter(|_| !flash).map(|p| p as i32);
+        let stream_f = self.stream_kernel(st);
         // Warp level 3 (G15): the tensor-core attention scores in int8, every position of the chunk's
         // cache rounded once a layer and each query head once. Room for both, made once a chunk.
         // Only where it was measured to win: elsewhere a warp prompt attends in f16, as level 1 does.
@@ -8469,7 +8753,7 @@ impl Gpu {
                         return Err(format!("GPU: G25 attends a verify of {b} rows in one slice, not from row {s0}"));
                     }
                     let cfg = LaunchConfig { grid_dim: (nkv as u32, ps as u32, sb as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                    let mut l2 = self.stream.launch_builder(&f.attn_stream_h);
+                    let mut l2 = self.stream.launch_builder(stream_f);
                     l2.arg(&mut part).arg(&q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(p).arg(&scale).arg(&ps);
                     // SAFETY: every position of the chunk was stored above, and attends below its own;
                     // an f16 cache, heads of 128 and nh/nkv ≤ 8 (stream_parts); part holds
@@ -9519,6 +9803,7 @@ impl Gpu {
         let runs = att_runs(st.cap) as i32;
         let (store_f, partial_f) = if st.kv16 { (&self.f.qk_rope_store_h, self.partial_h()) } else { (&self.f.qk_rope_store, &self.f.attn_partial) };
         let stream = self.stream_parts(st).map(|p| p as i32);
+        let stream_f = self.stream_kernel(st);
         let tcap = st.cap.div_ceil(crate::kv_pack::TILE_ROWS);
         let State { x: dx, h, q, k, v, att, g, u, logits, scores, ey, slots, slot_w, route_ids, tables, part, kc, vc, pos: p, next, am_v, am_i, planar, slot_views, packed_dev, kept, .. } = st;
         // BS-14: decode reads packed tiles from their slots wherever there are slots to read, and
@@ -9580,7 +9865,7 @@ impl Gpu {
             } else if let Some(ps) = stream {
                 // G25: P splits a KV head, each one streaming block; then one combine in split order.
                 let cfg = LaunchConfig { grid_dim: (nkv as u32, ps as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
-                let mut b = self.stream.launch_builder(&self.f.attn_stream_h);
+                let mut b = self.stream.launch_builder(stream_f);
                 b.arg(&mut *part).arg(&*q).arg(&kc[li]).arg(&vc[li]).arg(&nh).arg(&nkv).arg(&*p).arg(&scale).arg(&ps);
                 // SAFETY: an f16 cache of cap*kvd halves and the position below cap; heads of 128 and
                 // nh/nkv ≤ 8 (stream_parts); part holds nh*att_runs(cap) ≥ nh*ps entries of 130.
@@ -9863,6 +10148,22 @@ mod tests {
         assert_eq!(prompt_attn(true, 0, 3), PromptAttn::Mma, "a dense model under warp");
         assert_eq!(prompt_attn(false, 128, 0), PromptAttn::Flash, "no tensor-core kernels");
         assert_eq!(prompt_attn(false, 0, 1), PromptAttn::Flash, "no tensor-core kernels, dense");
+    }
+
+    /// O-40, the user's rulings of 16 Dec: the 30B's STRICT decode attends on the tensor cores in two
+    /// f16 halves (attn_stream_dh_h, f32-class against f64), and so does warp, one kernel for both; a
+    /// dense model's STRICT keeps attn_partial_h; a card without the tensor-core decode kernels keeps
+    /// attn_partial_h at STRICT and G25's splits under warp.
+    #[test]
+    fn a_strict_decode_with_experts_attends_on_the_tensor_cores_in_two_halves() {
+        use super::{decode_attn, DecodeAttn};
+        assert_eq!(decode_attn(true, 128, 0, 121_808), DecodeAttn::MmaHalves, "the 30B, STRICT, long");
+        assert_eq!(decode_attn(true, 128, 0, 300), DecodeAttn::MmaHalves, "the 30B, STRICT, short");
+        assert_eq!(decode_attn(true, 128, 1, 121_808), DecodeAttn::MmaHalves, "the 30B under warp");
+        assert_eq!(decode_attn(true, 0, 0, 121_808), DecodeAttn::Partial, "a dense model, STRICT");
+        assert_eq!(decode_attn(true, 0, 3, 4_096), DecodeAttn::MmaHalves, "a dense model under warp");
+        assert_eq!(decode_attn(false, 128, 0, 121_808), DecodeAttn::Partial, "no tensor-core kernels, STRICT");
+        assert_eq!(decode_attn(false, 128, 1, 121_808), DecodeAttn::Stream, "no tensor-core kernels, warp");
     }
 
     /// A level whose card gear is absent runs the level below's arithmetic and says so. Level 5 has
@@ -13380,6 +13681,146 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
     }
 
     use super::stream_splits;
+
+    /// The modules O-40's tensor-core decode attention is timed and checked in: the kernels (STRICT's
+    /// intrinsics) and the mma kernels (compute_80), and the prompt's attn_mma_h out of the latter.
+    struct DecodeMods {
+        main: std::sync::Arc<cudarc::driver::CudaModule>,
+        mma: std::sync::Arc<cudarc::driver::CudaModule>,
+    }
+
+    impl DecodeMods {
+        fn new(ctx: &std::sync::Arc<cudarc::driver::CudaContext>) -> Self {
+            let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+            DecodeMods {
+                main: ctx.load_module(cudarc::nvrtc::compile_ptx(super::KERNELS).unwrap()).unwrap(),
+                mma: ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts).unwrap()).unwrap(),
+            }
+        }
+    }
+
+    /// One decode step of O-40's f32-faithful tensor-core attention (Q and P as two f16 halves, as
+    /// attn_mma_hh takes them) over `p` splits, into `att`, then attn_stream_combine.
+    fn decode_dh(stream: &std::sync::Arc<cudarc::driver::CudaStream>, m: &DecodeMods, d: &DecodeIn, part: &cudarc::driver::CudaSlice<f32>,
+                 att: &cudarc::driver::CudaSlice<f32>, p: usize) {
+        let (f, c) = (m.mma.load_function("attn_stream_dh_h").unwrap(), m.main.load_function("attn_stream_combine").unwrap());
+        decode_stream(stream, &f, &c, d, part, att, p);
+    }
+
+    /// O-40 (b): the decode attention STRICT could take on the tensor cores (decode_dh) errs against an
+    /// f64 attention over the same f16 K and V no more than DH_DECODE_MARGIN times what STRICT's own f32
+    /// attn_partial_h + attn_combine errs on the same row, as a share of each output's sum of |p v|: the
+    /// user's ruling of 16 Dec, no worse than f32-class attention (lemur's attn_flash_h and a plain f32
+    /// loop err 2.4 to 11.9 times attn_partial_h). Plain f16 Q and P err about 1,000 times. From one
+    /// position through tile and split edges to 16k, three inputs a length, with 82 SMs' splits.
+    #[test]
+    fn dh_tensor_core_decode_errs_no_more_than_strict_f32_decode_against_f64() {
+        const DH_DECODE_MARGIN: f64 = 2.0;
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over f16 to f32 here");
+        }
+        let m = DecodeMods::new(&ctx);
+        let (pm, cm) = (m.main.load_function("attn_partial_h").unwrap(), m.main.load_function("attn_combine").unwrap());
+        let stream = ctx.new_stream().unwrap();
+        let (nh, nkv, hd) = (32usize, 4usize, 128usize);
+        let mut checked = 0;
+        for (n, seed) in [1usize, 63, 64, 65, 300, 4_097, 16_384].into_iter().flat_map(|n| (0..3u64).map(move |k| (n, k))) {
+            let (q, kc, vc) = flash_inputs(0x0400_0000_0000_0002 + n as u64 + (seed << 40), nh, nkv, n - 1, 1);
+            let d = decode_in(&stream, &q, &kc, &vc, n, true);
+            let p = stream_splits(82, n);
+            let part = stream.alloc_zeros::<f32>(nh * super::att_runs(n) * 130).unwrap();
+            let att = stream.alloc_zeros::<f32>(nh * hd).unwrap();
+            decode_dh(&stream, &m, &d, &part, &att, p);
+            let got = stream.clone_dtoh(&att).unwrap();
+            decode_partial(&stream, &pm, &d, &part);
+            decode_combine(&stream, &cm, &d, &part, &att);
+            let f32s = stream.clone_dtoh(&att).unwrap();
+            let (g, kvd, sc) = (nh / nkv, nkv * hd, 1.0 / (hd as f64).sqrt());
+            let kh: Vec<f64> = kc.iter().map(|&v| half::f16::from_f32(v).to_f64()).collect();
+            let vh: Vec<f64> = vc.iter().map(|&v| half::f16::from_f32(v).to_f64()).collect();
+            let (mut worst_dh, mut worst_f32, mut at) = (0f64, 0f64, (0, 0));
+            for h in 0..nh {
+                let kvh = h / g;
+                let qv = &q[h * hd..][..hd];
+                let s: Vec<f64> = (0..n).map(|t| (0..hd).map(|x| qv[x] as f64 * kh[t * kvd + kvh * hd + x]).sum::<f64>() * sc).collect();
+                let mx = s.iter().cloned().fold(f64::MIN, f64::max);
+                let pw: Vec<f64> = s.iter().map(|&x| (x - mx).exp()).collect();
+                let l: f64 = pw.iter().sum();
+                for x in 0..hd {
+                    let (mut o, mut mag) = (0f64, 0f64);
+                    for t in 0..n {
+                        let v = vh[t * kvd + kvh * hd + x];
+                        o += pw[t] * v;
+                        mag += (pw[t] * v).abs();
+                    }
+                    if mag == 0.0 {
+                        continue;
+                    }
+                    let (o, mag) = (o / l, mag / l);
+                    let i = h * hd + x;
+                    worst_f32 = worst_f32.max((f32s[i] as f64 - o).abs() / mag);
+                    let e = (got[i] as f64 - o).abs() / mag;
+                    if e.is_nan() || e > worst_dh {
+                        worst_dh = e;
+                        at = (h, x);
+                    }
+                }
+            }
+            println!("dh decode n {n} seed {seed} ({p} splits): worst error as a share of sum |p v|: dh {worst_dh:.3e}, f32 attn_partial_h {worst_f32:.3e} ({:.2}x)",
+                     worst_dh / worst_f32);
+            assert!(got.iter().all(|x| x.is_finite()), "n {n} seed {seed}: dh decode output not finite");
+            // One position is exact for both (its output is that position's V), so 0 against 0 passes.
+            assert!(worst_dh <= DH_DECODE_MARGIN * worst_f32,
+                    "n {n} seed {seed}: dh decode errs {worst_dh:.3e} (head {} dim {}), past {DH_DECODE_MARGIN} x attn_partial_h's {worst_f32:.3e}", at.0, at.1);
+            checked += 1;
+        }
+        assert_eq!(checked, 21, "lengths and inputs checked");
+    }
+
+    /// O-40 (b)'s bar: decode_dh at least 1.5x as fast as STRICT's attn_partial_h + attn_combine at
+    /// 121,716 cached positions, timed alternating (a first discarded pair, then main, this, main, this),
+    /// slot for slot. Prints the short caches (300, 1,064) and 65,502 too, for MMA_DECODE_FROM.
+    /// just remote quiet gpu-test decode_dh_bar
+    #[test]
+    #[ignore]
+    fn decode_dh_bar() {
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let m = DecodeMods::new(&ctx);
+        let (pm, cm) = (m.main.load_function("attn_partial_h").unwrap(), m.main.load_function("attn_combine").unwrap());
+        let sms = super::sm_count().unwrap_or(82);
+        let stream = ctx.new_stream().unwrap();
+        let time = |reps: usize, f: &dyn Fn()| -> f64 {
+            f();
+            stream.synchronize().unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                f();
+            }
+            stream.synchronize().unwrap();
+            t.elapsed().as_secs_f64() / reps as f64
+        };
+        let mut ratio = 0.0;
+        for n in [300usize, 1_064, 65_502, 121_716] {
+            let (q, kc, vc) = flash_inputs(7, 32, 4, n - 1, 1);
+            let d = decode_in(&stream, &q, &kc, &vc, n, true);
+            let p = stream_splits(sms, n);
+            let part = stream.alloc_zeros::<f32>(32 * super::att_runs(n) * 130).unwrap();
+            let att = stream.alloc_zeros::<f32>(32 * 128).unwrap();
+            let main = || { decode_partial(&stream, &pm, &d, &part); decode_combine(&stream, &cm, &d, &part, &att); };
+            let dh = || decode_dh(&stream, &m, &d, &part, &att, p);
+            let reps = if n < 10_000 { 200 } else { 20 };
+            let (_, _) = (time(reps, &main), time(reps, &dh));
+            let (m1, d1, m2, d2) = (time(reps, &main), time(reps, &dh), time(reps, &main), time(reps, &dh));
+            let r = (m1 + m2) / (d1 + d2);
+            println!("decode_dh_bar n {n}: {p} splits · main {:.1} / {:.1} µs · dh {:.1} / {:.1} µs ({:.0} GB/s) · {r:.2}x · 48 layers {:.2} -> {:.2} ms",
+                     m1 * 1e6, m2 * 1e6, d1 * 1e6, d2 * 1e6, (2 * n * 4 * 128 * 2) as f64 * 2.0 / (d1 + d2) / 1e9, (m1 + m2) * 24e3, (d1 + d2) * 24e3);
+            ratio = r;
+        }
+        assert!(ratio >= 1.5, "at 121,716 the f32-faithful tensor-core decode attention is {ratio:.2}x STRICT's, under O-40's 1.5x");
+    }
 
     /// attn_stream_h then attn_stream_combine over one decode step, into `att`.
     fn decode_stream(stream: &std::sync::Arc<cudarc::driver::CudaStream>, f: &cudarc::driver::CudaFunction, c: &cudarc::driver::CudaFunction,
