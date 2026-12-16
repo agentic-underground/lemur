@@ -5360,9 +5360,13 @@ impl ExpertCache {
                 }
             }
             let Ok(dst) = <[DevMat; 3]>::try_from(mats) else {
-                // The card is full short of the budget: the fill stops where it is.
+                // The card is full short of the budget: the fill stops where it is, and the budget
+                // becomes what the card holds, as any upload that finds no room leaves it. A budget
+                // left above it gives every later miss "room" the card does not have: none earns an
+                // eviction, and decode runs them all on the CPU.
                 self.stats.warm_end = Some((self.held, WARM_CARD_FULL));
                 self.warm.clear();
+                self.out_of_room(stream)?;
                 break;
             };
             if self.warm_worker.is_none() {
@@ -14443,6 +14447,60 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert!(copy.is_ok(), "the spare did not fit: {:?}", copy.err());
         assert!(after.is_ok(), "the spare left the card without the {} MiB a chunk allocates in: {:?}", super::ROOM_LEFT_FREE >> 21, after.err());
         assert!(c.held < held, "no resident was freed for the room");
+    }
+
+    #[test]
+    fn after_the_warm_fill_finds_the_card_full_a_decode_miss_that_earned_its_place_still_evicts_and_is_copied_in() {
+        // The 3090's 1,064 row at warp 1: the fill stopped "the card is full" 5 MiB short of the
+        // budget, and the rest of decode copied in 0 and evicted 0, so 7.5% of its choices ran on the
+        // CPU against STRICT's 3.4%, and it decoded 82.6 tok/s against STRICT's 98.6. 60 experts of
+        // the 30B's shape held, the card filled short of one more, then the fill is asked for two.
+        let _card = super::card_alone();
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let mut seed = 0x0c4d_f011_ca2d_f011u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let experts = 64usize;
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[true], experts, 2048, 768);
+        let Some(crate::qwen3::Ffn::Moe(m)) = net.layers.first().map(|l| &l.ffn) else { panic!("the layer is a MoE layer") };
+        let mut c = ExpertCache { uses: vec![0; experts], per_layer: experts, used: 2, budget: u64::MAX, ..Default::default() };
+        for ex in 0..60 {
+            assert!(c.admit(&stream, &file, 0, ex, m).unwrap(), "expert {ex} is held");
+        }
+        ctx.synchronize().unwrap();
+        // Every byte the card hands out, down to pieces of 1 MiB: less than one 1.6 MiB matrix is left.
+        let (mut ballast, mut piece) = (Vec::new(), 1usize << 34);
+        while piece >= 1 << 20 {
+            // SAFETY: freed below, before the context is.
+            match unsafe { cudarc::driver::result::malloc_sync(piece) } {
+                Ok(p) => ballast.push(p),
+                Err(_) => piece /= 2,
+            }
+        }
+        c.warm = [(0, 60), (0, 61)].into_iter().collect();
+        let issued = c.warm_issue(&stream, &file, &net, 2);
+        let warm_end = c.stats.warm_end;
+        // Expert 62, chosen far more than any resident: it has earned a place at a decode token.
+        c.uses[62] = super::COPY_PRICE + 10;
+        let (copied, evicted) = (c.stats.copied_in, c.stats.evicted);
+        let placed = c.chosen(&stream, &file, 0, 62, m, Some(1));
+        ctx.synchronize().unwrap();
+        for p in ballast {
+            // SAFETY: allocated above, and nothing queued reads it.
+            unsafe { cudarc::driver::result::free_sync(p) }.unwrap();
+        }
+        issued.unwrap();
+        placed.unwrap();
+        assert_eq!(warm_end.map(|w| w.1), Some(super::WARM_CARD_FULL), "the fill did not stop at a full card: {warm_end:?}");
+        assert!(c.held < u64::MAX && c.budget <= c.held, "the budget stayed above what the full card holds: budget {} held {}", c.budget, c.held);
+        assert!(c.stats.evicted > evicted, "the earned newcomer evicted no resident: evicted {} → {}", evicted, c.stats.evicted);
+        assert_eq!(c.stats.copied_in, copied + 1, "the earned newcomer was not copied in: copied in {} → {}", copied, c.stats.copied_in);
+        assert!(c.mats.contains_key(&(0, 62)), "the earned newcomer is not held");
     }
 
     #[test]
