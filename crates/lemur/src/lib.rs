@@ -1342,6 +1342,7 @@ impl Model {
             (true, true) => Some(&mut by_draft),
             (true, false) => Some(&mut by_lookup),
         };
+        let _on = threads::on_performance_cpus();
         self.net.decode_greedy(&self.map, self.gpu.as_ref(), &mut s, &mut history, next, packs, drafter, |t| {
             if !ignore_eos && self.tok.eos.contains(&t) {
                 return false;

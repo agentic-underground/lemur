@@ -108,9 +108,6 @@ pub fn pin_cpus(allowed: &[usize], performance: Option<&[usize]>) -> Option<Vec<
 }
 
 /// The global pool's builder: `threads` threads, each kept on `pin` when it is Some.
-/// Measured on a server CPU of eight P-cores (CPUs 0-15) and sixteen E-cores, the 30B split across
-/// an RTX 3090 and RAM, kept on CPUs 0-15: decode 1.1% faster at 121,700 tokens of context, 1.7% at
-/// 65k, 2.9% at 240, text unchanged.
 fn pool_builder(threads: usize, pin: Option<Vec<usize>>) -> rayon::ThreadPoolBuilder {
     let b = rayon::ThreadPoolBuilder::new().num_threads(threads);
     match pin {
@@ -145,6 +142,39 @@ pub fn init() {
         // Fails only if the pool already exists, which leaves it as it was.
         let _ = pool_builder(default_threads(), pin).build_global();
     });
+}
+
+/// While held, the thread that took it runs only on its allowed performance CPUs; dropped, it runs
+/// on the CPUs it had before. Threads started meanwhile inherit the performance CPUs.
+pub struct OnPerformanceCpus {
+    before: Option<Vec<usize>>,
+}
+
+impl Drop for OnPerformanceCpus {
+    fn drop(&mut self) {
+        if let Some(cpus) = &self.before {
+            keep_on(cpus);
+        }
+    }
+}
+
+/// Keep the calling thread on its allowed performance CPUs until the guard drops: what decode takes,
+/// so the threads started while loading the model and reading the prompt keep every CPU. Nothing
+/// changes on a chip with one kind of core, where no allowed CPU is a performance one, or with
+/// `RAYON_NUM_THREADS` set.
+pub fn on_performance_cpus() -> OnPerformanceCpus {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return OnPerformanceCpus { before: None };
+    }
+    let performance = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok().and_then(|s| parse_cpu_list(&s));
+    let before = allowed_cpus();
+    match before.as_deref().and_then(|cpus| pin_cpus(cpus, performance.as_deref())) {
+        Some(pin) => {
+            keep_on(&pin);
+            OnPerformanceCpus { before }
+        }
+        None => OnPerformanceCpus { before: None },
+    }
 }
 
 /// How many threads the CPU path's parallel work uses: `RAYON_NUM_THREADS` when set, else
@@ -554,6 +584,28 @@ mod tests {
         for (i, cpus) in seen.iter().enumerate() {
             assert!(cpus.iter().all(|c| pin.contains(c)), "pool thread {i} may run on {cpus:?}, outside the performance CPUs {pin:?}");
         }
+    }
+
+    #[test]
+    fn on_a_hybrid_chip_a_decode_runs_on_performance_cpus_and_gives_back_every_cpu_when_it_ends() {
+        let Some(p) = std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok().and_then(|s| parse_cpu_list(&s)) else {
+            return println!("SKIPPED — no /sys/devices/cpu_core/cpus: not a hybrid chip");
+        };
+        // A thread of its own, so the test thread keeps the CPUs it was given.
+        let (before, during, child, after) = std::thread::spawn(|| {
+            let before = allowed_cpus().expect("this thread's affinity");
+            let (during, child) = {
+                let _on = on_performance_cpus();
+                (allowed_cpus().expect("this thread's affinity"), std::thread::spawn(|| allowed_cpus().expect("a child's affinity")).join().expect("the child"))
+            };
+            (before, during, child, allowed_cpus().expect("this thread's affinity"))
+        })
+        .join()
+        .expect("the decoding thread");
+        assert!(before.iter().any(|c| !p.contains(c)), "the test needs an allowed CPU that is not a performance one: allowed {before:?}");
+        assert!(during.iter().all(|c| p.contains(c)), "during the decode the thread may run on {during:?}, outside the performance CPUs {p:?}");
+        assert!(child.iter().all(|c| p.contains(c)), "a thread started during the decode may run on {child:?}, outside {p:?}");
+        assert_eq!(after, before, "after the decode the thread runs on {after:?}, not the {before:?} it had");
     }
 
     #[test]
