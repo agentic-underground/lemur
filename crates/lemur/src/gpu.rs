@@ -10154,8 +10154,8 @@ mod tests {
         assert_eq!(prompt_attn(false, 0, 1), PromptAttn::Flash, "no tensor-core kernels, dense");
     }
 
-    /// O-40, the user's rulings of 16 Dec: the 30B's STRICT decode attends on the tensor cores in two
-    /// f16 halves (attn_stream_dh_h, f32-class against f64), and so does warp, one kernel for both; a
+    /// The 30B's STRICT decode attends on the tensor cores in two f16 halves (attn_stream_dh_h, its
+    /// error against f64 within 2x attn_partial_h's), and so does warp, one kernel for both; a
     /// dense model's STRICT keeps attn_partial_h; a card without the tensor-core decode kernels keeps
     /// attn_partial_h at STRICT and G25's splits under warp.
     #[test]
@@ -13563,6 +13563,18 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
             let tr = time(20, &run_read);
             println!("decode_attn_bench n {n}: {runs} runs, grid (4, {runs}) x 256 = {} blocks; part {:.1} MB; plain read {:.3} ms ({:.0} GB/s)",
                      4 * runs, (32 * runs * 130 * 4) as f64 / 1e6, tr * 1e3, bytes / tr / 1e9);
+            // BS-09's ceiling from the card itself (INV-1): the same K and V copied device to device,
+            // which reads every byte once and writes it once.
+            let scratch = std::cell::RefCell::new((stream.alloc_zeros::<u16>(n * 4 * 128).unwrap(), stream.alloc_zeros::<u16>(n * 4 * 128).unwrap()));
+            let run_copy = || {
+                let mut s = scratch.borrow_mut();
+                let (sk, sv) = &mut *s;
+                stream.memcpy_dtod(d.k16.as_ref().unwrap(), sk).unwrap();
+                stream.memcpy_dtod(d.v16.as_ref().unwrap(), sv).unwrap();
+            };
+            let tcopy = time(20, &run_copy);
+            println!("decode_attn_bench n {n}: device copy {:.3} ms, {:.0} GB/s read ({:.0} GB/s read and written) · 48 layers' read alone {:.2} ms · plain read 48 layers {:.2} ms",
+                     tcopy * 1e3, bytes / tcopy / 1e9, 2.0 * bytes / tcopy / 1e9, tcopy * 48e3 / 2.0, tr * 48e3);
             // main, this, main, this: a slot that is slower whichever kernel fills it is the bench's.
             for (who, p, c) in [("main", &pm, &cm), ("this", &pn, &cn), ("main", &pm, &cm), ("this", &pn, &cn)] {
                 let dc = if who == "main" { decode_combine_main } else { decode_combine };
@@ -13713,9 +13725,9 @@ extern "C" __global__ void read16(float* out, const uint4* a, const uint4* b, lo
 
     /// O-40 (b): the decode attention STRICT could take on the tensor cores (decode_dh) errs against an
     /// f64 attention over the same f16 K and V no more than DH_DECODE_MARGIN times what STRICT's own f32
-    /// attn_partial_h + attn_combine errs on the same row, as a share of each output's sum of |p v|: the
-    /// user's ruling of 16 Dec, no worse than f32-class attention (lemur's attn_flash_h and a plain f32
-    /// loop err 2.4 to 11.9 times attn_partial_h). Plain f16 Q and P err about 1,000 times. From one
+    /// attn_partial_h + attn_combine errs on the same row, as a share of each output's sum of |p v|:
+    /// f32-class attention, since lemur's attn_flash_h and a plain f32 loop err 2.4 to 11.9 times
+    /// attn_partial_h. Plain f16 Q and P err about 1,000 times. From one
     /// position through tile and split edges to 16k, three inputs a length, with 82 SMs' splits.
     #[test]
     fn dh_tensor_core_decode_errs_no_more_than_strict_f32_decode_against_f64() {

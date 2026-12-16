@@ -50,6 +50,8 @@ zero degenerate outputs. [gearbox · level 5][level]
 
 ![WARP level 5 against STRICT and the rivals](WARP_5-speed.svg)
 
+At 240 and 1,064 prompt tokens level 5 decodes 132.4 and 121.2 tok/s against STRICT's 104.6 and 98.6. At 65k tokens its first token comes 50.9 s after ready against STRICT's 90.0 s, and it decodes 28.7 against 42.1 tok/s. At long context a warp level buys the first token, not decode. At 121,700 tokens it ran out of GPU memory; [Known issues](../../README.md#two-modes-strict-and-warp_speed) gives the workaround. On this sidecar level 5 decodes faster than level 6, and level 6 faster than level 7, at 240 and 1,064 tokens; that order is to be checked again on the calibrated sidecar. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 5 is timed and captured again on one sidecar when the shared sidecar changes.
+
 ## Sense rail
 
 `AGREE 97.22% (teacher-forced) · PPL +0.561% ± 0.316% SE over 17841 tokens, judged at 1.645 SE: +1.080% (bar +4.00%) · EXACT 40 of 40 (lost 0; STRICT right on 31) · needles 10 of 10 · DEGENERATE 4 of 65 · FAIL (failed: degenerate) · excused first-token near-tie: n07 (0.03 nats) · excused first-token near-tie: n08 (0.44 nats) · excused first-token near-tie: n09 (0.12 nats) · excused first-token near-tie: n10 (0.14 nats)`

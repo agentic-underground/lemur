@@ -4925,8 +4925,8 @@ pub(crate) mod tests {
     #[test]
     fn a_strict_decode_with_experts_in_splits_reserves_no_slots_and_packs_nothing() {
         let _card = crate::gpu::card_alone();
-        // O-40, the user's ruling B of 16 Dec: a model with experts decodes STRICT on the tensor cores
-        // in splits (attn_stream_dh_h), which read the f16 alone, so its cache never packs: packing asked
+        // STRICT never packs where decode splits: a model with experts decodes STRICT on the tensor
+        // cores in splits (attn_stream_dh_h), which read the f16 alone, so its cache never packs: packing asked
         // for, at a cap that pays, it reserves no slot and maps none as decode fills its tiles.
         // On a card with the tensor-core decode kernels (sm_80 up).
         let mut rnd = xorshift(0x0b51_4000_0000_0d48);

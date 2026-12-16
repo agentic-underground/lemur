@@ -54,7 +54,7 @@ zero degenerate outputs. [gearbox · level 3][level]
 
 ![WARP level 3 against STRICT and the rivals](WARP_3-speed.svg)
 
-These bars are level 3's own, from one timing hold on lemur `4bc2834` (built as `a11def8`), not the build the examples were captured with: STRICT and level 3 alternating, three quiet rounds, medians of 3, on the examples' sidecar. Level 3's first token is 2.186 s after ready at 240 prompt tokens and 2.575 s at 1,064; level 1's, in the same hold, is 2.203 and 2.584 s. In that hold, level 3's text hashes to level 1's at both lengths.
+Level 3 runs level 1's arithmetic at 240 and 1,064 prompt tokens, where its text matches level 1's: it decodes 102.5 and 90.9 tok/s against STRICT's 104.6 and 98.6, its first token 1.99 against 2.06 s and 2.24 against 2.42 s. The 1,064 row was timed on lemur `f745ad0`, after a fix that keeps the expert cache swapping once the card is full (it read 83.2 tok/s on `8d10745`); the other rows on `8d10745`. Levels 1 to 3 still trail STRICT by about 8% at 1,064 tokens, and work on that is in progress. From 32,768 prompt tokens it decodes from an int8 cache: at 121,700 tokens its first token comes 162.8 s after ready against STRICT's 240.1 s, and it decodes 25.8 against 29.0 tok/s. At long context a warp level buys the first token, not decode. At 65k tokens it ran out of GPU memory in this hold; [Known issues](../../README.md#two-modes-strict-and-warp_speed) gives the workaround.
 
 ## Sense rail
 

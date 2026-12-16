@@ -48,6 +48,8 @@ zero degenerate outputs. [gearbox · level 8][level]
 
 ![WARP level 8 against STRICT and the rivals](WARP_8-speed.svg)
 
+At 240 and 1,064 prompt tokens level 8 decodes 150.4 and 149.4 tok/s against STRICT's 104.6 and 98.6, 44% and 51% faster. At 65k tokens its first token comes 51.8 s after ready against STRICT's 90.0 s, and it decodes 26.5 against 42.1 tok/s; at 121,700, 134.4 against 240.1 s, and 19.9 against 29.0 tok/s. At long context a warp level buys the first token, not decode. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 8 is timed and captured again on one sidecar when the shared sidecar changes.
+
 ## Sense rail
 
 `AGREE 93.53% (teacher-forced) · PPL +37.371% ± 6.925% SE over 17841 tokens, judged at 1.645 SE: +48.762% (bar +14.00%) · EXACT 38 of 40 (lost 2; STRICT right on 40) · needles 10 of 10 · DEGENERATE 3 of 65 · FAIL (failed: ppl, degenerate) · excused first-token near-tie: cache (0.12 nats)`

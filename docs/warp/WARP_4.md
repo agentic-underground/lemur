@@ -56,7 +56,7 @@ zero degenerate outputs.
 
 ![WARP level 4 against STRICT and the rivals](WARP_4-speed.svg)
 
-The late first token comes from level 2's arithmetic in the experts the processor runs beside the card during the prompt. Measured at level 2, medians of 3: with only that switched off, the first token returns to STRICT's, 2.23 s at 240 tokens and 2.73 s at 1,064, while decode reads 39.3 against 37.5 tok/s at 240 and 32.5 against 33.2 at 1,064. From level 5 on no prompt expert runs on the processor, and the first token is faster than STRICT's. From lemur `4bc2834` those experts take level 1's int8 blocks at every level; level 4 is not yet timed with that change.
+At 240 prompt tokens level 4 decodes 112.1 tok/s against STRICT's 104.6; at 1,064 it trails, 89.3 against 98.6. Its first token is sooner at both, 1.75 against 2.06 s and 2.05 against 2.44 s. At 121,700 tokens it comes 164.4 s after ready against STRICT's 240.1 s, and it decodes 18.2 against 29.0 tok/s. At long context a warp level buys the first token, not decode. At 65k tokens it ran out of GPU memory; [Known issues](../../README.md#two-modes-strict-and-warp_speed) gives the workaround. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 4 is timed and captured again on one sidecar when the shared sidecar changes.
 
 ## Sense rail
 

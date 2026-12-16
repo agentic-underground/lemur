@@ -63,6 +63,8 @@ zero degenerate outputs. [gearbox · level 1][level]
 
 ![WARP level 1 against STRICT and the rivals](WARP_1-speed.svg)
 
+At 240 and 1,064 prompt tokens level 1 decodes 103.3 and 91.1 tok/s against STRICT's 104.6 and 98.6, and reaches its first token sooner, 1.97 against 2.06 s and 2.24 against 2.42 s. The 1,064 row was timed on lemur `f745ad0`, after a fix that keeps the expert cache swapping once the card is full (it read 82.6 tok/s on `8d10745`); the other rows on `8d10745`. Levels 1 to 3 still trail STRICT by about 8% at 1,064 tokens, and work on that is in progress. At 121,700 tokens its first token comes 139.5 s after ready against STRICT's 240.1 s, and it decodes 28.1 against 29.0 tok/s. At long context a warp level buys the first token, not decode. At 65k tokens it ran out of GPU memory in this hold; [Known issues](../../README.md#two-modes-strict-and-warp_speed) gives the workaround.
+
 ## Sense rail
 
 `AGREE 99.09% (teacher-forced) · PPL -0.883% ± 0.224% SE over 17841 tokens, judged at 1.645 SE: -0.513% (bar +0.75%) · EXACT 40 of 40 (lost 0; STRICT right on 40) · needles 10 of 10 · DEGENERATE 2 of 65 · FAIL (failed: degenerate)`
