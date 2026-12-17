@@ -1722,6 +1722,11 @@ fn experts_line(s: &lemur::gpu::ExpertStats) -> String {
         ("", format!("{} ({} MiB)", s.held, s.held_bytes >> 20))
     };
     let kv = if s.kv_maps > 0 { format!("; the KV grew {} times, {} evicted to make its room", s.kv_maps, s.kv_evicted) } else { String::new() };
+    let kv = if s.prompt_rooms > 0 {
+        format!("{kv}; a prompt made room {} times, its budget cut {} MiB, {} evicted", s.prompt_rooms, s.prompt_room_cut >> 20, s.prompt_room_evicted)
+    } else {
+        kv
+    };
     format!(
         "lemur: experts — chosen {}, in VRAM {}, copied in {}, copied for one chunk {}, on the CPU {}{cpu}; uploaded {} ({} MiB), evicted {}, holding {held}{kv}",
         s.chosen,

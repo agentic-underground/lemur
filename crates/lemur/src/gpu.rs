@@ -4775,6 +4775,8 @@ struct ExpertCache {
     /// Rows of the prompt being read, all its chunks together; None outside a prompt, or when the
     /// caller did not say.
     prompt_rows: Option<usize>,
+    /// The prompt begun has not made its room yet ([`Gpu::prompt_room`]).
+    room_due: bool,
     /// Where `upload` repacks an expert's matrices for their copy to the card.
     staging: Staging,
     /// Every expert already split in pinned RAM, when the load built it ([`Gpu::pin_experts`]).
@@ -5001,6 +5003,11 @@ pub struct ExpertStats {
     /// make its room (a part of `evicted`).
     pub kv_maps: u64,
     pub kv_evicted: u64,
+    /// Prompts that counted their KV and scratch against the card's free memory, the bytes the last
+    /// one cut from the experts' budget, and the experts it evicted.
+    pub prompt_rooms: u64,
+    pub prompt_room_cut: u64,
+    pub prompt_room_evicted: u64,
     /// Where the warm fill stopped: the experts' bytes held then, and why — [`WARM_BUDGET_FULL`],
     /// [`WARM_CARD_FULL`] or [`WARM_ALL_HELD`]. None while it runs, or when there was none.
     pub warm_end: Option<(u64, u8)>,
@@ -5683,6 +5690,25 @@ impl ExpertCache {
     /// card filled to its last byte failed the next chunk's upload of its CPU experts' output, and
     /// the run died). The frees are stream-ordered: every stream is waited on before this returns. The
     /// first time is recorded for the run's report.
+    /// A prompt about to allocate `need` bytes beside its experts, with `free` bytes free on the card:
+    /// the experts' budget is cut to what is left once the prompt and [`ROOM_LEFT_FREE`] are set
+    /// aside, the coldest residents going until what is held fits it. A budget with that room
+    /// already is untouched. A cut is recorded as running out of room, so a loan given back keeps it.
+    fn room_for_prompt(&mut self, free: u64, need: u64) {
+        let room = (self.held + free).saturating_sub(need + ROOM_LEFT_FREE);
+        if room >= self.budget {
+            return;
+        }
+        self.stats.ran_out_at.get_or_insert(self.held);
+        self.stats.prompt_room_cut = self.budget - room;
+        self.budget = room;
+        while self.held > self.budget {
+            let Some(k) = self.coldest_resident() else { break };
+            self.evict(k);
+            self.stats.prompt_room_evicted += 1;
+        }
+    }
+
     fn out_of_room(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
         self.stats.ran_out_at.get_or_insert(self.held);
         let floor = self.held.saturating_sub(ROOM_LEFT_FREE);
@@ -5704,6 +5730,21 @@ impl ExpertCache {
         }
         self.out_of_room(stream)?;
         stream.alloc_zeros::<u8>(n).map_err(e(what))
+    }
+
+    /// Once per prompt, before its first chunk: [`Self::room_for_prompt`] against the driver's count
+    /// of free memory, taken once every stream has run so memory freed but still queued is not paid
+    /// twice.
+    fn prompt_room(&mut self, stream: &Arc<CudaStream>, need: u64) -> Result<(), String> {
+        self.stats.prompt_rooms += 1;
+        stream.context().synchronize().map_err(e("sync before the prompt's room"))?;
+        let free = cudarc::driver::result::mem_get_info().map(|(f, _)| f as u64).map_err(e("free memory on the card"))?;
+        let budget = self.budget;
+        self.room_for_prompt(free, need);
+        if self.budget == budget {
+            return Ok(());
+        }
+        stream.context().synchronize().map_err(e("sync after the prompt's room"))
     }
 
     /// A copy that fits can still leave the card short of what the chunk then allocates: with under
@@ -7287,6 +7328,7 @@ impl Gpu {
         let mut c = self.cache.lock().unwrap();
         c.warm_stop();
         c.prompt_rows = Some(prompt_tokens);
+        c.room_due = true;
         // O-41: a prompt reads under the budget fitted; decode's loan goes back, coldest first.
         if let Some(u) = unlent {
             c.kv_open = false;
@@ -8291,9 +8333,9 @@ impl Gpu {
         self.prefill_rows(rows, pos0, b, net, file, true, None)
     }
 
-    /// The scratch of a chunk of `b` rows, sized by `n`, with `used` experts a row.
-    fn chunk_scratch(&self, n: &ChunkFloats, b: usize, used: usize) -> Result<ChunkScratch, String> {
-        use cudarc::driver::DevicePtr;
+    /// The buffers of a chunk of `b` rows, sized by `n`, with `used` experts a row: each one's length
+    /// in values and its value's size, its offset, and the bytes of the one allocation holding them.
+    fn chunk_layout(&self, n: &ChunkFloats, b: usize, used: usize) -> (Vec<(usize, usize)>, Vec<usize>, usize) {
         let c = &self.cfg;
         let fast = self.layers.iter().any(|l| l.q.fast.is_some());
         let (tq, tn) = if fast { (n.q8.max(1), b) } else { (1, 1) };
@@ -8338,6 +8380,13 @@ impl Gpu {
                 off
             })
             .collect();
+        (lens.to_vec(), offs, at)
+    }
+
+    /// The scratch of a chunk of `b` rows, sized by `n`, with `used` experts a row.
+    fn chunk_scratch(&self, n: &ChunkFloats, b: usize, used: usize) -> Result<ChunkScratch, String> {
+        use cudarc::driver::DevicePtr;
+        let (lens, offs, at) = self.chunk_layout(n, b, used);
         let base = self.stream.alloc_zeros::<u8>(at).map_err(e("alloc chunk"))?;
         let p = base.device_ptr(&self.stream).0;
         // SAFETY: buffer k is lens[k].0 values at offs[k], 256-aligned and inside the `at` bytes of
@@ -8391,6 +8440,7 @@ impl Gpu {
         if pos0 + b > st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
+        self.prompt_room(st, pos0, b, net.moe_layers().first().map_or(0, |m| m.used), every)?;
         // BS-14: a prompt (and a verify) reads and writes f16 only.
         self.ensure_f16(st, pos0)?;
         self.kv_grow(st, pos0 + b)?;
@@ -9662,6 +9712,32 @@ impl Gpu {
         l.arg(a).arg(b).arg(&n);
         // SAFETY: a and b each hold n floats.
         unsafe { l.launch(cfg) }.map_err(e("elementwise")).map(|_| ())
+    }
+
+    /// Once a prompt, at its first chunk of `b` rows at `pos0`: the KV its whole length maps and a
+    /// chunk's scratch are counted against what the card has free, and the experts' budget is cut to
+    /// the rest, the coldest going if they hold more. A card with room for both changes nothing.
+    fn prompt_room(&self, st: &State, pos0: usize, b: usize, used: usize, every: bool) -> Result<(), String> {
+        let mut c = self.cache.lock().unwrap();
+        let Some(rows) = c.prompt_rows.filter(|_| c.room_due) else { return Ok(()) };
+        c.room_due = false;
+        let kv: usize = if st.lazy {
+            let bytes = 2 * (pos0 + rows).min(st.cap) * self.cfg.n_kv * self.cfg.head_dim;
+            st.regions.iter().map(|r| r.unmapped_bytes(0, bytes)).sum()
+        } else {
+            0
+        };
+        let n = ChunkFloats::of_rows(&self.cfg, self.experts, used, b, st.cap, !every);
+        let (_, _, arena) = self.chunk_layout(&n, b, used);
+        // WB10: the stored keys the prompt's first chunk allocates for its whole length, as its
+        // attention will ask for them.
+        let end = st.prompt_end.unwrap_or(pos0 + rows).max(pos0 + b);
+        let keys = if n.flash && st.stored.is_none() && st.stored_refused.is_none() && self.stored_keys(st.kv16, end) {
+            stored::Store::bytes(self.layers.len(), end, self.cfg.n_kv, self.sparse_prompt_here(st.kv16))
+        } else {
+            0
+        };
+        c.prompt_room(&self.stream, (kv + arena) as u64 + keys)
     }
 
     /// O-41: a lazily mapped cache holds positions `0..end`: the segments under them not mapped yet
@@ -14775,6 +14851,26 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert!(c.only_the_loan_fits(61), "a miss in the loan's room was copied on the decode thread");
         c.kv_open = false;
         assert!(!c.only_the_loan_fits(61), "a closed loan sent a miss to the copier");
+    }
+
+    #[test]
+    fn a_prompt_that_does_not_fit_beside_the_experts_cuts_their_budget_by_the_shortfall_and_keeps_the_cut() {
+        const M: u64 = 1 << 20;
+        // 6,000 MiB held + 4,000 free, and the prompt's KV, arena and stored keys need 1,000: the
+        // experts may hold 10,000 - 1,000 - ROOM_LEFT_FREE, so a 10,000 MiB budget is cut by the rest.
+        let room = 10_000 * M - 1_000 * M - super::ROOM_LEFT_FREE;
+        let mut c = ExpertCache { asked: 10_000 * M, budget: 10_000 * M, held: 6_000 * M, kv_lends: true, kv_open: true, ..Default::default() };
+        c.room_for_prompt(4_000 * M, 1_000 * M);
+        assert_eq!(c.budget, room, "a prompt short of room left the experts' budget where it was");
+        assert!(c.stats.ran_out_at.is_some(), "a cut for the prompt was not recorded as running out of room");
+        c.kv_give_back(2_000 * M);
+        assert_eq!(c.budget, room, "the KV's loan raised a budget the prompt had cut");
+
+        // STRICT's case: the same card with an 8,000 MiB budget already has the prompt's room.
+        let mut fits = ExpertCache { asked: 8_000 * M, budget: 8_000 * M, held: 6_000 * M, ..Default::default() };
+        fits.room_for_prompt(4_000 * M, 1_000 * M);
+        assert_eq!(fits.budget, 8_000 * M, "a prompt that fits cut the experts' budget");
+        assert!(fits.stats.ran_out_at.is_none(), "a prompt that fits was recorded as running out of room");
     }
 
     #[test]
