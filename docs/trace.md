@@ -3,8 +3,8 @@
 [README](../README.md) · [placement](placement.md) · **trace** · [tune](tune.md) · [bench](bench.md) · [models](models.md) · [status](status.md)
 
 **The thing that makes a placement is never the thing that reports what it did.** `lemur run
---trace` starts lemur as a child process and watches it from outside: the GPU driver, the kernel's
-accounts of memory and I/O, and the stream of tokens as it arrives. It never reads lemur's own
+--trace` starts lemur as a child process and watches it from outside. It reads the GPU driver, the
+kernel's accounts of memory and I/O, and the stream of tokens as it arrives. It never reads lemur's own
 bookkeeping, so a placement that claims VRAM it did not get, or reads from the SSD it says it
 skipped, cannot pass.
 

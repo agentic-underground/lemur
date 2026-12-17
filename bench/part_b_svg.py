@@ -23,7 +23,12 @@ DECODE = [  # (label, ms a token, tok/s, tag, literal that must be in the note)
     ("+ BS-11 / BS-14 expert room", 30.3, 33.0, "arith", "30.3 ms (33.0)"),
     ("+ BS-10 V skip of one half", 26.8, 37.3, "arith; skip share unprobed", "26.8 ms (37.3)"),
 ]
-RIVAL_DECODE = (19.5, "llama.cpp 19.5 tok/s (51.3 ms), measured", "| 121,700 decode | 19.5 tok/s")
+RIVAL_DECODE = (19.5, "llama.cpp 19.5 tok/s (51.3 ms), measured · read 121,700 tokens",
+                "| 121,808 decode | 19.5 tok/s (read 121,700)")
+# llama.cpp's long run read a copy of the document 332 bytes shorter: its figures name its own length.
+RIVAL_READ = [None, "121,700"]  # per panel of the first-token stack: 65,486 read as is, 121,808 not
+SHORTER = ("llama.cpp's run read a copy of this document 108 tokens shorter (121,700); "
+           "lemur's figures are for the full 121,808.")
 
 
 def esc(s):
@@ -81,7 +86,7 @@ def draw_first_token(rows):
     body = [text(20, 30, "STRICT first token, step by step (30B, RTX 3090)", 16, weight=700),
             text(20, 50, "seconds; a range is the note's bracket on lemur's own f16 kernel rate. "
                          "Solid = measured, faded = arithmetic.", 11, DIM)]
-    for p, (title, scale) in enumerate([("65,486 tokens", 200), ("121,700 tokens", 600)]):
+    for p, (title, scale) in enumerate([("65,486 tokens", 200), ("121,808 tokens", 600)]):
         px = LABEL + p * (PLOT + 90)
         body.append(text(px, 78, title, 13, weight=700))
         for tick in range(0, scale + 1, scale // 4):
@@ -95,14 +100,17 @@ def draw_first_token(rows):
             colour = RIVAL if label == "rival" else LEMUR
             body += bar(px, y, px + PLOT * lo / scale, px + PLOT * hi / scale, colour,
                         tag_of(label).startswith(("measured", "llama")))
+            if label == "rival" and RIVAL_READ[p]:
+                num = f"{num} · read {RIVAL_READ[p]} tokens"
             body.append(text(px + PLOT * hi / scale + 6, y + 11, num, 11))
     for i, (label, _) in enumerate(rows):
         y = 92 + 30 * i
         name = label.replace(" (UNVERIFIED fraction)", "").replace("rival", "llama.cpp")
         body.append(text(20, y + 8, name, 12))
         body.append(text(20, y + 20, tag_of(label), 10, DIM))
-    h = 120 + 30 * len(rows)
-    return svg(W, h, body, "STRICT first token at 65,486 and 121,700 tokens, step by step, against llama.cpp")
+    body.append(text(20, 124 + 30 * len(rows), SHORTER, 11, DIM))
+    h = 140 + 30 * len(rows)
+    return svg(W, h, body, "STRICT first token at 65,486 and 121,808 tokens, step by step, against llama.cpp")
 
 
 def draw_decode(note):
@@ -113,7 +121,7 @@ def draw_decode(note):
         sys.exit("refused: the rival's decode figure is no longer in the note")
     W, X0, PLOT, scale = 1100, 330, 600, 100.0
     rows = DECODE
-    body = [text(20, 30, "STRICT decode at 121,700 tokens, step by step (30B, RTX 3090)", 16, weight=700),
+    body = [text(20, 30, "STRICT decode at 121,808 tokens, step by step (30B, RTX 3090)", 16, weight=700),
             text(20, 50, "milliseconds a token, shorter is faster. Solid = measured, faded = arithmetic.",
                  11, DIM)]
     top = 70
@@ -131,8 +139,9 @@ def draw_decode(note):
         body.append(text(W - 30, y + 11, f"{ms:.1f} ms · {toks:.1f} tok/s", 11, anchor="end"))
         body.append(text(20, y + 8, label, 12))
         body.append(text(20, y + 20, tag, 10, DIM))
-    return svg(W, top + 50 + 30 * len(rows), body,
-               "STRICT decode at 121,700 tokens, step by step, against llama.cpp")
+    body.append(text(20, top + 50 + 30 * len(rows), SHORTER, 11, DIM))
+    return svg(W, top + 66 + 30 * len(rows), body,
+               "STRICT decode at 121,808 tokens, step by step, against llama.cpp")
 
 
 def main(argv):

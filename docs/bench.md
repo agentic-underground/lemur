@@ -515,23 +515,23 @@ lemur's to fix.
 
 ## STRICT's prompt attention launches a KV head's blocks together — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `70284fa`, 2026-12-17
 
-**The 30B reaches its first token 21.54 s sooner at 121,700 tokens, with the same text.** STRICT's
+**The 30B reaches its first token 21.54 s sooner at 121,808 tokens, with the same text.** STRICT's
 prompt attention now orders its blocks so that the blocks on the card at once read one KV head's
 keys and values. Its arithmetic is unchanged, and both rows wrote the texts of the `8d10745` table,
 `d13102c9e762` and `a6d2aa836f46`.
 
 The method is the `8d10745` table's, at lemur's own fit with `--experts-file none`: `--vram 48` for
-the 65k row and `--ctx 122880` for the 121,700 row. Greedy, 256 tokens with the end of text ignored,
+the 65k row and `--ctx 122880` for the 121,808 row. Greedy, 256 tokens with the end of text ignored,
 decode timed without lemur's tracer, one hold, each run in a quiet window (other cores' mean under
 1). Each row is the median of 2 runs, where the `8d10745` rows were one run each.
 
 | row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
 |---|---|---|---|---|---|---|
 | 65k | 65,498 | 15 GiB · 15,357 MiB | **41.8** | 41.9 · 41.7 | **88.093 s** | 88.177 · 88.008 |
-| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | **28.85** | 28.8 · 28.9 | **218.712 s** | 218.668 · 218.756 |
+| 121,808 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | **28.85** | 28.8 · 28.9 | **218.712 s** | 218.668 · 218.756 |
 
 Against the `8d10745` table, the first token comes 1.77 s (2.0%) sooner at 65k and 21.54 s (9.0%)
-sooner at 121,700. Decode is unchanged within a run's spread. One traced run a row, as a witness:
+sooner at 121,808. Decode is unchanged within a run's spread. One traced run a row, as a witness:
 40.94 and 27.75 tok/s, first token 86.537 and 220.726 s.
 
 Against llama.cpp's server, whose figures are unchanged and not re-raced:
@@ -539,7 +539,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 - **65k document:** lemur's first token comes at 88.1 s against llama.cpp's 130.0 s, 1.48×. It
   decodes 41.8 tok/s against 22.2, 1.88×. Its 16 tokens are done at about 88.5 s (first token plus
   15 at its decode rate), against llama.cpp's 130.8 s, 1.48×.
-- **121,700-token document:** lemur's first token comes at 218.7 s against llama.cpp's 270.5 s,
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur's first token comes at 218.7 s against llama.cpp's 270.5 s,
   1.24×. It decodes 28.85 tok/s against 19.5, 1.48×. Its 16 tokens are done at about 219.2 s
   against 271.2 s, 1.24×.
 
@@ -547,14 +547,14 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 
 **STRICT's 30B decode attention now runs on the tensor cores, held to f32-class accuracy.** Its
 error against f64 stays within 2× the previous decode kernel's on every measured shape, so on long
-documents its text can change. The texts of the 65k and 121,700 rows and of the chat run were taken
+documents its text can change. The texts of the 65k and 121,808 rows and of the chat run were taken
 again once, on this build: `d13102c9e762`, `a6d2aa836f46` and `0dc3a84c2cf6`, which were
 `8b92b646aabf`, `1cc9910ead80` and `9d18e4263fbe`. The 240 and 1,064 rows keep their texts,
 `fefddb5841ba` and `693fd04dca82`.
 
 The method is the `552b226` table's: `--vram 48`, `--experts-file none`, greedy, 256 tokens with the
 end of text ignored, decode timed without lemur's tracer, one hold, each run in a quiet window (other
-cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows are one run
+cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,808 rows are one run
 each. The experts lemur fitted, and where decode's expert choices ran, are the `552b226` table's: the
 gain is the attention.
 
@@ -563,10 +563,10 @@ gain is the attention.
 | 240 | 240 | 21 GiB · 21,501 MiB | **105.00** | 104.80 · 105.00 · 105.20 | **2.054 s** | 2.054 · 2.053 · 2.128 |
 | 1,064 | 1,008 | 21 GiB · 21,501 MiB | **98.40** | 98.40 · 98.40 · 98.60 | **2.470 s** | 2.470 · 2.467 · 2.485 |
 | 65k | 65,498 | 15 GiB · 15,357 MiB | **41.80** | one run | **89.86 s** | one run |
-| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | **28.90** | one run | **240.252 s** | one run |
+| 121,808 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | **28.90** | one run | **240.252 s** | one run |
 
 Against the `552b226` table, decode is 45.1% faster at 65k (41.80 against 28.80 tok/s) and 63.3%
-faster at 121,700 (28.90 against 17.70), and 2.3% and 3.5% faster at 240 and 1,064. One traced run a
+faster at 121,808 (28.90 against 17.70), and 2.3% and 3.5% faster at 240 and 1,064. One traced run a
 row, as a witness: 92.84, 86.48, 40.83 and 28.22 tok/s. A chat run, twice, decoded 106.2 and 105.6
 tok/s over 399 tokens, its first token 2.499 and 2.504 s after ready.
 
@@ -578,7 +578,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 - **65k document:** lemur decodes 41.80 tok/s against the 22.2 recorded for llama.cpp there, 1.88×,
   and its 16 tokens are done at about 90.2 s (first token plus 15 at its decode rate), against
   llama.cpp's 130.8 s, 1.45×.
-- **121,700-token document:** lemur decodes 28.90 tok/s against llama.cpp's 19.5, 1.48×, and its 16
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur decodes 28.90 tok/s against llama.cpp's 19.5, 1.48×, and its 16
   tokens are done at about 240.8 s against 271.2 s, 1.13×. 22,757 of lemur's 97,920 decode expert
   choices ran on the CPU, as at `552b226`.
 
@@ -587,7 +587,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 **The method changed: decode is now timed without lemur's tracer.** llama.cpp's server carries no
 tracer, and lemur's costs its decode most on short prompts. Measured in this hold, the tracer took
 14.6% of decode at 240 tokens (87.61 tok/s traced, median of 3, against 102.60 untraced), 12.4% at
-1,064 (one traced run, 83.29 against 95.10) and 1.4% at 65k and 121,700 (28.4 against 28.80, and
+1,064 (one traced run, 83.29 against 95.10) and 1.4% at 65k and 121,808 (28.4 against 28.80, and
 17.46 against 17.70). So the short rows' ratios against llama.cpp rise because of the method, not
 the code. The tables below this one were timed with the tracer on, and are marked traced.
 
@@ -595,7 +595,7 @@ Otherwise the method of the `e98d97b` table is unchanged: `--vram 48` and no `--
 `--experts-file none`, greedy, 256 tokens with the end of text ignored, one hold, each run in a quiet
 window (other cores' mean under 1). Decode and the first token are lemur's own timing line, from a
 ready model to the first token and decode from there. The 240 and 1,064 rows are medians of 3; the
-65k and 121,700 rows are one run each. Every text, traced or not, is byte for byte the text of the
+65k and 121,808 rows are one run each. Every text, traced or not, is byte for byte the text of the
 `e98d97b` table for its row.
 
 | row | prompt tokens | experts fitted (lemur's budget · held) | decode tok/s | runs | ready → first token | runs |
@@ -603,17 +603,17 @@ ready model to the first token and decode from there. The 240 and 1,064 rows are
 | 240 | 240 | 21 GiB · 21,501 MiB | **102.60** | 102.70 · 102.50 · 102.60 | **2.066 s** | 2.099 · 2.066 · 2.049 |
 | 1,064 | 1,008 | 21 GiB · 21,501 MiB | **95.10** | 96.50 · 95.10 · 94.10 | **2.470 s** | 2.539 · 2.470 · 2.458 |
 | 65k | 65,498 | 15 GiB · 15,357 MiB | 28.80 | one run | 90.723 s | one run |
-| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 17.70 | one run | 243.617 s | one run |
+| 121,808 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 17.70 | one run | 243.617 s | one run |
 
 Traced, as the `e98d97b` table was, this build's long rows are the gain the code made: decode at 65k
-9.1% faster (28.4 against 26.02 tok/s) and at 121,700 14.4% faster (17.46 against 15.26). The 240
+9.1% faster (28.4 against 26.02 tok/s) and at 121,808 14.4% faster (17.46 against 15.26). The 240
 and 1,064 rows traced are level within the spread of traced rounds: 87.61 against 89.76 and 83.29
 against 83.57 tok/s. The rows moved with everything that landed on main since `e98d97b`: decode
 attention scoring a position and head in one thread with no shuffles, its softmax running a warp a
 head right after that head's scores, and the prompt's share of expert heat halving every 8 decode
 tokens, so the experts decode keeps choosing win the card. First tokens are within 2% of the
 `e98d97b` table. At 240 and 1,064 tokens decode's warm fill copied 1,085 and 1,011 experts (5,187
-and 4,833 MiB) after the first token, none of them late; at 65k it copied 4 (19 MiB) and at 121,700
+and 4,833 MiB) after the first token, none of them late; at 65k it copied 4 (19 MiB) and at 121,808
 none.
 
 Against llama.cpp's server, whose figures are unchanged and not re-raced:
@@ -624,7 +624,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 - **65k document:** lemur's 16 tokens are done at about 91.2 s (first token plus 15 at its decode
   rate), against llama.cpp's 130.8 s, 1.43×; it decodes 28.80 tok/s against the 22.2 recorded for
   llama.cpp there, 1.30×.
-- **121,700-token document:** lemur's 16 tokens are done first, at about 244.5 s against 271.2 s
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur's 16 tokens are done first, at about 244.5 s against 271.2 s
   (1.11×), because its first token comes sooner; llama.cpp still decodes 1.10× faster, 19.5 against
   17.70 tok/s. 22,757 of lemur's 97,920 decode expert choices ran on the CPU, against 33,991 at
   `e98d97b`.
@@ -633,7 +633,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 
 The method of the `a81a283` table below, unchanged: `--vram 48` and no `--vram-experts`,
 `--experts-file none`, greedy, 256 tokens with the end of text ignored, one hold, each run in a quiet
-window (other cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows
+window (other cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,808 rows
 are one run each. Every text is byte for byte the text of the `a81a283` table for its row, the same in
 every run.
 
@@ -642,14 +642,14 @@ every run.
 | 240 | 240 | 21 GiB · 21,501 MiB | **89.76** | 88.43 · 89.76 · 90.43 | **2.038 s** | 2.004 · 2.050 · 2.038 |
 | 1,064 | 1,008 | 21 GiB · 21,501 MiB | **83.57** | 82.13 · 83.76 · 83.57 | **2.442 s** | 2.417 · 2.442 · 2.473 |
 | 65k | 65,498 | 15 GiB · 15,357 MiB | 26.02 | one run | 91.116 s | one run |
-| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 15.26 | one run | 242.872 s | one run |
+| 121,808 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 15.26 | one run | 242.872 s | one run |
 
-Decode is faster on every row: 240 from 86.57, 1,064 from 81.45, 65k from 23.96 and 121,700 from 14.05
+Decode is faster on every row: 240 from 86.57, 1,064 from 81.45, 65k from 23.96 and 121,808 from 14.05
 tok/s. The rows moved with everything that landed on main since `a81a283`, which includes decode
 attention's combine reading its runs a tile at a time, decode attention fitting more blocks on each
 multiprocessor, and the coldest resident expert coming from an ordered index. First tokens are within
 2% of the `a81a283` table either way. At 240 and 1,064 tokens decode's warm fill copied 1,085 and
-1,011 experts (5,187 and 4,833 MiB) after the first token, 0 and 4 of them late; at 65k and 121,700 it
+1,011 experts (5,187 and 4,833 MiB) after the first token, 0 and 4 of them late; at 65k and 121,808 it
 copied none.
 
 Against llama.cpp's server, whose figures are unchanged and not re-raced:
@@ -660,7 +660,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 - **65k document:** lemur's 16 tokens are done at about 91.7 s (first token plus 15 at its decode
   rate), against llama.cpp's 130.8 s, 1.43×; it decodes 26.02 tok/s against the 22.2 recorded for
   llama.cpp there.
-- **121,700-token document:** lemur's 16 tokens are done first, at about 243.9 s against 271.2 s
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur's 16 tokens are done first, at about 243.9 s against 271.2 s
   (1.11×), because its first token comes sooner; llama.cpp still decodes 1.28× faster, 19.5 against
   15.26 tok/s. 33,991 of lemur's 97,920 decode expert choices ran on the CPU.
 
@@ -668,7 +668,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 
 The method of the `9a927c7` table below, unchanged: `--vram 48` and no `--vram-experts`,
 `--experts-file none`, greedy, 256 tokens with the end of text ignored, one hold, each run in a quiet
-window (other cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,700
+window (other cores' mean under 1). The 240 and 1,064 rows are medians of 3; the 65k and 121,808
 rows are one run each. Every text is STRICT's reference text for its row, the same in every run.
 
 The 1,064 row's text differs from the one recorded at `9a927c7`, and the cause is known: from
@@ -687,10 +687,10 @@ text, and the warm fill does not change it.
 | 240 | 240 | 21 GiB · 21,501 MiB | **86.57** | 84.55 · 86.57 · 89.63 | **2.057 s** | 2.057 · 2.058 · 2.052 |
 | 1,064 | 1,008 | 21 GiB · 21,501 MiB | **81.45** | 81.45 · 80.54 · 83.34 | **2.407 s** | 2.427 · 2.407 · 2.380 |
 | 65k | 65,498 | 15 GiB · 15,357 MiB | 23.96 | one run | 90.923 s | one run |
-| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 14.05 | one run | 243.745 s | one run |
+| 121,808 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 14.05 | one run | 243.745 s | one run |
 
 At 240 and 1,064 tokens decode's warm fill copied 1,085 and 1,011 experts (5,187 and 4,833 MiB)
-after the first token, 0 and 3 of them late, until the budget was full. At 65k and 121,700 it copied none: the budget is already full when
+after the first token, 0 and 3 of them late, until the budget was full. At 65k and 121,808 it copied none: the budget is already full when
 decode starts. Those two rows moved with everything that landed on main since `9a927c7`, not with the
 warm fill.
 
@@ -702,7 +702,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 - **65k document:** lemur is ahead. Its 16 tokens are done at about 91.5 s (first token plus 15 at
   its decode rate), against llama.cpp's 130.8 s, 1.43×; it decodes 23.96 tok/s against the 22.2
   recorded for llama.cpp there.
-- **121,700-token document:** lemur's 16 tokens are done first, at about 244.8 s against 271.2 s
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur's 16 tokens are done first, at about 244.8 s against 271.2 s
   (1.11×), because its first token comes sooner; llama.cpp still decodes 1.39× faster, 19.5 against
   14.05 tok/s. 33,991 of lemur's 97,920 decode expert choices ran on the CPU.
 
@@ -711,9 +711,9 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced:
 Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server, run as the README
 gives it: `--vram 48` and no `--vram-experts`, so lemur fits as many GiB of experts as fit beside all
 48 layers and the prompt's attention cache, and says how many. `--experts-file none`, greedy, 256
-tokens with the end of text ignored, the 65k and 121,700 rows with lemur applying the chat template.
+tokens with the end of text ignored, the 65k and 121,808 rows with lemur applying the chat template.
 Each row is one hold, each run in a quiet window (other cores' mean under 1).
-The 240 and 1,064 rows are medians of 3; the 65k and 121,700 rows are one run each. Every text is
+The 240 and 1,064 rows are medians of 3; the 65k and 121,808 rows are one run each. Every text is
 the same as STRICT's at `ea8b244` for its row. The only code between `9a927c7` and this release is
 the WARP-only fix to the experts the CPU runs beside the card, which STRICT does not run.
 
@@ -722,7 +722,7 @@ the WARP-only fix to the experts the CPU runs beside the card, which STRICT does
 | 240 | 240 | 21 GiB · 16,308 MiB | **64.72** | 61.60 · 64.72 · 66.47 | **2.185 s** | 2.134 · 2.185 · 2.198 |
 | 1,064 | 1,008 | 21 GiB · 16,667 MiB | **59.32** | 55.41 · 60.31 · 59.32 | **2.548 s** | 2.556 · 2.548 · 2.490 |
 | 65k | 65,498 | 15 GiB · 15,357 MiB | 18.84 | one run | 167.717 s | one run |
-| 121,700 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 11.27 | one run | 499.863 s | one run |
+| 121,808 | 121,820 (`--ctx 122880`) | 10 GiB · 10,236 MiB | 11.27 | one run | 499.863 s | one run |
 
 Against llama.cpp's server, whose figures are unchanged and not re-raced (`--n-cpu-moe 34`, about
 10 GB of the model on the card, at 240 and 1,008 tokens; the long-document runs as recorded below):
@@ -733,7 +733,7 @@ Against llama.cpp's server, whose figures are unchanged and not re-raced (`--n-c
 - **65k document:** lemur is behind. Its first token comes at 167.7 s, after llama.cpp has finished
   its 16 tokens at 130.8 s, and its own 16 are done at 168.5 s (first token plus 15 at its decode
   rate), 1.29× llama.cpp's time.
-- **121,700-token document:** lemur is behind. llama.cpp decodes 1.73× faster, 19.5 against 11.27
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur is behind. llama.cpp decodes 1.73× faster, 19.5 against 11.27
   tok/s: lemur's fit leaves room for 10 GiB of experts beside the attention cache, and 35,104 of its
   decode's 97,920 expert choices run on the CPU. Its 16 tokens are done at 501.2 s, 1.85× llama.cpp's
   271.2 s.
@@ -1467,7 +1467,7 @@ builds alternated over 3 rounds under an exclusive hold on the card, with nothin
 | `a81a283` | 87.0 · 88.8 · 87.9 | **87.9** | 2,063 of 54,912 | 1,022 (4,886 MiB) | the same, byte for byte |
 
 **Decode is 1.27× faster after the board's 1,008-token prompt, with the text byte-identical in all
-six runs.** At 65k and 121,700 tokens, and on the RTX 3060 12 GB, the room for experts is already
+six runs.** At 65k and 121,808 tokens, and on the RTX 3060 12 GB, the room for experts is already
 full when decode starts, so the background copier has nothing to copy there; those rows are not
 re-timed here. The scoreboard's rows move after a timing hold of their own.
 
@@ -1517,17 +1517,13 @@ byte-identical to STRICT's; that is not guaranteed in general, since level 1 is 
 runtimes find the fact; where their texts part, at the 12th token, the two choices are a near-tie
 in llama.cpp's own scores (see [status](status.md)). Level 1 is `--warp-speed=1`.
 
-## A 121,700-token document at STRICT and at WARP level 1, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `a9fb321`, 2026-12-12
+## A 121,808-token document at STRICT and at WARP level 1, beta — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur `a9fb321`, 2026-12-12
 
 Qwen3-30B-A3B Q8_0 on one RTX 3090 (24 GB) of the server. The document is built as for the 65,486-
-and 121,808-token runs above, with the fact in its first sentence, and runs to 121,700 tokens. lemur is `a9fb321`, a branch build whose every change is on main. Past 40,960 tokens
-lemur turns YaRN on by itself (factor 4 over 32,768), and 121,700 is inside the 131,072 positions
+and 121,808-token runs above, with the fact in its first sentence, and runs to 121,808 tokens. lemur is `a9fb321`, a branch build whose every change is on main. Past 40,960 tokens
+lemur turns YaRN on by itself (factor 4 over 32,768), and 121,808 is inside the 131,072 positions
 that reaches. Each run asked for 21 GiB of experts on the card and wrote 16 tokens; one run each.
 The check that refuses a length the card cannot hold before anything loads let both runs through.
-
-The prompt length is derived, not counted directly: it is lemur's count of expert choices, less
-the 5,760 made in decode, divided by the 384 a token makes (48 layers, 8 experts each). The same
-arithmetic on the 65,486-token document above gives exactly 65,486.
 
 | arm | first token | decode tok/s, 16 tokens | experts that fitted on the card | decode's expert choices on the CPU |
 |---|---|---|---|---|
@@ -1539,9 +1535,9 @@ figure out what". Level 1 reaches the first token 3.7× sooner. Decode is slow a
 the attention cache takes most of the card: only about 10 GiB of the 21 GiB of experts asked for
 fitted beside it, so more than half of decode's expert choices ran on the CPU.
 
-**llama.cpp on the same document.** llama.cpp at build `aa16847`, offline, with `-ngl 999
---n-cpu-moe 34`, YaRN factor 4 over 32,768 and `-c 122880`, on the same card; one run. It counted
-the prompt at 121,700 tokens, which confirms lemur's derived count. It found the fact, and its 16
+**llama.cpp on a copy of the document.** llama.cpp at build `aa16847`, offline, with `-ngl 999
+--n-cpu-moe 34`, YaRN factor 4 over 32,768 and `-c 122880`, on the same card; one run. It read
+a copy of the document 108 tokens shorter, 121,700 tokens by its own count, with the same fact and question. It found the fact, and its 16
 tokens equal lemur's at STRICT and at level 1. It read the prompt in 270.5 s (449.9 tok/s) and
 decoded at 19.5 tok/s, 271.2 s for the whole answer by its own timing. On the same basis lemur's 16
 tokens took about 137.1 s at level 1 (the first token plus 15 at 10.2 tok/s) and about 504.1 s at
@@ -1552,6 +1548,8 @@ STRICT.
 | lemur WARP level 1 (beta, opt-in) | **about 137.1 s** | 2.0× sooner | 10.2 |
 | llama.cpp | 271.2 s | — | **19.5** |
 | lemur STRICT (default) | about 504.1 s | 1.9× later | 10.3 |
+
+llama.cpp's run read a copy of this document 108 tokens shorter (121,700); lemur's figures are for the full 121,808.
 
 **Level 1 finishes about 2.0× sooner than llama.cpp; STRICT is still behind it, and llama.cpp
 decodes 1.9× faster at this length.** The placements differ: lemur asked for 21 GiB of experts and

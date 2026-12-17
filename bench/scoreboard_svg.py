@@ -31,6 +31,10 @@ L1_30B_OLD = "WARP L1 (beta, opt-in) · n04 loops · traced, older build"
 FIT = "lemur 8d10745 · STRICT own fit, --vram 48"
 # The long-document STRICT rows are a later hold, median of 2, at the same own fit.
 LONG_FIT = "lemur 70284fa · STRICT own fit"
+# llama.cpp's long run read a copy of the document 332 bytes shorter: its bars name its own length.
+LLAMA_SHORT = "read 121,700 tokens"
+SHORTER = ("llama.cpp's run read a copy of this document 108 tokens shorter (121,700); "
+           "lemur's figures are for the full 121,808.")
 
 # One row: (title, lemur commit line, higher_is_better, [(runtime, value, label)]).
 # runtime is lemur, warp, llama, vllm or ov. label is drawn after the number; "" for none.
@@ -47,8 +51,8 @@ DECODE = [
      [("lemur", 98.40, "STRICT (default)"), ("warp", 132.7, L9_OLD), ("llama", 29.6, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 3,840 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
      [("lemur", 31.9, "STRICT (default)"), ("warp", 123.3, L9), ("llama", 29.4, "")]),
-    (f"Qwen3-30B-A3B · {CARD} · after 121,700 tokens", LONG_FIT + " · median of 2 · L1 at a9fb321, 1 run", True,
-     [("lemur", 28.85, "STRICT (default)"), ("warp", 10.2, L1_30B_OLD), ("llama", 19.5, "")]),
+    (f"Qwen3-30B-A3B · {CARD} · after 121,808 tokens", LONG_FIT + " · median of 2 · L1 at a9fb321, 1 run", True,
+     [("lemur", 28.85, "STRICT (default)"), ("warp", 10.2, L1_30B_OLD), ("llama", 19.5, LLAMA_SHORT)]),
     ("Qwen3-30B-A3B (31 GB) · RTX 3060 12 GB", "lemur 3e9d9f6", True,
      [("lemur", 50.9, "STRICT (default)"), ("llama", 26.7, "")]),
 ]
@@ -73,13 +77,13 @@ FIRST = [
 ]
 # lemur's long-document times are its first token plus 15 tokens at its decode rate; llama.cpp's is
 # its own timing of the whole 16-token answer, one run. STRICT is the median of 2: at 65,486 tokens
-# 88.093 s plus 15 at 41.8 tok/s, and at 121,700 tokens 218.712 s plus 15 at 28.85 tok/s, decode
+# 88.093 s plus 15 at 41.8 tok/s, and at 121,808 tokens 218.712 s plus 15 at 28.85 tok/s, decode
 # timed untraced. WARP L1 is one run.
 LONG = [
     ("65,486-token document", f"{LONG_FIT} · L1 at a9fb321 · first token + 15 at its decode rate", False,
      [("lemur", 88.5, "STRICT (default) · median of 2"), ("warp", 53.6, L1_30B_OLD), ("llama", 130.8, "")]),
-    ("121,700-token document", f"{LONG_FIT} · L1 at a9fb321 · first token + 15 at its decode rate", False,
-     [("lemur", 219.2, "STRICT (default) · median of 2"), ("warp", 137.1, L1_30B_OLD), ("llama", 271.2, "")]),
+    ("121,808-token document", f"{LONG_FIT} · L1 at a9fb321 · first token + 15 at its decode rate", False,
+     [("lemur", 219.2, "STRICT (default) · median of 2"), ("warp", 137.1, L1_30B_OLD), ("llama", 271.2, LLAMA_SHORT)]),
 ]
 SECTIONS = [
     ("Writing the answer — tokens per second, higher is better", DECODE, "tps"),
@@ -171,7 +175,8 @@ def draw():
             out.append(f'<line x1="{X0:.1f}" y1="{grid:.1f}" x2="{RX:.1f}" y2="{grid:.1f}" class="grid"/>')
             T = grid + 27
         y = grid + 42
-    H = grid + 68
+    out.append(t(X0, grid + 26, SHORTER, "tm"))
+    H = grid + 84
     return out, H
 
 
@@ -200,7 +205,7 @@ def alt():
             "default; a WARP bar is an opt-in level in beta. Writing the answer, tokens per second: "
             + "; ".join(d) + ". Reading the prompt: " + "; ".join(p) + ". Seconds to the 30B's first token: "
             + "; ".join(f) + ". Long documents on the 30B, seconds until 16 tokens are done, one run each unless marked: "
-            + "; ".join(g) + ".")
+            + "; ".join(g) + ". " + SHORTER)
     # The alt text lands in the README, which names no commits; the picture and bench.md carry them.
     text = re.sub(r" at [0-9a-f]{7}\b", "", text)
     if re.search(r"\b[0-9a-f]{7}\b", text):

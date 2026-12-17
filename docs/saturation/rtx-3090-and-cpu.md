@@ -3,7 +3,7 @@
 # RTX 3090 + Core i9-13900F: the card and the CPU together
 
 With the CPU running the experts the card does not hold, the 30B's ceiling rises by about 10%, to
-299.9 tok/s after 240 tokens and 64.2 at 121,700. STRICT reaches 33.4% to 44.9% of it (indicative,
+299.9 tok/s after 240 tokens and 64.2 at 121,808. STRICT reaches 33.4% to 44.9% of it (indicative,
 one run, a sweep of lemur's main on 2026-12-17). The gap is not in the split: at lemur's placement
 the card's own reads are the longest term.
 
@@ -30,7 +30,7 @@ weights it holds and the whole cache; the CPU reads the rest from RAM. The best 
 which both finish together, and that time is the ceiling. Because the cache lives on the card, the
 best split moves toward the CPU as the context grows.
 
-**The CPU raises the ceiling at every length**, by 10% at 240 tokens and 10% at 121,700. The split
+**The CPU raises the ceiling at every length**, by 10% at 240 tokens and 10% at 121,808. The split
 assumes the card can hold its share of the experts a token chooses.
 
 > [!NOTE]
@@ -49,10 +49,10 @@ assumes the card can hold its share of the experts a token chooses.
 
 At lemur's placement the card's own reads are the longest term, and the CPU's share costs it under a
 third of that. §2 asks what the best possible split allows; this section asks what lemur's own split
-allows. Each gives a share for the same run, 44.9% and 47.8% at 121,700.
+allows. Each gives a share for the same run, 44.9% and 47.8% at 121,808.
 
 The sweep's run records where each expert choice went: lemur kept 75.6% of a token's choices on
-the card at 121,700 tokens. Each term below is that share of the bytes, read at its own rate.
+the card at 121,808 tokens. Each term below is that share of the bytes, read at its own rate.
 
 | context | the card's reads | copies over the link | the CPU's reads from RAM | ceiling, overlapped | if they ran one after another | achieved |
 |---|---:|---|---|---:|---:|---|
@@ -61,7 +61,7 @@ the card at 121,700 tokens. Each term below is that share of the bytes, read at 
 
 ## 4. The first token
 
-The card's floors are on [one RTX 3090](rtx-3090.md): at 121,700 tokens, 86.9 s of compute and
+The card's floors are on [one RTX 3090](rtx-3090.md): at 121,808 tokens, 86.9 s of compute and
 138.5 s of expert copies over the link, against 219.4 s achieved. Over that run, prompt and 255
 decoded tokens together, the CPU ran 103,470 expert choices, 22,757 of them in decode. Its floor needs the CPU's multiply rate, which is not yet measured.
 
@@ -72,6 +72,6 @@ Long decode is bound by the cache read on the card; short decode is far from bot
 | where | the gap | what it implies |
 |---|---|---|
 | 30B decode after 240 | 34.7% of the split ceiling, 6.27 ms a token unused | short decode is far from both bandwidths: the time goes somewhere other than reading bytes |
-| 30B decode at 121,700 | 44.9% of the split ceiling | the cache read on the card is the longest term, so long decode is cache-read bound |
-| the split itself | 27.5% of expert bytes on the card is best at 121,700, against 75.6% of choices lemur kept there | moving experts to the CPU shortens the card's term, but only from 16.62 to 15.57 ms at best |
+| 30B decode at 121,808 | 44.9% of the split ceiling | the cache read on the card is the longest term, so long decode is cache-read bound |
+| the split itself | 27.5% of expert bytes on the card is best at 121,808, against 75.6% of choices lemur kept there | moving experts to the CPU shortens the card's term, but only from 16.62 to 15.57 ms at best |
 | system RAM | SPEC, unmeasured | measuring it moves every ceiling on this page |

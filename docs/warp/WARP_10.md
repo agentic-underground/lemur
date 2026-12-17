@@ -56,7 +56,7 @@ zero degenerate outputs. [gearbox · level 10][level]
 
 ![WARP level 10 against STRICT and the rivals](WARP_10-speed.svg)
 
-These bars are level 10's own, timed in the same hold as levels 8 and 9. At 240 and 1,064 prompt tokens it decodes 150.0 and 149.0 tok/s against STRICT's 104.6 and 98.6, 43% and 51% faster. At 65k tokens its first token comes 47.9 s after ready against STRICT's 90.0 s, and it decodes 28.7 against 42.1 tok/s; at 121,700, 119.9 against 240.1 s, and 17.7 against 29.0 tok/s. At long context a warp level buys the first token, not decode. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 10 is timed and captured again on one sidecar when the shared sidecar changes.
+These bars are level 10's own, timed in the same hold as levels 8 and 9. At 240 and 1,064 prompt tokens it decodes 150.0 and 149.0 tok/s against STRICT's 104.6 and 98.6, 43% and 51% faster. At 65k tokens its first token comes 47.9 s after ready against STRICT's 90.0 s, and it decodes 28.7 against 42.1 tok/s; at 121,808, 119.9 against 240.1 s, and 17.7 against 29.0 tok/s. At long context a warp level buys the first token, not decode. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 10 is timed and captured again on one sidecar when the shared sidecar changes.
 
 ## Sense rail
 

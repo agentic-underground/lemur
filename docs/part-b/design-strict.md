@@ -18,7 +18,7 @@ measurement. Nothing was run on a card.
 ## 1. Five findings that set the order
 
 1. **The rival is not attention-bound; lemur is.** llama.cpp's first token grows almost linearly:
-   25.5 s at 16,245 tokens, 50.2 s at 32,640, 130.0 s at 65,486, 270.5 s at 121,700 (measured,
+   25.5 s at 16,245 tokens, 50.2 s at 32,640, 130.0 s at 65,486, 270.5 s at 121,700, a copy of the long document 108 tokens shorter (measured,
    LONG GROUND and DECISIONS). A two-point fit `T = aP + bP^2` puts **58-77% of its 270.5 s in the
    linear term** (1.29-1.71 ms a token), i.e. in expert work with 34 layers' experts on the CPU
    (`--n-cpu-moe 34`), and only 63-114 s in attention (arith; three fits, they disagree, so this is a
@@ -27,19 +27,19 @@ measurement. Nothing was run on a card.
    linear term by 1.6-2.2x. Every long first-token row is lost in one kernel.**
 2. **That kernel cannot be saved on the CUDA cores.** The SM runs at 1,410-1,500 MHz under load
    (measured, LONG flash2), 86% of the 1,695 MHz the whitepaper rates are quoted at. The FP32 peak is
-   then 30.6 TFLOP/s, so 5.82 PFLOP at 121,700 takes **190 s at 100% efficiency**, and tying the rival
+   then 30.6 TFLOP/s, so 5.82 PFLOP at 121,808 takes **190 s at 100% efficiency**, and tying the rival
    needs attention at 34.3 TFLOP/s (arith). STRICT prefill attention must move to the tensor cores
    with fp32-level accuracy. A SIMT rewrite (scope SB8) is closed.
 3. **The existing f16 tensor kernel has an unprobed long-row hazard that is not the f16 inputs.**
    `attn_mma_body` chains one f32 accumulator through every key tile of a row
    (`mma16816(o[j], pf, b0, b1)` in the key loop, `gpu.rs` ~2440): **7,606 chained in-`mma`
-   additions per row at 121,700** (arith). On V100, T4 and A100 the `mma` accumulate rounds toward
+   additions per row at 121,808** (arith). On V100, T4 and A100 the `mma` accumulate rounds toward
    zero and does not normalise between products (Fasi et al., acquire-2 card 3); sm_86 is untested.
    If it truncates, same-sign terms lose up to 7,606 x 2^-24 = **4.5e-4 relative, as a bias**. The
    fix costs 1/128 of the kernel's work: a zeroed accumulator per key tile, folded into an f32
    register on the CUDA cores with round-to-nearest (Ootomo and Yokota section 3.2).
 4. **STRICT has an error budget, and nobody has measured it.** Two brackets exist: a reordered sum
-   with worst error 1.17e-6 of the largest output kept the text at 65k and 121,700 (G25, measured);
+   with worst error 1.17e-6 of the largest output kept the text at 65k and 121,808 (G25, measured);
    f16 inputs at 2^-11 = 4.9e-4 changed 10 of 31 texts (G14, measured). The threshold lies between
    and decides every item below. One probe prices them all before anything is built (BS-02).
 5. **Attention precision can follow attention mass.** A key tile that holds 1e-6 of a row's softmax
@@ -60,14 +60,16 @@ Rates: tensor f16 with f32 accumulate 71 nominal / 60.9 at the measured clock; f
 | 16,245 first token | 25.5 s (seed 0, n=4) | 45.15 s at `3687fe4`, `--vram-experts 8`; **no figure on current main** | not attention (7.2 s at 14.5 TF); the linear part, ~2.3 ms a token at that placement | attention 1.7 s + GEMMs 1.5 s + one pass of experts over the link 2.5 s = **~6-8 s** | 1.8x behind on the old figure | BS-15 (measure), BS-06, BS-07, BS-05, Part A G01-G07 |
 | 32,640 first token | 50.2 s (n=1) | none since chunked prefill | attention 28.9 s at 14.5 TF + linear ~26 s (0.79 ms a token) | 6.9 + 2.9 + ~5 = **~15 s** | unknown; arith says ~55 s, level | BS-15, BS-05, BS-06, BS-07 |
 | 65,486 first token | 130.0 s | 167.3-168.3 s | attention 116.4 s (69%), expert GEMMs 22.0, card idle 11.8, dense GEMMs 10.8, copies 2.3 (measured) | 27.6 + 5.9 + ~5 = **~39 s** | 1.29x behind | BS-05 alone wins it (93-111 s); then BS-06, BS-07, BS-08 |
-| 121,700 first token | 270.5 s | 500-504 s | attention ~402 s (arith at 14.5 TF), remainder ~101 s | 95.5 + 10.9 + ~10 = **~117 s** (warp 1 today: 135.7 s) | 1.86x behind | BS-05 + BS-06 together (205-265 s); then BS-07, BS-08 |
+| 121,808 first token | 270.5 s (read 121,700) | 500-504 s | attention ~402 s (arith at 14.5 TF), remainder ~101 s | 95.5 + 10.9 + ~10 = **~117 s** (warp 1 today: 135.7 s) | 1.86x behind | BS-05 + BS-06 together (205-265 s); then BS-07, BS-08 |
 | 65,486 decode | 22.2 tok/s | 18.7 (single run) | decode attention at ~200 GB/s | 7.6 ms KV + 16.3 ms rest = **42 tok/s** | 0.84x | BS-01 wins it (30.9 measured at warp 1); BS-09 |
-| 121,700 decode | 19.5 tok/s | 10.8-10.9 | attention ~72 ms of 92.6 ms | 14.1 ms KV + 16.3 ms rest = **33 tok/s**; 37 with half of V skipped | 0.55x | BS-01 (20.0 measured), BS-03 (-10.5 ms), BS-09, BS-10, BS-11, BS-12 |
+| 121,808 decode | 19.5 tok/s (read 121,700) | 10.8-10.9 | attention ~72 ms of 92.6 ms | 14.1 ms KV + 16.3 ms rest = **33 tok/s**; 37 with half of V skipped | 0.55x | BS-01 (20.0 measured), BS-03 (-10.5 ms), BS-09, BS-10, BS-11, BS-12 |
+llama.cpp's run read a copy of this document 108 tokens shorter (121,700); lemur's figures are for the full 121,808.
+
 | vLLM, OpenVINO, any long row | no 30B record; no long-document record on the 0.6B either | - | - | - | - | nothing to design against until a row is recorded |
 
 **First-token stack (arith; ranges carry the unmeasured rate of lemur's own f16 kernel, 43-61 TFLOP/s, INV-27):**
 
-| | 65,486 | 121,700 |
+| | 65,486 | 121,808 |
 |---|---|---|
 | today | 168.3 s | 502.6 s |
 | + BS-05 double-f16 attention, every tile fine | 93-111 | 244-304 |
@@ -76,7 +78,7 @@ Rates: tensor f16 with f32 accumulate 71 nominal / 60.9 at the measured clock; f
 | + BS-08 tiers at a fine fraction of 0.2 (UNVERIFIED fraction) | 50-62 | 146-189 |
 | rival | 130.0 | 270.5 |
 
-**Decode stack at 121,700 (arith on measured parts):** today 92.6 ms (10.8 tok/s); BS-01 50.0 ms
+**Decode stack at 121,808 (arith on measured parts):** today 92.6 ms (10.8 tok/s); BS-01 50.0 ms
 (20.0, measured at warp 1); BS-03 finds the 10.5 ms no bench shows: 39.5 ms (25.3); BS-09 at
 850 GB/s: 33.9 ms (29.5); BS-11/BS-14 give expert room back: toward 30.3 ms (33.0); BS-10 at a V skip
 of one half: 26.8 ms (37.3). BS-12 (verified drafting) multiplies whatever is left by the accepted
@@ -122,7 +124,7 @@ Phenomenon: successive approximation (an ADC reads the coarse bits and spends fi
 where the coarse reading leaves doubt) and adaptive mesh refinement. Softmax is a Boltzmann
 distribution; states many kT above the ground state are not populated at f32 resolution.
 Counter-phenomenon: softmax dilutes as the support grows (Scalable-Softmax, acquire-1 C06), so `g`
-may be near 1 at 121,700. Then BS-08 costs nothing and gains nothing; BS-04 measures `g` first.
+may be near 1 at 121,808. Then BS-08 costs nothing and gains nothing; BS-04 measures `g` first.
 
 ### 3.3 Sliced int8 GEMMs (BS-06): the weights are already one exact digit
 A Q8_0 weight is one int8 times a per-32-block f16 scale. Write each 32-block of the f32 activation
@@ -141,14 +143,14 @@ Chunk `c+1` at layer `L` needs only layer `L`'s K and V for chunks `<= c`, which
 chunk `c` has passed layer `L`'s projections. So (chunk c, layer L+1) and (chunk c+1, layer L) are
 independent, and the card can attend for one while the CPU runs the other's CPU experts. Rows are
 chunk-invariant to the bit (`qwen3.rs` test at ~4950), so this is bit-exact. It hides the measured
-11.8 s of card idle at 65k (22 s at 121,700 by proportion, arith) under attention.
+11.8 s of card idle at 65k (22 s at 121,808 by proportion, arith) under attention.
 Phenomenon: the hyperplane (wavefront) method for loop nests with dependences on two axes.
 
 ### 3.5 Decode: one stream, live values only (BS-09, BS-10)
 - **To bandwidth.** G25 reads at 603 GB/s. Remaining shape changes: K and V of a position
   co-located (one stream and one TLB walk instead of two); 32-byte loads; 164 equal-work CTAs
   (two an SM) with the merge done by the last CTA instead of a combine launch (Lean Attention,
-  acquire-1 C04; Stream-K, C23). 19.8 -> 14.1 ms a token at 121,700 (arith, if INV-1 gives 850).
+  acquire-1 C04; Stream-K, C23). 19.8 -> 14.1 ms a token at 121,808 (arith, if INV-1 gives 850).
 - **Live V.** A decode token must read every K (124.6 MB a layer) to know the scores, but it need
   not read a V block whose total weight, for all 8 query heads that share the KV head, is below
   f32 resolution. A first tiny pass over the sink and the last 1,024 positions gives a lower bound
@@ -158,8 +160,8 @@ Phenomenon: the hyperplane (wavefront) method for loop nests with dependences on
   coarse read says so" (acquire-2 card 18), made certified instead of heuristic.
 
 ### 3.6 Lossy science, made exact by a verifier (BS-12)
-Greedy-verified drafting keeps text identical by construction, and at 121,700 the regime favours it:
-a verify of several rows can read the 11.96 GB of KV **once**, so attention per accepted token is
+Greedy-verified drafting keeps text identical by construction, and at 121,808 the regime favours it:
+a verify of several rows can read the 11.98 GB of KV (computed: 96 KiB × 121,820 tokens held) **once**, so attention per accepted token is
 14.1 / (accepted run) ms (arith). lemur ships prompt-lookup drafting, off by default "because on the
 30B it decodes at half the speed of one token at a time" (`main.rs:86`); that is a short-context
 judgement. Stage two makes every lossy long-context idea the acquirers carded STRICT-legal **as a
@@ -176,27 +178,27 @@ INV-1-INV-20 are in `scope-strict.md` section 2. Changes and additions:
 
 | id | assumption | status | probe |
 |---|---|---|---|
-| INV-9 | no clock or power throttling | **answered in part**: 1,410-1,500 MHz under load (measured), 86% of the rated boost clock. Every compute floor in the brief is 14% optimistic | clocks and power sampled through a 121,700 prefill (BS-02) |
+| INV-9 | no clock or power throttling | **answered in part**: 1,410-1,500 MHz under load (measured), 86% of the rated boost clock. Every compute floor in the brief is 14% optimistic | clocks and power sampled through a 121,808 prefill (BS-02) |
 | INV-11 | tensor rates | **closed by source**: 142 / 71 / 284 for f16-acc / f32-acc / int8 (whitepaper Table 9, acquire-1 C07). The brief's 82 s is the f32-accumulate floor, 95.5 s at the clock | the microbench confirms the 2:1 ratio on the card (BS-02) |
-| INV-15 | prefill attention share | **measured at 65k**: 69%. Copies are 2.3 s of 168.3, so scope SB5 (layer-major prefill) is falsified by its own falsifier | same breakdown at 121,700 and 16k (BS-15) |
+| INV-15 | prefill attention share | **measured at 65k**: 69%. Copies are 2.3 s of 168.3, so scope SB5 (layer-major prefill) is falsified by its own falsifier | same breakdown at 121,808 and 16k (BS-15) |
 | INV-21 | STRICT's text survives only bit-equal sums | bracketed, never measured: 1.17e-6 kept text, 4.9e-4 did not | flip rate against injected relative error (BS-02) |
-| INV-22 | a chained `mma` accumulator rounds like an FMA chain | code-read: 7,606 chained steps a row at 121,700; rounding mode on sm_86 unknown | Fasi's tests on `m16n8k16`; chained against per-tile fold (BS-02) |
+| INV-22 | a chained `mma` accumulator rounds like an FMA chain | code-read: 7,606 chained steps a row at 121,808; rounding mode on sm_86 unknown | Fasi's tests on `m16n8k16`; chained against per-tile fold (BS-02) |
 | INV-23 | G14's text change came from the f16 inputs | never split three ways: Q to f16, P to f16, the chain | three builds on wide_text (BS-02) |
 | INV-24 | the rival's first token is attention-bound, so the attention floor is the comparison | **refuted by its own scaling**: 58-77% linear | none needed |
-| INV-25 | a verify of k rows reads the KV once | UNVERIFIED; the verify keeps decode's bits, which suggests decode's kernel per row | count KV bytes read per verify at 121,700 (BS-12's first step) |
-| INV-26 | attention at 121,700 is concentrated enough for tiers and live V | unprobed; C06 predicts flattening | BS-04 |
-| INV-27 | lemur's f16 tensor kernel runs at 43-61 TFLOP/s | only bounded: warp 1's 135.7 s at 121,700 gives >= 42.9 if all of it were attention | nsys of the warp-1 65k prefill (BS-02) |
+| INV-25 | a verify of k rows reads the KV once | UNVERIFIED; the verify keeps decode's bits, which suggests decode's kernel per row | count KV bytes read per verify at 121,808 (BS-12's first step) |
+| INV-26 | attention at 121,808 is concentrated enough for tiers and live V | unprobed; C06 predicts flattening | BS-04 |
+| INV-27 | lemur's f16 tensor kernel runs at 43-61 TFLOP/s | only bounded: warp 1's 135.7 s at 121,808 gives >= 42.9 if all of it were attention | nsys of the warp-1 65k prefill (BS-02) |
 | INV-28 | lemur's 16k and 32k rows | no figure on current main | BS-15 |
 | INV-29 | CPU experts at long decode cost 0.117 ms each, additively | cannot be: 197 uses x 0.117 = 23.0 ms exceeds the whole 19.8 ms non-attention token (arith on measured parts) | the timeline of BS-03 |
-| INV-30 | coarse PV is always text-moving | one counter-sample: the rival's PV accumulates in f16 and flushes exp below -20 (acquire-1 C01), and its 16 tokens at 121,700 equal lemur STRICT's (measured) | BS-02's split says whether P needs the low term at all |
-| INV-31 | the decode partial buffers stay allocated under G25 | UNVERIFIED; they are 1.52 GB = 303 experts at 121,700 (arith) | read the allocation after BS-01 (BS-11) |
+| INV-30 | coarse PV is always text-moving | one counter-sample: the rival's PV accumulates in f16 and flushes exp below -20 (acquire-1 C01), and its 16 tokens on the 121,700-token copy equal lemur STRICT's (measured) | BS-02's split says whether P needs the low term at all |
+| INV-31 | the decode partial buffers stay allocated under G25 | UNVERIFIED; they are 1.52 GB = 303 experts at 121,808 (arith) | read the allocation after BS-01 (BS-11) |
 
 ---
 
 ## 5. Checked and closed (with the number that closed each)
 
 - **SB8, f32 SIMT attention at SGEMM-class efficiency.** 30.6 TFLOP/s is the FP32 peak at the
-  measured clock; 121,700 needs 34.3. LONG's prefetch prototype moved 2.2% against a 15% bar (measured).
+  measured clock; 121,808 needs 34.3. LONG's prefetch prototype moved 2.2% against a 15% bar (measured).
 - **SB5, layer-major prefill.** Link copies are 2.3 s of 168.3 s at 65k (measured).
 - **Box-bound block skipping as the main skip test (SB3 as scoped).** A 128-channel min/max box sums
   128 worst cases; acquire-3 card 1 expects it to prune nothing at a 2^-25 line. BS-08's coarse
@@ -215,11 +217,11 @@ INV-1-INV-20 are in `scope-strict.md` section 2. Changes and additions:
 ## 6. What a probe result changes
 
 - BS-02 budget above ~1e-4: the low terms of BS-05 are unnecessary for P or for Q; attention drops
-  to 2.0-2.5 units and the 121,700 row is won by BS-05 alone.
+  to 2.0-2.5 units and the 121,808 row is won by BS-05 alone.
 - BS-02 budget below ~1e-6: tiers (BS-08) have no coarse tier; only SKIP remains. G25 at STRICT
   (BS-01) needs its full witness more than ever.
 - Chain shown to be the mover (INV-22): the per-tile fold alone may make the existing f16 kernel
-  STRICT at long length. That would be the cheapest possible outcome: STRICT's 121,700 first token
+  STRICT at long length. That would be the cheapest possible outcome: STRICT's 121,808 first token
   falls under ~237 s (warp 1's 135.7 s plus STRICT's own 101 s of non-attention, an upper bound).
 - BS-04 fine fraction near 1 and V skip near 0: BS-08 and BS-10 are dropped unbuilt.
 - INV-1 read ceiling under 700 GB/s: BS-09 is dropped; G25 is already at the card's rate.
@@ -239,11 +241,11 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **STORY** · A person asks a question about a 120,000-token document without any speed flag and
   reads the answer at 20 tokens a second instead of 11.
 - **VALUE** · The default mode stops being the slow one on long documents: the 65k decode row is won
-  and the 121,700 row is level.
-- **Expected gain**: 10.8 -> 20.0 tok/s at 121,700 and 18.7 -> 30.9 at 65k (measured at warp 1,
+  and the 121,808 row is level.
+- **Expected gain**: 10.8 -> 20.0 tok/s at 121,808 and 18.7 -> 30.9 at 65k (measured at warp 1,
   DECISIONS, where decode differs only in this kernel; the STRICT figure itself is unmeasured).
 - **Falsifier**: one differing token on wide_text or on the long needle set at 256 tokens.
-- **Proof**: the standard proof, with decode A/B/A/B at 65k and 121,700.
+- **Proof**: the standard proof, with decode A/B/A/B at 65k and 121,808.
 
 ### BS-02 · The text budget and the three-way split (probes)
 - **Lane**: TUNE.
@@ -258,7 +260,7 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
   low term, and whether the fold alone is enough) before writing it.
 - **VALUE** · Avoids building a 3-unit kernel where a 2-unit one keeps the text, or a 2-unit one
   that cannot.
-- **Expected gain**: none itself. It selects, for the 121,700 first token, between 244-304 s (every tile
+- **Expected gain**: none itself. It selects, for the 121,808 first token, between 244-304 s (every tile
   fine) and under ~237 s if the fold alone keeps the text (upper bound: warp 1's whole 135.7 s,
   measured, plus STRICT's 101 s of non-attention, arith).
 - **Falsifier**: the flip rate is not monotone in the injected error; then the budget is not a
@@ -267,18 +269,18 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 
 ### BS-03 · The 10 ms a decode token spends where no bench looks
 - **Lane**: TUNE.
-- **Operation**: one traced decode token at 121,700 with the stream kernel on and off; then the fix
+- **Operation**: one traced decode token at 121,808 with the stream kernel on and off; then the fix
   the timeline names (serial CPU experts, a per-layer synchronize, or the kernel in place).
 - **FEATURE** · The long-document answer streams at what its kernels can do.
 - **STORY** · A person reading a 120,000-token answer gets ~25 tokens a second instead of 20.
-- **VALUE** · Takes the 121,700 decode row from level with the rival to clearly ahead.
+- **VALUE** · Takes the 121,808 decode row from level with the rival to clearly ahead.
 - **Expected gain**: 50.0 -> 39.5 ms a token (arith: 0.41 ms x 48 measured + 19.8 ms measured at
   the 120k expert room, against 50.0 measured).
 - **Falsifier**: the timeline accounts for the 50 ms with no idle and no duplicated work.
 - **Proof**: the timeline before and after; the standard proof if code changes.
 
 ### BS-04 · One dump, five censuses
-- **Lane**: QUANTIZER (CPU arithmetic), on a KV and query dump LONG takes at 65k and 121,700.
+- **Lane**: QUANTIZER (CPU arithmetic), on a KV and query dump LONG takes at 65k and 121,808.
 - **Operation**: offline, per layer and KV head, for sampled query tiles: (1) fine fraction `g` of
   key tiles at coarse budgets 1e-4, 1e-3, 1e-2 of the row mass; (2) SKIP fraction at 2^-25;
   (3) decode V-block skip fraction with the 8 query heads united; (4) where the row max lies (sink,
@@ -299,13 +301,13 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **FEATURE** · The default mode reads a long document on the tensor cores.
 - **STORY** · A person hands lemur a 65,000-token document with no flag and gets the first token in
   about 100 s instead of 168 s, with the same answer.
-- **VALUE** · The 65k first-token row is won in STRICT; the 121,700 row moves from 1.86x behind to
+- **VALUE** · The 65k first-token row is won in STRICT; the 121,808 row moves from 1.86x behind to
   about level.
-- **Expected gain**: attention 116.4 -> 41-59 s at 65k and ~402 -> 143-203 s at 121,700 (arith:
+- **Expected gain**: attention 116.4 -> 41-59 s at 65k and ~402 -> 143-203 s at 121,808 (arith:
   3 units of work at a single-term kernel rate of 43-61 TFLOP/s, INV-27).
 - **Falsifier**: wide_text moves with both low terms on and the fold in; or the kernel measures
   under 24 TFLOP/s on a late 65k chunk.
-- **Proof**: the standard proof, plus first-token A/B at 65k and 121,700.
+- **Proof**: the standard proof, plus first-token A/B at 65k and 121,808.
 
 ### BS-06 · STRICT GEMMs on the int8 tensor cores, four exact slices
 - **Lane**: LM_RUNTIME (card kernel); QUANTIZER for the VNNI form used by CPU experts.
@@ -316,7 +318,7 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
   with identical text.
 - **VALUE** · Removes the second-largest block of every long first token, and the largest block of
   the short rows' card time.
-- **Expected gain**: GEMMs 32.8 -> 11.9 s at 65k (measured base), 61 -> 22 s at 121,700 (arith),
+- **Expected gain**: GEMMs 32.8 -> 11.9 s at 65k (measured base), 61 -> 22 s at 121,808 (arith),
   at 30 TFLOP/s = half of 243.8 / 4.
 - **Falsifier**: wide_text moves at four slices; or the sliced tile runs under 1.5x the f32 tile at
   64 rows.
@@ -330,9 +332,9 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **STORY** · A person's 65,000-token prompt reaches its first token about 12 s sooner, bit for bit
   the same.
 - **VALUE** · Hides the CPU-expert time that the long-context expert room makes unavoidable.
-- **Expected gain**: up to -11.8 s at 65k (the measured idle), -22 s at 121,700 (arith by proportion).
+- **Expected gain**: up to -11.8 s at 65k (the measured idle), -22 s at 121,808 (arith by proportion).
 - **Falsifier**: the idle at 65k stays above 6 s; or two chunks' temporaries do not fit beside the
-  KV at 121,700.
+  KV at 121,808.
 - **Proof**: bit-equal logits against previous main on the chunk-invariance shapes, then the
   standard proof.
 
@@ -344,7 +346,7 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **STORY** · A person's 120,000-token document reaches its first token in about 150-190 s, with
   the same answer, against the rival's 270 s.
 - **VALUE** · STRICT's long first token approaches the lossy level's.
-- **Expected gain**: attention work 3 -> 2 + g units; at g = 0.2, 143-203 -> 105-149 s at 121,700
+- **Expected gain**: attention work 3 -> 2 + g units; at g = 0.2, 143-203 -> 105-149 s at 121,808
   (arith). **UNVERIFIED** until BS-04 gives g.
 - **Falsifier**: BS-04's g above 0.7 at the budget BS-02 allows; or any text change.
 - **Proof**: the standard proof; an audit mode recomputes a sample of COARSE and SKIP tiles finely
@@ -357,7 +359,7 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **FEATURE** · Long-document decode reads the cache as fast as the memory allows.
 - **STORY** · A person's 120,000-token answer streams at about 30 tokens a second.
 - **VALUE** · A clear lead on both long decode rows in the default mode.
-- **Expected gain**: 19.8 -> 14.1 ms of attention a token at 121,700; 10.7 -> 7.6 ms at 65k
+- **Expected gain**: 19.8 -> 14.1 ms of attention a token at 121,808; 10.7 -> 7.6 ms at 65k
   (arith, 603 -> 850 GB/s).
 - **Falsifier**: a pure 32-byte read kernel over the same cache measures under 700 GB/s (INV-1).
 - **Proof**: the standard proof, decode A/B/A/B.
@@ -369,21 +371,21 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **FEATURE** · A decode token does not read values it would multiply by zero.
 - **STORY** · A person's long-document answer streams faster the more focused the model's attention is.
 - **VALUE** · Pushes long decode under the "read everything" floor without changing a bit that matters.
-- **Expected gain**: KV bytes x (1 - f/2); at f = 0.5, -3.5 ms a token at 121,700 (arith).
+- **Expected gain**: KV bytes x (1 - f/2); at f = 0.5, -3.5 ms a token at 121,808 (arith).
   **UNVERIFIED** until BS-04.
 - **Falsifier**: BS-04's V skip under 0.2.
 - **Proof**: the standard proof; the audit mode of BS-08 on skipped blocks.
 
 ### BS-11 · Give the long-context VRAM back to the experts
 - **Lane**: TUNE.
-- **Operation**: after BS-01, free the decode partial buffers (1.52 GB at 121,700 if still
+- **Operation**: after BS-01, free the decode partial buffers (1.52 GB at 121,808 if still
   allocated, INV-31) and any prefill temporaries before the expert cache is sized for decode.
 - **FEATURE** · More experts stay on the card during a long-document answer.
 - **STORY** · A person's 120,000-token answer runs fewer experts on the CPU.
 - **VALUE** · Narrows the 3.5 ms a token that the smaller expert room costs (measured: 50.5 against
   61.5 tok/s at short context).
 - **Expected gain**: ~0.5 ms a token (arith: 1.5 of the ~11 GiB lost, linear in room). Small.
-- **Falsifier**: the buffers are already freed; or CPU expert choices at 121,700 do not fall.
+- **Falsifier**: the buffers are already freed; or CPU expert choices at 121,808 do not fall.
 - **Proof**: CPU-expert counts before and after; the standard proof.
 
 ### BS-12 · Verified drafting that pays at long context
@@ -399,7 +401,7 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
 - **Expected gain**: attention per accepted token 14.1 -> 5.6 ms at 2.5 accepted a verify (arith).
   Total gain **UNVERIFIED**: the expert union of a k-row verify at 52% CPU experts is unmeasured.
 - **Falsifier**: under 1.5 accepted tokens a verify on the long needle and summary set; or a 4-row
-  verify over 1.6x a 1-row step at 121,700.
+  verify over 1.6x a 1-row step at 121,808.
 - **Proof**: the standard proof with drafting on against drafting off; acceptance printed beside
   every speed.
 
@@ -409,7 +411,7 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
   synchronize per MoE layer (scope SB7).
 - **FEATURE** · A CPU expert no longer makes a round trip to the card mid-computation.
 - **STORY** · A person's long-document answer loses a few milliseconds a token of waiting.
-- **VALUE** · Matters only where half the experts run on the CPU, which is exactly the 121,700 row.
+- **VALUE** · Matters only where half the experts run on the CPU, which is exactly the 121,808 row.
 - **Expected gain**: 1.5-3 ms a token (arith on assumed latencies, UNVERIFIED; BS-03's timeline prices it).
 - **Falsifier**: the round trip is under 0.5 ms a token in BS-03's timeline.
 - **Proof**: the standard proof.
@@ -423,14 +425,14 @@ wide_text 0/25 changed plus the long needle set identical.** Order is the order 
   the card.
 - **VALUE** · A few percent on the row lemur is furthest behind on, bit-exact.
 - **Expected gain**: f16 has 5 exponent bits, so 1-2 bits of 16: 6-12%, **not the 19% scoped**
-  (acquire-2 card 24: published ratios are bf16). 0.9-1.7 ms a token and 0.7-1.3 GiB at 121,700 (arith).
+  (acquire-2 card 24: published ratios are bf16). 0.9-1.7 ms a token and 0.7-1.3 GiB at 121,808 (arith).
 - **Falsifier**: BS-04's exponent census (over 2% escapes at a 3-bit window).
-- **Proof**: every value of a real 121,700 cache round-trips; the standard proof.
+- **Proof**: every value of a real 121,808 cache round-trips; the standard proof.
 
 ### BS-15 · The 16k and 32k rows, measured on current main
 - **Lane**: LONG.
 - **Operation**: lemur only (the rival's figures are recorded): first token and its breakdown on
-  the 16,245 and 32,640 needles, and the same breakdown at 121,700.
+  the 16,245 and 32,640 needles, and the same breakdown at 121,808.
 - **FEATURE** · None. Unblocking for the 16k and 32k board rows.
 - **STORY** · Once it lands, the lead can say which of BS-05, BS-06, BS-07 or Part A's G01-G07 the
   16k row is waiting for; today the last figure is two prefill generations old.

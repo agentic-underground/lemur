@@ -26,6 +26,5 @@ what is supported, so nothing half-runs.
 
 ## Chat template
 
-A prompt is wrapped in the model's chat template unless `--raw` is given, in which case the bytes
-are fed as they are. `--ignore-eos` keeps generating through end-of-turn tokens, so that exactly
+A prompt is wrapped in the model's chat template. With `--raw`, the bytes are fed as they are. `--ignore-eos` keeps generating through end-of-turn tokens, so that exactly
 `--max-tokens` come out, which is what a fair speed measurement needs.

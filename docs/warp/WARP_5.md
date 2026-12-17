@@ -50,7 +50,9 @@ zero degenerate outputs. [gearbox · level 5][level]
 
 ![WARP level 5 against STRICT and the rivals](WARP_5-speed.svg)
 
-At 240 and 1,064 prompt tokens level 5 decodes 132.4 and 121.2 tok/s against STRICT's 104.6 and 98.6. At 65k tokens its first token comes 50.9 s after ready against STRICT's 90.0 s, and it decodes 28.7 against 42.1 tok/s. At long context a warp level buys the first token, not decode. At 121,700 tokens, timed on lemur `7e9c878` at the default fit, its first token comes 138.6 s after ready against STRICT's 239.6 s in the same hold, and it decodes 19.8 against 28.9 tok/s. On this sidecar level 5 decodes faster than level 6, and level 6 faster than level 7, at 240 and 1,064 tokens; that order is to be checked again on the calibrated sidecar. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 5 is timed and captured again on one sidecar when the shared sidecar changes.
+These bars are one run each on lemur's main of 2026-12-17, so they are indicative. At 240 and 1,064 prompt tokens level 5 decodes 131.9 and 120.8 tok/s against STRICT's 104.2 and 97.7, its first token 1.81 against 2.14 s and 1.96 against 2.50 s. At 65,486 tokens its first token comes 51.0 s after ready against STRICT's 87.5 s, and it decodes 28.9 against 42.0 tok/s. On the 121,808-token document its first token comes 138.5 s after ready against 219.4 s, and it decodes 19.5 against 28.8 tok/s.
+
+Levels 4 to 7 decode slower than STRICT on long documents, though they read fewer bytes; why is under investigation. These bars ran on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the routing the examples below ran with. They are interim until level 5 is timed and captured again on one sidecar.
 
 ## Sense rail
 

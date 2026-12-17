@@ -56,7 +56,9 @@ zero degenerate outputs.
 
 ![WARP level 4 against STRICT and the rivals](WARP_4-speed.svg)
 
-At 240 prompt tokens level 4 decodes 112.1 tok/s against STRICT's 104.6; at 1,064 it trails, 89.3 against 98.6. Its first token is sooner at both, 1.75 against 2.06 s and 2.05 against 2.44 s. At 121,700 tokens it comes 164.4 s after ready against STRICT's 240.1 s, and it decodes 18.2 against 29.0 tok/s. At long context a warp level buys the first token, not decode. At 65k tokens it ran out of GPU memory; [Known issues](../../README.md#two-modes-strict-and-warp_speed) gives the workaround. These bars were timed on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the calibrated routing the examples below ran with. They are interim: level 4 is timed and captured again on one sidecar when the shared sidecar changes.
+These bars are one run each on lemur's main of 2026-12-17, so they are indicative. At 240 and 1,064 prompt tokens level 4 decodes 112.6 and 92.1 tok/s against STRICT's 104.2 and 97.7, its first token 1.74 against 2.14 s and 2.02 against 2.50 s. At 65,486 tokens its first token comes 60.7 s after ready against STRICT's 87.5 s, and it decodes 25.3 against 42.0 tok/s. On the 121,808-token document its first token comes 161.6 s after ready against 219.4 s, and it decodes 16.7 against 28.8 tok/s.
+
+Levels 4 to 7 decode slower than STRICT on long documents, though they read fewer bytes; why is under investigation. These bars ran on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the routing the examples below ran with. They are interim until level 4 is timed and captured again on one sidecar.
 
 ## Sense rail
 

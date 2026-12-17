@@ -3100,12 +3100,6 @@ extern "C" __global__ void __launch_bounds__(128) attn_mma_h(float* att, const f
                                                              int nh, int nkv, const int* posp, float scale, int B) {
     attn_mma_body<false, 0, false>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
 }
-// BS-05, STRICT's prefill attention on the tensor cores: Q and P each as two f16 halves
-// (dhalf::split), every key tile's products folded into the row's f32 sums. Launched on hh_grid.
-extern "C" __global__ void __launch_bounds__(128) attn_mma_hh(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
-                                                              int nh, int nkv, const int* posp, float scale, int B) {
-    attn_mma_body<false, 0, false, false, true, false, true>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
-}
 extern "C" __global__ void __launch_bounds__(128) attn_mma_hq(signed char* aq, float* ad, const float* q, const unsigned short* kc, const unsigned short* vc,
                                                               int nh, int nkv, const int* posp, float scale, int B) {
     attn_mma_body<false, 0, false, true>(nullptr, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B, aq, ad);
@@ -3129,6 +3123,198 @@ extern "C" __global__ void __launch_bounds__(128) attn_mma_hq(signed char* aq, f
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool on) {
     unsigned sa = (unsigned)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(src), "r"(on ? 16 : 0) : "memory");
+}
+// STRICT's prefill attention on the tensor cores: Q and P each as two f16 halves (dhalf::split),
+// every key tile's products folded into the row's f32 sums. A block of W warps takes 16 W rows of one
+// KV head's query heads, each warp 16 rows of the A fragment. K and V come into shared by cp.async (AS):
+// the tile's V while its scores are taken, the next tile's K while its P V is.
+// KM: a KV head's row groups are consecutive blocks (blockIdx.x the group, blockIdx.y the KV head),
+// so the blocks on the card at once read fewer heads' keys. LM: K's fragments by ldmatrix.
+template <int W, bool AS, bool KM, bool LM>
+__device__ __forceinline__ void attn_hh_body(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                             int nh, int nkv, const int* posp, float scale, int B) {
+    __shared__ __align__(16) unsigned short Ks[64 * AM_P];
+    __shared__ __align__(16) unsigned short Vs[64 * AM_P];
+    const int hd = 128, NT = 32 * W, R = 16 * W;
+    int kvh = KM ? blockIdx.y : blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp, ng = B * G;
+    int g0 = KM ? (gridDim.x - 1 - blockIdx.x) * R : (gridDim.y - 1 - blockIdx.y) * R;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = lane >> 2, c = lane & 3;
+    const int top = p0 + (min(g0 + R, ng) - 1) / G + 1, tiles = (top + 63) >> 6;
+    int ga = g0 + 16 * warp + r, gb = ga + 8;
+    int pa = ga < ng ? p0 + ga / G : -1, pb = gb < ng ? p0 + gb / G : -1;
+    size_t ia = ((size_t)(ga / G) * nh + kvh * G + ga % G), ib = ((size_t)(gb / G) * nh + kvh * G + gb % G);
+    const float* qa = ga < ng ? q + ia * hd : nullptr;
+    const float* qb = gb < ng ? q + ib * hd : nullptr;
+    unsigned qf[8][4], ql[8][4];
+#pragma unroll
+    for (int ks = 0; ks < 8; ks++) {
+        int d = 16 * ks + 2 * c;
+        float2 x0 = qa ? *(const float2*)&qa[d] : make_float2(0.0f, 0.0f), x2 = qa ? *(const float2*)&qa[d + 8] : make_float2(0.0f, 0.0f);
+        float2 x1 = qb ? *(const float2*)&qb[d] : make_float2(0.0f, 0.0f), x3 = qb ? *(const float2*)&qb[d + 8] : make_float2(0.0f, 0.0f);
+        qf[ks][0] = h2(x0.x, x0.y);
+        qf[ks][1] = h2(x1.x, x1.y);
+        qf[ks][2] = h2(x2.x, x2.y);
+        qf[ks][3] = h2(x3.x, x3.y);
+        ql[ks][0] = h2(h_lo(x0.x), h_lo(x0.y));
+        ql[ks][1] = h2(h_lo(x1.x), h_lo(x1.y));
+        ql[ks][2] = h2(h_lo(x2.x), h_lo(x2.y));
+        ql[ks][3] = h2(h_lo(x3.x), h_lo(x3.y));
+    }
+    float ma = -3.0e38f, mb = -3.0e38f, la = 0.0f, lb = 0.0f, o[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    // A tile's 64 rows of 128 halves are 1024 pieces of 16 bytes, NT threads a pass.
+#define HH_LOAD(S, SRC, T0) _Pragma("unroll") for (int u = 0; u < 1024 / NT; u++) { \
+        int i = threadIdx.x + NT * u, row = i >> 4, col = (i & 15) * 8, t = (T0) + row; \
+        size_t at = (size_t)t * kvd + kvh * hd + col; \
+        if (AS) cp_async16(&S[row * AM_P + col], t < top ? (const void*)&SRC[at] : (const void*)SRC, t < top); \
+        else *(uint4*)&S[row * AM_P + col] = t < top ? *(const uint4*)&SRC[at] : make_uint4(0u, 0u, 0u, 0u); }
+    if (AS) {
+        HH_LOAD(Ks, kc, 0)
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+    for (int ti = 0; ti < tiles; ti++) {
+        const int t0 = ti * 64;
+        if (AS) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            HH_LOAD(Vs, vc, t0)
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else {
+            __syncthreads();
+            HH_LOAD(Ks, kc, t0)
+            HH_LOAD(Vs, vc, t0)
+            __syncthreads();
+        }
+        float s[8][4];
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+            // The B fragments of the tile's keys nt*8.. for each k-step: kb[ks][0] dimensions 16ks + 2c
+            // of key r, kb[ks][1] eight on; by ldmatrix (LM), lane L naming key L % 8 at 16ks + 8(L / 8),
+            // two k-steps an ldmatrix.
+            unsigned kb[8][2];
+            if (LM) {
+#pragma unroll
+                for (int ks = 0; ks < 8; ks += 2) {
+                    unsigned addr = (unsigned)__cvta_generic_to_shared(&Ks[(nt * 8 + (lane & 7)) * AM_P + 16 * ks + 8 * (lane >> 3)]);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(kb[ks][0]), "=r"(kb[ks][1]), "=r"(kb[ks + 1][0]), "=r"(kb[ks + 1][1]) : "r"(addr));
+                }
+            } else {
+                const unsigned short* kr = &Ks[(nt * 8 + r) * AM_P + 2 * c];
+#pragma unroll
+                for (int ks = 0; ks < 8; ks++) {
+                    kb[ks][0] = *(const unsigned*)&kr[16 * ks];
+                    kb[ks][1] = *(const unsigned*)&kr[16 * ks + 8];
+                }
+            }
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) mma16816(s[nt], qf[ks], kb[ks][0], kb[ks][1]);
+            float sl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) mma16816(sl, ql[ks], kb[ks][0], kb[ks][1]);
+#pragma unroll
+            for (int e = 0; e < 4; e++) s[nt][e] += sl[e] * (1.0f / 2048.0f);
+        }
+        float xa = ma, xb = mb;
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            int t = t0 + nt * 8 + 2 * c;
+            s[nt][0] = t <= pa ? s[nt][0] * scale : -3.0e38f;
+            s[nt][1] = t + 1 <= pa ? s[nt][1] * scale : -3.0e38f;
+            s[nt][2] = t <= pb ? s[nt][2] * scale : -3.0e38f;
+            s[nt][3] = t + 1 <= pb ? s[nt][3] * scale : -3.0e38f;
+            xa = fmaxf(xa, fmaxf(s[nt][0], s[nt][1]));
+            xb = fmaxf(xb, fmaxf(s[nt][2], s[nt][3]));
+        }
+        xa = fmaxf(xa, __shfl_xor_sync(0xffffffffu, xa, 1));
+        xa = fmaxf(xa, __shfl_xor_sync(0xffffffffu, xa, 2));
+        xb = fmaxf(xb, __shfl_xor_sync(0xffffffffu, xb, 1));
+        xb = fmaxf(xb, __shfl_xor_sync(0xffffffffu, xb, 2));
+        float aa = sm_exp<0>(ma - xa), ab = sm_exp<0>(mb - xb);
+        ma = xa;
+        mb = xb;
+        la *= aa;
+        lb *= ab;
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            s[nt][0] = sm_exp<0>(s[nt][0] - xa);
+            s[nt][1] = sm_exp<0>(s[nt][1] - xa);
+            s[nt][2] = sm_exp<0>(s[nt][2] - xb);
+            s[nt][3] = sm_exp<0>(s[nt][3] - xb);
+            la += s[nt][0] + s[nt][1];
+            lb += s[nt][2] + s[nt][3];
+        }
+        // o's rescale by aa and ab is fused with the tile's fold below, one rounding, as attn_mma_body's
+        // compiles to: the cp.async barriers between them would otherwise keep the two apart.
+        const float rs[4] = {aa, aa, ab, ab};
+        unsigned ph[4][4], pl[4][4];
+#pragma unroll
+        for (int kk = 0; kk < 4; kk++) {
+            const float* a = s[2 * kk];
+            const float* b = s[2 * kk + 1];
+            ph[kk][0] = h2(a[0], a[1]);
+            ph[kk][1] = h2(a[2], a[3]);
+            ph[kk][2] = h2(b[0], b[1]);
+            ph[kk][3] = h2(b[2], b[3]);
+            pl[kk][0] = h2(h_lo(a[0]), h_lo(a[1]));
+            pl[kk][1] = h2(h_lo(a[2]), h_lo(a[3]));
+            pl[kk][2] = h2(h_lo(b[0]), h_lo(b[1]));
+            pl[kk][3] = h2(h_lo(b[2]), h_lo(b[3]));
+        }
+        if (AS) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            if (ti + 1 < tiles) {
+                HH_LOAD(Ks, kc, t0 + 64)
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+#pragma unroll
+        for (int j = 0; j < 16; j += 2) {
+            float th[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float tl[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+            for (int kk = 0; kk < 4; kk++) {
+                const unsigned short* vr = &Vs[(kk * 16 + (lane & 15)) * AM_P + ((lane >> 4) << 3)];
+                unsigned b0, b1, b2, b3;
+                unsigned addr = (unsigned)__cvta_generic_to_shared(vr + 8 * j);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                mma16816(th[0], ph[kk], b0, b1);
+                mma16816(th[1], ph[kk], b2, b3);
+                mma16816(tl[0], pl[kk], b0, b1);
+                mma16816(tl[1], pl[kk], b2, b3);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                o[j][e] = __fmaf_rn(o[j][e], rs[e], th[0][e] + tl[0][e] * (1.0f / 2048.0f));
+                o[j + 1][e] = __fmaf_rn(o[j + 1][e], rs[e], th[1][e] + tl[1][e] * (1.0f / 2048.0f));
+            }
+        }
+    }
+#undef HH_LOAD
+    la += __shfl_xor_sync(0xffffffffu, la, 1);
+    la += __shfl_xor_sync(0xffffffffu, la, 2);
+    lb += __shfl_xor_sync(0xffffffffu, lb, 1);
+    lb += __shfl_xor_sync(0xffffffffu, lb, 2);
+    if (ga < ng) {
+        float* out = att + ((size_t)(ga / G) * nh + kvh * G + ga % G) * hd + 2 * c;
+#pragma unroll
+        for (int j = 0; j < 16; j++) *(float2*)&out[8 * j] = make_float2(o[j][0] / la, o[j][1] / la);
+    }
+    if (gb < ng) {
+        float* out = att + ((size_t)(gb / G) * nh + kvh * G + gb % G) * hd + 2 * c;
+#pragma unroll
+        for (int j = 0; j < 16; j++) *(float2*)&out[8 * j] = make_float2(o[j][2] / lb, o[j][3] / lb);
+    }
+}
+// BS-05, STRICT's prefill attention: attn_hh_body on 8 warps. Launched by hh_launch, which reads the
+// block's size from this __launch_bounds__.
+extern "C" __global__ void __launch_bounds__(256) attn_mma_hh(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                              int nh, int nkv, const int* posp, float scale, int B) {
+    attn_hh_body<8, true, true, true>(att, q, kc, vc, nh, nkv, posp, scale, B);
 }
 // d0, d1 += rows 0..7 of A times B, where A's rows 8..15 are zero and their sums are dropped.
 __device__ __forceinline__ void mma16816_top(float& d0, float& d1, unsigned a0, unsigned a2, unsigned b0, unsigned b1) {
@@ -6319,10 +6505,13 @@ pub fn prompt_attn(tensor_cores: bool, experts: usize, level: u8) -> PromptAttn 
     }
 }
 
-/// attn_mma_hh's grid for `nkv` KV heads of `groups` blocks each: blockIdx.x the block of 64 rows,
-/// blockIdx.y the KV head, so a KV head's blocks are launched together.
-pub(crate) fn hh_grid(nkv: usize, groups: usize) -> (u32, u32, u32) {
-    (groups as u32, nkv as u32, 1)
+/// attn_mma_hh's launch (`f`) over `nkv` KV heads of `rows` query rows each (a chunk's rows times its
+/// query heads a KV head): blocks of the kernel's own __launch_bounds__ threads, 16 rows a warp,
+/// blockIdx.x the block of rows and blockIdx.y the KV head, so a KV head's blocks are launched together.
+pub(crate) fn hh_launch(f: &CudaFunction, nkv: usize, rows: usize) -> Result<LaunchConfig, cudarc::driver::DriverError> {
+    let threads = f.max_threads_per_block()? as u32;
+    let groups = rows.div_ceil(16 * threads as usize / 32) as u32;
+    Ok(LaunchConfig { grid_dim: (groups, nkv as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 })
 }
 
 
@@ -8813,13 +9002,14 @@ impl Gpu {
                 } else {
                     // Over an f16 cache, the prompt attends on the tensor cores.
                     let halves = kv16 && prompt_attn(f.attn_mma.is_some(), self.experts, self.warp) == PromptAttn::MmaHalves;
-                    let groups = (rows_q * c.n_head / c.n_kv).div_ceil(64);
-                    let (kernel, threads, grid_dim) = match (&f.attn_mma, tensor_attn, &f.attn_mma_hh, halves) {
-                        (Some(k), true, _, _) => (k, 128, (nkv as u32, groups as u32, 1)),
-                        (_, _, Some(k), true) => (k, 128, hh_grid(c.n_kv, groups)),
-                        _ => (flash_f, 256, (nkv as u32, groups as u32, 1)),
+                    let rows = rows_q * c.n_head / c.n_kv;
+                    let groups = rows.div_ceil(64) as u32;
+                    let flat = |threads: u32| LaunchConfig { grid_dim: (nkv as u32, groups, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                    let (kernel, cfg) = match (&f.attn_mma, tensor_attn, &f.attn_mma_hh, halves) {
+                        (Some(k), true, _, _) => (k, flat(128)),
+                        (_, _, Some(k), true) => (k, hh_launch(k, c.n_kv, rows).map_err(e("attn_mma_hh"))?),
+                        _ => (flash_f, flat(256)),
                     };
-                    let cfg = LaunchConfig { grid_dim, block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
                     // On the exact int8 path o reads only att's bytes, so the attention writes those
                     // into qx (its q, k and v are done with it) and att is never written.
                     let n_att = rows_q * c.n_head * c.head_dim;
@@ -13136,6 +13326,15 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
         }
     }
 
+    /// hh_old: STRICT's prompt attention before cp.async, 4 warps on attn_mma_body with plain loads.
+    /// The shapes are timed against it, and attn_mma_hh may err no more than it does against f64.
+    const HH_OLD: &str = r#"
+extern "C" __global__ void __launch_bounds__(128) hh_old(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                         int nh, int nkv, const int* posp, float scale, int B) {
+    attn_mma_body<false, 0, false, false, true, false, true>(att, q, nullptr, nullptr, kc, nullptr, nullptr, vc, nullptr, nullptr, nh, nkv, posp, scale, B);
+}
+"#;
+
     /// BS-05: STRICT's prefill attention on the tensor cores (attn_mma_hh, Q and P as two f16 halves,
     /// `dhalf::split`) is f32-faithful. Against an f64 attention over the same f16 K and V, its worst
     /// output error, as a share of the output's sum of |p v| terms, is at most DH_MARGIN times
@@ -13162,21 +13361,21 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
             let kh: Vec<half::f16> = kc.iter().map(|&v| half::f16::from_f32(v)).collect();
             let vh: Vec<half::f16> = vc.iter().map(|&v| half::f16::from_f32(v)).collect();
             let groups = (b * nh / nkv).div_ceil(64);
-            let run = |f: &cudarc::driver::CudaFunction, threads: u32, grid_dim: (u32, u32, u32)| -> Vec<f32> {
+            let run = |f: &cudarc::driver::CudaFunction, cfg: LaunchConfig| -> Vec<f32> {
                 let qs = stream.clone_htod(&q).unwrap();
                 let k16 = stream.clone_htod(&kh.iter().map(|h| h.to_bits()).collect::<Vec<u16>>()).unwrap();
                 let v16 = stream.clone_htod(&vh.iter().map(|h| h.to_bits()).collect::<Vec<u16>>()).unwrap();
                 let pos = stream.clone_htod(&[p0 as i32]).unwrap();
                 let mut att = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
                 let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
-                let cfg = LaunchConfig { grid_dim, block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
                 let mut l = stream.launch_builder(f);
                 l.arg(&mut att).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
                 // SAFETY: q and att hold b*nh*hd floats; the caches (p0 + b)*nkv*hd halves; hd == 128.
                 unsafe { l.launch(cfg) }.unwrap();
                 stream.clone_dtoh(&att).unwrap()
             };
-            let (f32_att, dh_att) = (run(&flash, 256, (nkv as u32, groups as u32, 1)), run(&dh, 128, super::hh_grid(nkv, groups)));
+            let flat = LaunchConfig { grid_dim: (nkv as u32, groups as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            let (f32_att, dh_att) = (run(&flash, flat), run(&dh, super::hh_launch(&dh, nkv, b * nh / nkv).unwrap()));
             // The f64 attention over the same halves: each row at position p0 + row sees 0..=p0 + row.
             let (g, kvd, scale) = (nh / nkv, nkv * hd, 1.0 / (hd as f64).sqrt());
             let (mut worst_f32, mut worst_dh, mut at) = (0f64, 0f64, (0, 0));
@@ -13213,6 +13412,93 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
         }
     }
 
+    /// The 30B's prompt attention may change STRICT's text only if it errs no more than hh_old, the
+    /// kernel it replaces: against an f64 attention over the same f16 K and V, its largest and its
+    /// mean absolute output error are each at or below hh_old's, on the 30B's heads, a short prompt,
+    /// chunks after 4k and 16k cached positions, and a chunk at the last p0 of a 121,700-token prompt.
+    /// just remote quiet gpu-test strict_prompt_attention_errs_no_more_than_the_kernel_it_replaces
+    #[test]
+    fn strict_prompt_attention_errs_no_more_than_the_kernel_it_replaces() {
+        use cudarc::driver::PushKernelArg;
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        if ctx.compute_capability().map_or(true, |(major, _)| major < 8) {
+            return println!("SKIPPED — the card has no mma over f16 to f32 here");
+        }
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(format!("{}{HH_OLD}", super::KERNELS_MMA), opts).unwrap()).unwrap();
+        let (old, new) = (m.load_function("hh_old").unwrap(), m.load_function("attn_mma_hh").unwrap());
+        let stream = ctx.new_stream().unwrap();
+        let (nh, nkv, hd) = (32usize, 4usize, 128usize);
+        let mut worse = Vec::new();
+        for (n, &(p0, b)) in [(0usize, 300usize), (4097, 77), (16_383, 32), (120_388, 32)].iter().enumerate() {
+            let (q, kc, vc) = flash_inputs(0xb505_0000_0000_0101 + n as u64, nh, nkv, p0, b);
+            let kh: Vec<half::f16> = kc.iter().map(|&v| half::f16::from_f32(v)).collect();
+            let vh: Vec<half::f16> = vc.iter().map(|&v| half::f16::from_f32(v)).collect();
+            drop((kc, vc));
+            let qs = stream.clone_htod(&q).unwrap();
+            let k16 = stream.clone_htod(&kh.iter().map(|h| h.to_bits()).collect::<Vec<u16>>()).unwrap();
+            let v16 = stream.clone_htod(&vh.iter().map(|h| h.to_bits()).collect::<Vec<u16>>()).unwrap();
+            let pos = stream.clone_htod(&[p0 as i32]).unwrap();
+            let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
+            let run = |f: &cudarc::driver::CudaFunction| -> Vec<f32> {
+                let mut att = stream.alloc_zeros::<f32>(b * nh * hd).unwrap();
+                let cfg = super::hh_launch(f, nkv, b * nh / nkv).unwrap();
+                let mut l = stream.launch_builder(f);
+                l.arg(&mut att).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
+                // SAFETY: q and att hold b*nh*hd floats; the caches (p0 + b)*nkv*hd halves; hd == 128.
+                unsafe { l.launch(cfg) }.unwrap();
+                stream.clone_dtoh(&att).unwrap()
+            };
+            let (old_att, new_att) = (run(&old), run(&new));
+            // The f64 attention over the same halves, one row a thread: row r at p0 + r sees 0..=p0 + r.
+            let (g, kvd, scale) = (nh / nkv, nkv * hd, 1.0 / (hd as f64).sqrt());
+            let want: Vec<f64> = std::thread::scope(|s| {
+                let rows: Vec<_> = (0..b).map(|row| {
+                    let (q, kh, vh) = (&q, &kh, &vh);
+                    s.spawn(move || {
+                        let mut out = vec![0f64; nh * hd];
+                        for h in 0..nh {
+                            let kvh = h / g;
+                            let qv = &q[(row * nh + h) * hd..][..hd];
+                            let n_pos = p0 + row + 1;
+                            let sc: Vec<f64> = (0..n_pos).map(|t| {
+                                let k = &kh[t * kvd + kvh * hd..][..hd];
+                                (0..hd).map(|d| qv[d] as f64 * k[d].to_f64()).sum::<f64>() * scale
+                            }).collect();
+                            let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                            let mut l = 0f64;
+                            let o = &mut out[h * hd..][..hd];
+                            for (t, &x) in sc.iter().enumerate() {
+                                let p = (x - mx).exp();
+                                l += p;
+                                for (d, od) in o.iter_mut().enumerate() {
+                                    *od += p * vh[t * kvd + kvh * hd + d].to_f64();
+                                }
+                            }
+                            o.iter_mut().for_each(|od| *od /= l);
+                        }
+                        out
+                    })
+                }).collect();
+                rows.into_iter().flat_map(|r| r.join().unwrap()).collect()
+            });
+            let errs = |got: &[f32]| -> (f64, f64) {
+                let e = got.iter().zip(&want).map(|(&x, &w)| (x as f64 - w).abs());
+                let (max, sum) = e.fold((0f64, 0f64), |(m, s), x| (m.max(x), s + x));
+                (max, sum / want.len() as f64)
+            };
+            let ((old_max, old_mean), (new_max, new_mean)) = (errs(&old_att), errs(&new_att));
+            let differ = old_att.iter().zip(&new_att).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            println!("p0 {p0} b {b}: abs error against f64, max then mean: hh_old {old_max:.6e} {old_mean:.6e} · attn_mma_hh {new_max:.6e} {new_mean:.6e} · {differ} of {} outputs differ",
+                     new_att.len());
+            if new_max > old_max || new_mean > old_mean {
+                worse.push(format!("p0 {p0} b {b}: max {new_max:.6e} against {old_max:.6e}, mean {new_mean:.6e} against {old_mean:.6e}"));
+            }
+        }
+        assert!(worse.is_empty(), "attn_mma_hh errs more than hh_old against f64 at {}", worse.join("; "));
+    }
+
     /// BS-05's falsifier: one 1024-row chunk of the 30B's prompt attending after 16k, 65k and 121,700
     /// cached positions, on attn_flash_h (STRICT today), attn_mma_hh (BS-05) and attn_mma_h (plain
     /// f16, the tensor cores' ceiling), in ms and TFLOP/s (4 * 128 flops a head a key).
@@ -13247,8 +13533,9 @@ extern "C" __global__ void __launch_bounds__(256) attn_flash_main_h(float* att, 
             let mut first = 0f64;
             let groups = (b * nh / nkv).div_ceil(64);
             for (name, f, threads) in [("attn_flash_h", &flash, 256u32), ("attn_mma_hh", &hh, 128), ("attn_mma_h", &h, 128)] {
-                let grid_dim = if name == "attn_mma_hh" { super::hh_grid(nkv, groups) } else { (nkv as u32, groups as u32, 1) };
-                let cfg = LaunchConfig { grid_dim, block_dim: (threads, 1, 1), shared_mem_bytes: 0 };
+                let cfg = if name == "attn_mma_hh" { super::hh_launch(f, nkv, b * nh / nkv).unwrap() } else {
+                    LaunchConfig { grid_dim: (nkv as u32, groups as u32, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }
+                };
                 let go = |att: &mut cudarc::driver::CudaSlice<f32>| {
                     let mut l = stream.launch_builder(f);
                     l.arg(att).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
@@ -13361,8 +13648,9 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
         let mma_m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(super::KERNELS_MMA, opts()).unwrap()).unwrap();
         let (hh, h) = (mma_m.load_function("attn_mma_hh").unwrap(), mma_m.load_function("attn_mma_h").unwrap());
         for (name, f) in [("attn_mma_hh", &hh), ("attn_mma_h", &h)] {
-            println!("prefill_ceiling {name}: {} registers, {} B spilled a thread, {} blocks of 128 an SM", f.num_regs().unwrap(),
-                     f.local_size_bytes().unwrap(), f.occupancy_max_active_blocks_per_multiprocessor(128, 0, None).unwrap());
+            let threads = f.max_threads_per_block().unwrap() as u32;
+            println!("prefill_ceiling {name}: {} registers, {} B spilled a thread, {} blocks of {threads} an SM", f.num_regs().unwrap(),
+                     f.local_size_bytes().unwrap(), f.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None).unwrap());
         }
         let stream = ctx.new_stream().unwrap();
         let time = |reps: usize, f: &dyn Fn()| time_on(&stream, reps, f);
@@ -13371,10 +13659,8 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
         let b = super::moe_prompt_chunk(crate::MOE_PROMPT_CHUNK, prompt, super::sm_count(), nh, nkv);
         let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
         let groups = (b * nh / nkv).div_ceil(64);
-        let cfg = |name: &str| LaunchConfig {
-            grid_dim: if name == "attn_mma_hh" { super::hh_grid(nkv, groups) } else { (nkv as u32, groups as u32, 1) },
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
+        let cfg = |name: &str| if name == "attn_mma_hh" { super::hh_launch(&hh, nkv, b * nh / nkv).unwrap() } else {
+            LaunchConfig { grid_dim: (nkv as u32, groups as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }
         };
         let flops = |p0: usize, rows: usize| prompt_attn_flops(nh, hd, p0, rows);
         let mut fit = Vec::new();
@@ -13428,14 +13714,14 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
         }
     }
 
-    /// The 30B's STRICT prompt attention keeps its tensor cores 58% busy at long context: the last
+    /// The 30B's STRICT prompt attention keeps its tensor cores 62% busy at long context: the last
     /// chunk of a 121,700-token prompt through attn_mma_hh, whose two halves issue two mma for every
-    /// useful one, takes no longer than 2 * useful / (0.58 * the card's own m16n8k16 rate, measured
-    /// in the same run), about 65 ms on a 3090.  just remote quiet gpu-test prefill_attn_bar
+    /// useful one, takes no longer than 2 * useful / (0.62 * the card's own m16n8k16 rate, measured
+    /// in the same run), about 61 ms on a 3090.  just remote quiet gpu-test prefill_attn_bar
     #[test]
     #[ignore]
     fn prefill_attn_bar() {
-        prefill_attn_busy(0.58);
+        prefill_attn_busy(0.62);
     }
 
     /// The next step past prefill_attn_bar, not yet met: 70% busy, about 54 ms on a 3090.
@@ -13449,7 +13735,7 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
     /// The last chunk of a 121,700-token prompt through attn_mma_hh keeps the tensor cores at least
     /// `share` busy.
     fn prefill_attn_busy(share: f64) {
-        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        use cudarc::driver::PushKernelArg;
         let _card = super::card_shared();
         let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
         let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
@@ -13461,7 +13747,7 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
         let b = super::moe_prompt_chunk(crate::MOE_PROMPT_CHUNK, prompt, super::sm_count(), nh, nkv);
         let p0 = prompt - b;
         let (nhi, nkvi, bi, scale) = (nh as i32, nkv as i32, b as i32, 1.0f32 / (hd as f32).sqrt());
-        let cfg = LaunchConfig { grid_dim: super::hh_grid(nkv, (b * nh / nkv).div_ceil(64)), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let cfg = super::hh_launch(&hh, nkv, b * nh / nkv).unwrap();
         let (q, kc, vc) = flash_inputs(11, nh, nkv, p0, b);
         let bits = |c: &[f32]| -> Vec<u16> { c.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect() };
         let qs = stream.clone_htod(&q).unwrap();
@@ -13487,234 +13773,23 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
                 secs * 1e3, limit * 1e3, 100.0 * share);
     }
 
-    /// Shapes of attn_mma_hh's arithmetic, each timed on the last chunk of a 121,700-token prompt
-    /// and compared bit for bit with attn_mma_hh: blocks of 4 or 8 warps (64 or 128 rows a block),
-    /// and K and V read into shared by plain loads or by cp.async, the tile's V while its scores are
-    /// taken and the next tile's K while its P V is.  just remote quiet gpu-test prefill_attn_shapes
+    /// Shapes of attn_mma_hh's arithmetic, each timed at 16k and on the last chunk of a 121,700-token
+    /// prompt and compared bit for bit with hh_old (4 warps, plain loads): attn_mma_hh (8 warps,
+    /// cp.async) and hh_w4_kmlmcp (4 warps, cp.async).  just remote quiet gpu-test prefill_attn_shapes
     #[test]
     #[ignore]
     fn prefill_attn_shapes() {
-        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        use cudarc::driver::PushKernelArg;
         const SHAPES: &str = r#"
-// KM: a KV head's row groups are consecutive blocks (blockIdx.x the group, blockIdx.y the KV head),
-// so the blocks on the card at once read fewer heads' keys. LM: K's fragments by ldmatrix.
-// QL: Q's low halves in dynamic shared memory (16 W rows of AM_P halves), read by ldmatrix, not held.
-template <int W, bool AS, bool KM = false, bool LM = false, bool QL = false>
-__device__ __forceinline__ void hh_shape(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
-                                         int nh, int nkv, const int* posp, float scale, int B) {
-    __shared__ __align__(16) unsigned short Ks[64 * AM_P];
-    __shared__ __align__(16) unsigned short Vs[64 * AM_P];
-    extern __shared__ __align__(16) unsigned short Qls[];
-    const int hd = 128, NT = 32 * W, R = 16 * W;
-    int kvh = KM ? blockIdx.y : blockIdx.x, G = nh / nkv, kvd = nkv * hd, p0 = *posp, ng = B * G;
-    int g0 = KM ? (gridDim.x - 1 - blockIdx.x) * R : (gridDim.y - 1 - blockIdx.y) * R;
-    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = lane >> 2, c = lane & 3;
-    const int top = p0 + (min(g0 + R, ng) - 1) / G + 1, tiles = (top + 63) >> 6;
-    int ga = g0 + 16 * warp + r, gb = ga + 8;
-    int pa = ga < ng ? p0 + ga / G : -1, pb = gb < ng ? p0 + gb / G : -1;
-    size_t ia = ((size_t)(ga / G) * nh + kvh * G + ga % G), ib = ((size_t)(gb / G) * nh + kvh * G + gb % G);
-    const float* qa = ga < ng ? q + ia * hd : nullptr;
-    const float* qb = gb < ng ? q + ib * hd : nullptr;
-    unsigned qf[8][4], ql[8][4];
-#pragma unroll
-    for (int ks = 0; ks < 8; ks++) {
-        int d = 16 * ks + 2 * c;
-        float2 x0 = qa ? *(const float2*)&qa[d] : make_float2(0.0f, 0.0f), x2 = qa ? *(const float2*)&qa[d + 8] : make_float2(0.0f, 0.0f);
-        float2 x1 = qb ? *(const float2*)&qb[d] : make_float2(0.0f, 0.0f), x3 = qb ? *(const float2*)&qb[d + 8] : make_float2(0.0f, 0.0f);
-        qf[ks][0] = h2(x0.x, x0.y);
-        qf[ks][1] = h2(x1.x, x1.y);
-        qf[ks][2] = h2(x2.x, x2.y);
-        qf[ks][3] = h2(x3.x, x3.y);
-        ql[ks][0] = h2(h_lo(x0.x), h_lo(x0.y));
-        ql[ks][1] = h2(h_lo(x1.x), h_lo(x1.y));
-        ql[ks][2] = h2(h_lo(x2.x), h_lo(x2.y));
-        ql[ks][3] = h2(h_lo(x3.x), h_lo(x3.y));
-        if (QL) {
-            unsigned short* qr = &Qls[(16 * warp + r) * AM_P + d];
-            *(unsigned*)&qr[0] = ql[ks][0];
-            *(unsigned*)&qr[8 * AM_P] = ql[ks][1];
-            *(unsigned*)&qr[8] = ql[ks][2];
-            *(unsigned*)&qr[8 * AM_P + 8] = ql[ks][3];
-        }
-    }
-    if (QL) __syncwarp();
-    float ma = -3.0e38f, mb = -3.0e38f, la = 0.0f, lb = 0.0f, o[16][4];
-#pragma unroll
-    for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
-    // A tile's 64 rows of 128 halves are 1024 pieces of 16 bytes, NT threads a pass.
-#define HH_LOAD(S, SRC, T0) _Pragma("unroll") for (int u = 0; u < 1024 / NT; u++) { \
-        int i = threadIdx.x + NT * u, row = i >> 4, col = (i & 15) * 8, t = (T0) + row; \
-        size_t at = (size_t)t * kvd + kvh * hd + col; \
-        if (AS) cp_async16(&S[row * AM_P + col], t < top ? (const void*)&SRC[at] : (const void*)SRC, t < top); \
-        else *(uint4*)&S[row * AM_P + col] = t < top ? *(const uint4*)&SRC[at] : make_uint4(0u, 0u, 0u, 0u); }
-    if (AS) {
-        HH_LOAD(Ks, kc, 0)
-        asm volatile("cp.async.commit_group;" ::: "memory");
-    }
-    for (int ti = 0; ti < tiles; ti++) {
-        const int t0 = ti * 64;
-        if (AS) {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-            __syncthreads();
-            HH_LOAD(Vs, vc, t0)
-            asm volatile("cp.async.commit_group;" ::: "memory");
-        } else {
-            __syncthreads();
-            HH_LOAD(Ks, kc, t0)
-            HH_LOAD(Vs, vc, t0)
-            __syncthreads();
-        }
-        float s[8][4];
-#pragma unroll
-        for (int nt = 0; nt < 8; nt++) {
-            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
-            // The B fragments of the tile's keys nt*8.. for each k-step: kb[ks][0] dimensions 16ks + 2c
-            // of key r, kb[ks][1] eight on; by ldmatrix (LM), lane L naming key L % 8 at 16ks + 8(L / 8),
-            // two k-steps an ldmatrix.
-            unsigned kb[8][2];
-            if (LM) {
-#pragma unroll
-                for (int ks = 0; ks < 8; ks += 2) {
-                    unsigned addr = (unsigned)__cvta_generic_to_shared(&Ks[(nt * 8 + (lane & 7)) * AM_P + 16 * ks + 8 * (lane >> 3)]);
-                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                                 : "=r"(kb[ks][0]), "=r"(kb[ks][1]), "=r"(kb[ks + 1][0]), "=r"(kb[ks + 1][1]) : "r"(addr));
-                }
-            } else {
-                const unsigned short* kr = &Ks[(nt * 8 + r) * AM_P + 2 * c];
-#pragma unroll
-                for (int ks = 0; ks < 8; ks++) {
-                    kb[ks][0] = *(const unsigned*)&kr[16 * ks];
-                    kb[ks][1] = *(const unsigned*)&kr[16 * ks + 8];
-                }
-            }
-#pragma unroll
-            for (int ks = 0; ks < 8; ks++) mma16816(s[nt], qf[ks], kb[ks][0], kb[ks][1]);
-            float sl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (QL) {
-                // The A fragment of k-step ks: lane L names row L % 16 at dimension 16ks + 8(L / 16).
-#pragma unroll
-                for (int ks = 0; ks < 8; ks++) {
-                    unsigned a[4];
-                    unsigned addr = (unsigned)__cvta_generic_to_shared(&Qls[(16 * warp + (lane & 15)) * AM_P + 16 * ks + 8 * (lane >> 4)]);
-                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(addr));
-                    mma16816(sl, a, kb[ks][0], kb[ks][1]);
-                }
-            } else {
-#pragma unroll
-                for (int ks = 0; ks < 8; ks++) mma16816(sl, ql[ks], kb[ks][0], kb[ks][1]);
-            }
-#pragma unroll
-            for (int e = 0; e < 4; e++) s[nt][e] += sl[e] * (1.0f / 2048.0f);
-        }
-        float xa = ma, xb = mb;
-#pragma unroll
-        for (int nt = 0; nt < 8; nt++) {
-            int t = t0 + nt * 8 + 2 * c;
-            s[nt][0] = t <= pa ? s[nt][0] * scale : -3.0e38f;
-            s[nt][1] = t + 1 <= pa ? s[nt][1] * scale : -3.0e38f;
-            s[nt][2] = t <= pb ? s[nt][2] * scale : -3.0e38f;
-            s[nt][3] = t + 1 <= pb ? s[nt][3] * scale : -3.0e38f;
-            xa = fmaxf(xa, fmaxf(s[nt][0], s[nt][1]));
-            xb = fmaxf(xb, fmaxf(s[nt][2], s[nt][3]));
-        }
-        xa = fmaxf(xa, __shfl_xor_sync(0xffffffffu, xa, 1));
-        xa = fmaxf(xa, __shfl_xor_sync(0xffffffffu, xa, 2));
-        xb = fmaxf(xb, __shfl_xor_sync(0xffffffffu, xb, 1));
-        xb = fmaxf(xb, __shfl_xor_sync(0xffffffffu, xb, 2));
-        float aa = sm_exp<0>(ma - xa), ab = sm_exp<0>(mb - xb);
-        ma = xa;
-        mb = xb;
-        la *= aa;
-        lb *= ab;
-#pragma unroll
-        for (int nt = 0; nt < 8; nt++) {
-            s[nt][0] = sm_exp<0>(s[nt][0] - xa);
-            s[nt][1] = sm_exp<0>(s[nt][1] - xa);
-            s[nt][2] = sm_exp<0>(s[nt][2] - xb);
-            s[nt][3] = sm_exp<0>(s[nt][3] - xb);
-            la += s[nt][0] + s[nt][1];
-            lb += s[nt][2] + s[nt][3];
-        }
-#pragma unroll
-        for (int j = 0; j < 16; j++) {
-            o[j][0] *= aa;
-            o[j][1] *= aa;
-            o[j][2] *= ab;
-            o[j][3] *= ab;
-        }
-        unsigned ph[4][4], pl[4][4];
-#pragma unroll
-        for (int kk = 0; kk < 4; kk++) {
-            const float* a = s[2 * kk];
-            const float* b = s[2 * kk + 1];
-            ph[kk][0] = h2(a[0], a[1]);
-            ph[kk][1] = h2(a[2], a[3]);
-            ph[kk][2] = h2(b[0], b[1]);
-            ph[kk][3] = h2(b[2], b[3]);
-            pl[kk][0] = h2(h_lo(a[0]), h_lo(a[1]));
-            pl[kk][1] = h2(h_lo(a[2]), h_lo(a[3]));
-            pl[kk][2] = h2(h_lo(b[0]), h_lo(b[1]));
-            pl[kk][3] = h2(h_lo(b[2]), h_lo(b[3]));
-        }
-        if (AS) {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-            __syncthreads();
-            if (ti + 1 < tiles) {
-                HH_LOAD(Ks, kc, t0 + 64)
-            }
-            asm volatile("cp.async.commit_group;" ::: "memory");
-        }
-#pragma unroll
-        for (int j = 0; j < 16; j += 2) {
-            float th[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-            float tl[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-#pragma unroll
-            for (int kk = 0; kk < 4; kk++) {
-                const unsigned short* vr = &Vs[(kk * 16 + (lane & 15)) * AM_P + ((lane >> 4) << 3)];
-                unsigned b0, b1, b2, b3;
-                unsigned addr = (unsigned)__cvta_generic_to_shared(vr + 8 * j);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
-                mma16816(th[0], ph[kk], b0, b1);
-                mma16816(th[1], ph[kk], b2, b3);
-                mma16816(tl[0], pl[kk], b0, b1);
-                mma16816(tl[1], pl[kk], b2, b3);
-            }
-#pragma unroll
-            for (int e = 0; e < 4; e++) {
-                o[j][e] += th[0][e] + tl[0][e] * (1.0f / 2048.0f);
-                o[j + 1][e] += th[1][e] + tl[1][e] * (1.0f / 2048.0f);
-            }
-        }
-    }
-#undef HH_LOAD
-    la += __shfl_xor_sync(0xffffffffu, la, 1);
-    la += __shfl_xor_sync(0xffffffffu, la, 2);
-    lb += __shfl_xor_sync(0xffffffffu, lb, 1);
-    lb += __shfl_xor_sync(0xffffffffu, lb, 2);
-    if (ga < ng) {
-        float* out = att + ((size_t)(ga / G) * nh + kvh * G + ga % G) * hd + 2 * c;
-#pragma unroll
-        for (int j = 0; j < 16; j++) *(float2*)&out[8 * j] = make_float2(o[j][0] / la, o[j][1] / la);
-    }
-    if (gb < ng) {
-        float* out = att + ((size_t)(gb / G) * nh + kvh * G + gb % G) * hd + 2 * c;
-#pragma unroll
-        for (int j = 0; j < 16; j++) *(float2*)&out[8 * j] = make_float2(o[j][2] / lb, o[j][3] / lb);
-    }
+extern "C" __global__ void __launch_bounds__(128) hh_w4_kmlmcp(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
+                                                               int nh, int nkv, const int* posp, float scale, int B) {
+    attn_hh_body<4, true, true, true>(att, q, kc, vc, nh, nkv, posp, scale, B);
 }
-#define HH_SHAPE(NAME, W, AS, KM, LM, QL) extern "C" __global__ void __launch_bounds__(32 * W) NAME(float* att, const float* q, \
-    const unsigned short* kc, const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) { \
-    hh_shape<W, AS, KM, LM, QL>(att, q, kc, vc, nh, nkv, posp, scale, B); }
-HH_SHAPE(hh_w4_kmlmcp, 4, true, true, true, false)
-HH_SHAPE(hh_w8_kmlmcp, 8, true, true, true, false)
-HH_SHAPE(hh_w8_kmlmcpql, 8, true, true, true, true)
 "#;
         let _card = super::card_shared();
         let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
         let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
-        let m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(format!("{}{SHAPES}", super::KERNELS_MMA), opts).unwrap()).unwrap();
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(format!("{}{HH_OLD}{SHAPES}", super::KERNELS_MMA), opts).unwrap()).unwrap();
         let stream = ctx.new_stream().unwrap();
         let bar = mma_bar(&ctx, &stream);
         let (nh, nkv, hd, prompt) = (32usize, 4usize, 128usize, 121_700usize);
@@ -13730,16 +13805,13 @@ HH_SHAPE(hh_w8_kmlmcpql, 8, true, true, true, true)
             let pos = stream.clone_htod(&[p0 as i32]).unwrap();
             let useful = prompt_attn_flops(nh, hd, p0, b);
             let mut want: Option<Vec<f32>> = None;
-            // (name, warps, ql): ql shapes keep Q's low halves in 16·warps rows of 136 halves of dynamic shared memory.
-            let shapes = [("attn_mma_hh", 4u32, false), ("hh_w4_kmlmcp", 4, false), ("hh_w8_kmlmcp", 8, false), ("hh_w8_kmlmcpql", 8, true)];
+            let shapes = ["hh_old", "attn_mma_hh", "hh_w4_kmlmcp"];
             // Twice round, so a time that moves between runs of one kernel shows.
-            for (name, warps, ql) in shapes.into_iter().chain(shapes) {
+            for name in shapes.into_iter().chain(shapes) {
                 let f = m.load_function(name).unwrap();
-                let dynamic = if ql { 16 * warps * 136 * 2 } else { 0 };
-                f.set_attribute(cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic as i32).unwrap();
                 let att = std::cell::RefCell::new(stream.alloc_zeros::<f32>(b * nh * hd).unwrap());
-                let groups = (b * nh / nkv).div_ceil(16 * warps as usize) as u32;
-                let cfg = LaunchConfig { grid_dim: (groups, nkv as u32, 1), block_dim: (32 * warps, 1, 1), shared_mem_bytes: dynamic };
+                let cfg = super::hh_launch(&f, nkv, b * nh / nkv).unwrap();
+                let warps = cfg.block_dim.0 / 32;
                 let go = || {
                     let mut a = att.borrow_mut();
                     let mut l = stream.launch_builder(&f);
@@ -13750,13 +13822,13 @@ HH_SHAPE(hh_w8_kmlmcpql, 8, true, true, true, true)
                 let secs = time_on(&stream, 5, &go);
                 let got = stream.clone_dtoh(&*att.borrow()).unwrap();
                 let differ = want.as_ref().map_or(0, |w| w.iter().zip(&got).filter(|(x, y)| x.to_bits() != y.to_bits()).count());
-                // The largest move from attn_mma_hh's output, as a share of that output's largest magnitude.
+                // The largest move from hh_old's output, as a share of that output's largest magnitude.
                 let moved = want.as_ref().map_or(0.0, |w| {
                     let top = w.iter().fold(0.0f32, |m, x| m.max(x.abs()));
                     w.iter().zip(&got).fold(0.0f32, |m, (x, y)| m.max((x - y).abs())) / top
                 });
-                println!("prefill_shapes p0 {p0} {name}: {} regs, {} B spilled, {} blocks an SM · {:.2} ms · tensor cores {:.0}% busy · {differ} of {} outputs differ from attn_mma_hh, by {moved:.2e} at most",
-                         f.num_regs().unwrap(), f.local_size_bytes().unwrap(), f.occupancy_max_active_blocks_per_multiprocessor(32 * warps, dynamic as usize, None).unwrap(),
+                println!("prefill_shapes p0 {p0} {name}: {warps} warps, {} regs, {} B spilled, {} blocks an SM · {:.2} ms · tensor cores {:.0}% busy · {differ} of {} outputs differ from hh_old, by {moved:.2e} at most",
+                         f.num_regs().unwrap(), f.local_size_bytes().unwrap(), f.occupancy_max_active_blocks_per_multiprocessor(32 * warps, 0, None).unwrap(),
                          secs * 1e3, 100.0 * 2.0 * useful / secs / (bar[0] * 1e12), got.len());
                 if want.is_none() {
                     want = Some(got);

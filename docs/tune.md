@@ -13,29 +13,33 @@ lemur run  --model qwen3-0.6b --prompt "..."     # no placement flags: it runs t
 > **The smallest placement that runs as fast as the fastest, among those that give the CPU's answer
 > and fit the budget.**
 
-1. **The candidates.** CPU only first, as the reference; then the first ¼, ½, ¾ and all of the
-   layers in VRAM; then the last quarter on the SSD, once with the rest on the CPU and once with
-   half the layers in VRAM. For a 28-layer model that is seven placements. A placement whose
-   decode is mostly CPU work (every layer off the card, or a mixture of experts split with no
-   experts on it) is also measured two threads either side of the runtime's default pool, through
-   `RAYON_NUM_THREADS`: at 10 and 14 where the default is 12. A twin is never under one thread or
-   over the CPUs the process may use, and one that would equal the default is dropped. For the
-   28-layer model, the CPU reference and the SSD-only placement each get two twins, which makes
-   eleven candidates. A twin is a candidate like any other, so on the same VRAM the faster pool
-   wins, and the default stands unless a neighbour beats it on this machine. Half the pool is not
-   tried: on the server, CPU only, five runs each, 16, 14, 12 and 8 threads ran the 0.6B at 66.3,
-   66.7, 65.2 and 62.7 tok/s and the 30B at 13.8, 14.0, 13.9 and 13.0, and half was the slowest on
-   the desktop too.
+1. **The candidates.** CPU only comes first, as the reference. Then the first ¼, ½, ¾ and all of
+   the layers go in VRAM. Then the last quarter goes on the SSD, once with the rest on the CPU and
+   once with half the layers in VRAM. For a 28-layer model that is seven placements.
+
+   A placement whose decode is mostly CPU work is also measured with two threads either side of
+   the runtime's default pool, through `RAYON_NUM_THREADS`: at 10 and 14 where the default is 12.
+   That covers every layer off the card, or a mixture of experts split with no experts on it. A
+   twin is never under one thread or over the CPUs the process may use, and one that would equal
+   the default is dropped. For the 28-layer model, the CPU reference and the SSD-only placement
+   each get two twins, which makes eleven candidates.
+
+   A twin is a candidate like any other, so on the same VRAM the faster pool wins, and the default
+   stands unless a neighbour beats it on this machine. Half the pool is not tried.
+   On the Core i9-13900F, CPU only, five runs each, 16, 14, 12 and 8 threads ran the 0.6B at 66.3,
+   66.7, 65.2 and 62.7 tok/s. They ran the 30B at 13.8, 14.0, 13.9 and 13.0, and half was the slowest on the
+   Core i5-12600K too.
 2. **Each is run for real.** Through the real `lemur` binary with [`lemur-trace`](trace.md)
    watching, `--max-tokens` tokens each (default 128), always the same prompt, in rounds. A warm-up
    round runs every placement once, the CPU reference first; it is kept as `warmup_tok_s` and never
    scored. Then `--reps` scored rounds (default 3), each starting one placement later than the last,
    so no placement is always the one that runs first.
-3. **Disqualified:** a placement that did not run (`failed`), one whose text differs from the CPU
-   reference's (`wrong_answer`), one whose peak VRAM by NVML's account is over `--vram-budget`
-   (`over_budget`), one that reads more from the SSD per decoded token than `--ssd-budget`
-   (`over_ssd_budget`), and one measured on a busy machine (`disturbed`). Around every run, tune reads
-   the machine's busy CPU time from `/proc/stat` and subtracts the run's own, from `getrusage`.
+3. **Some are disqualified.** A placement is out if it did not run (`failed`), if its text differs
+   from the CPU reference's (`wrong_answer`), or if its peak VRAM by NVML's account is over
+   `--vram-budget` (`over_budget`). So is one that reads more from the SSD per decoded token than
+   `--ssd-budget` (`over_ssd_budget`), and one measured on a busy machine (`disturbed`).
+
+   Around every run, tune reads the machine's busy CPU time from `/proc/stat` and subtracts the run's own, from `getrusage`.
    If, during the worst of its runs, other processes used more than 1.75 CPU cores, the placement's
    numbers are kept in the file, but it cannot win: its speed is partly the machine's load. Tune
    says so in words, and exits non-zero when no placement qualifies.
@@ -106,9 +110,9 @@ A run teaches the file nothing when:
   (the raw prompt under `--raw`).
 
 The last rule is there because decode slows as the context grows, and a rate behind a long prompt
-measures the prompt as much as the placement. On one RTX 3090 of a server with two, Qwen3-0.6B decoding 128 tokens,
-three runs each, at `78d67a8`: fully on the card it made 680.6 tok/s behind tune's short prompt
-and 371.2 behind about 2,000 tokens; on the CPU alone, 72.2 and 24.8.
+measures the prompt as much as the placement. On one RTX 3090, Qwen3-0.6B decoded 128 tokens, three
+runs each, at `78d67a8`. Fully on the card it made 680.6 tok/s behind tune's short prompt and 371.2
+behind about 2,000 tokens; on the CPU alone, 72.2 and 24.8.
 
 `lemur run` says `lemur: added this run to <file>` when a run joins its row. The file is written
 whole to a sibling and renamed over the original, so a reader never sees half of one.
@@ -125,8 +129,8 @@ Qwen3-0.6B Q8_0, `d0627f2`, one RTX 3090 24 GB of a two-card machine with 32 CPU
 ## A mixture of experts
 
 On a model with experts, the candidates are different. After the CPU reference, every layer goes
-on the card, with each expert budget in turn: 0, 2 and 4 GiB, then every 4 GiB, up to whichever is
-smallest of the VRAM budget, the card and the experts' own size. On one 24 GB card, the 30B's
+on the card, with each expert budget in turn: 0, 2 and 4 GiB, then every 4 GiB. The budgets stop at
+whichever is smallest of the VRAM budget, the card and the experts' own size. On one 24 GB card, the 30B's
 budgets run from 0 to 20 GiB.
 
 A budget that caches experts starts its warm-up run with no use counts, and that rate is also kept
@@ -143,13 +147,18 @@ beside its bar, hollow where the file records it as a warm-up:
   <img src="tune-qwen3-30b-a3b.svg" alt="lemur tune on Qwen3-30B-A3B on one RTX 3090: eight placements; every layer and 20 GiB of experts on the card kept at 81.9 tok/s, the fastest, against 78.0 at 16 GiB and 12.8 on the CPU alone" width="100%">
 </p>
 
-Qwen3-30B-A3B Q8_0 (31 GB), `e0a1f59`, one RTX 3090 24 GB of a two-card machine with 32 CPU
-threads, no `--vram-budget`, a warm-up and then three scored rounds of 128 tokens per candidate,
-2026-12-08. All eight gave the CPU's answer, and other processes used at most 0.85 CPU cores beside
-any run, so none was disturbed. Every step of experts the card holds buys speed, up to 20 GiB at
-81.9 tok/s in 20898 MiB. 16 GiB's best run (78.9) did not reach 20 GiB's slowest (81.9), so the
+Qwen3-30B-A3B Q8_0 (31 GB), `e0a1f59`, one RTX 3090 24 GB with 32 CPU threads, no
+`--vram-budget`, a warm-up and then three scored rounds of 128 tokens per candidate, 2026-12-08.
+All eight gave the CPU's answer, and other processes used at most 0.85 CPU cores beside any run, so
+none was disturbed.
+
+> **Every step of experts the card holds buys speed, up to 20 GiB at 81.9 tok/s in 20898 MiB.**
+
+16 GiB's best run (78.9) did not reach 20 GiB's slowest (81.9), so the
 smallest placement as fast as the fastest is the fastest itself, and tune keeps 20 GiB. That is six
 times the CPU alone (12.8) and nearly four times every layer on the card with its experts left in
-RAM (21.0). The warm-up at 20 GiB, before any use counts existed, made 46.8 tok/s. Through every
+RAM (21.0). The warm-up at 20 GiB, before any use counts existed, made 46.8 tok/s.
+
+Through every
 GPU run the card's `card` record shows its SM clock steady at 1695 MHz of a 2130 MHz ceiling, with
 no throttle reasons. This is one tuning run, and its numbers move a few percent from run to run.
