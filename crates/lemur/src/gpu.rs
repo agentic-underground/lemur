@@ -7353,7 +7353,7 @@ impl Gpu {
 
     /// O-41: the KV bytes of the fitted context a lazily mapped cache has not mapped; None when the
     /// cache is not lazily mapped.
-    fn kv_unlent(&self) -> Option<u64> {
+    pub(crate) fn kv_unlent(&self) -> Option<u64> {
         let guard = self.state.lock().unwrap();
         let st = guard.as_ref().filter(|st| st.lazy)?;
         let mapped: usize = st.regions.iter().map(|r| r.mapped_bytes()).sum();
@@ -9743,7 +9743,8 @@ impl Gpu {
     /// O-41: a lazily mapped cache holds positions `0..end`: the segments under them not mapped yet
     /// are, after the coldest experts have given back their share of the budget's loan.
     fn kv_grow(&self, st: &mut State, end: usize) -> Result<(), String> {
-        if !st.lazy {
+        // A planar cache (WB04) is where decode stores and reads: the f16 it replaced stays unmapped.
+        if !st.lazy || st.planar.is_some() {
             return Ok(());
         }
         let bytes = 2 * end.min(st.cap) * self.cfg.n_kv * self.cfg.head_dim;

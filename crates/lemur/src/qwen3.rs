@@ -4787,6 +4787,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn decode_from_a_planar_cache_maps_none_of_the_f16_one_back() {
+        let _card = crate::gpu::card_alone();
+        // O-41 and WB04: a cache mapped as it is written (the KV lent to the experts) is rewritten
+        // planar after its prompt, which unmaps every f16 segment; decode stores into and reads the
+        // planes. Ten decoded tokens must map none of the f16 cache back: the 30B at warp 3 on a 65k
+        // prompt asked for all 6 GiB of it at its first token, on a card the planes and experts had filled.
+        let mut rnd = xorshift(0x0b51_4000_0000_0041);
+        let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
+        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
+            Ok(g) => g.kv_segment_positions().unwrap(),
+            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        };
+        let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
+        let cap = (segment + 512).next_multiple_of(64);
+        net.cfg.ctx_max = cap;
+        let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).unwrap();
+        gpu.set_kv_pack(false);
+        gpu.cache_experts(u64::MAX / 2, None).unwrap();
+        gpu.lend_kv_room(Some(cap));
+        gpu.begin_kv(cap, true).unwrap();
+        let mut s = net.session(cap, KvType::F16);
+        let mut history = prompt.clone();
+        gpu.prompt_begins(prompt.len());
+        let next = net.prefill_gpu(&file, &gpu, &mut s, &prompt, 64).unwrap();
+        gpu.prompt_done(prompt.len(), true);
+        gpu.make_planar(prompt.len(), crate::planar::Gears::default(), false).unwrap().expect("a planar cache");
+        let unlent = gpu.kv_unlent().expect("a cache mapped as it is written");
+        let mut tokens = 0;
+        net.decode_greedy(&file, Some(&gpu), &mut s, &mut history, next, None, None, |_| {
+            tokens += 1;
+            tokens < 10
+        })
+        .unwrap();
+        assert_eq!(tokens, 10, "decode stopped early");
+        assert_eq!(gpu.kv_unlent(), Some(unlent), "decode from the planes mapped the f16 cache back");
+    }
+
+    #[test]
     fn a_prompt_whose_packing_does_not_fit_beside_its_cache_decodes_from_the_f16() {
         let _card = crate::gpu::card_alone();
         // BS-14 on a full card, as the 0.6B at 50,474 tokens on a 12 GB one: a prompt one segment and

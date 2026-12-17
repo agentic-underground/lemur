@@ -130,7 +130,7 @@ A change ships in STRICT only if 29 test prompts come out word for word the same
 - On Qwen3-30B-A3B, a prompt read in chunks can answer slightly differently from the same prompt read one token at a time: a chunk's sums run in a different order, so at a near-tie the next word can differ. This is by design.
 - On Qwen3-30B-A3B, drafting a few tokens ahead and checking them in one pass changed the text on some prompts from what one token at a time would say. **Fixed:** the check now attends exactly as decode does, and a drafting run's text matches `--no-speculate` on all 31 text-check prompts.
 - On Qwen3-30B-A3B with a large `--vram-experts` budget and a very long prompt (about 18,000 tokens), a prompt chunk could run out of card memory, and the run stopped with `CUDA_ERROR_OUT_OF_MEMORY`. **Fixed:** a card that runs out of expert room now frees 256 MiB for the chunk's own buffers, so the run goes on.
-- On Qwen3-30B-A3B on one RTX 3090 at the default fit, WARP levels 1 to 4 can run out of GPU memory at about 65k tokens (intermittently). The default mode is unaffected. A fix is in progress. Meanwhile `--vram-experts 12` lets levels 1 to 4 run there (one run each). At about 121,700 tokens, levels 5 to 7 now run at the default fit.
+- On Qwen3-30B-A3B on one RTX 3090 at the default fit, WARP levels 1 to 4 could run out of GPU memory at about 65k tokens, and levels 5 to 7 at about 121,700. **Fixed:** the default mode and WARP levels 1 to 7 now finish a prompt and decode 16 tokens at 16k, 65k and 121,700 tokens at the default fit (one run each), so `--vram-experts 12` is no longer needed there. Levels 8 to 10 were not checked.
 
 ### WARP_SPEED: the gearbox
 
