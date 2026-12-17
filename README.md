@@ -174,6 +174,8 @@ A level that misses its threshold does not ship. The fix is to remove a shortcut
 
 **Part B: beyond the gearbox.** On long documents STRICT now decodes faster than llama.cpp's server, 28.9 against 19.5 tok/s at 121,700 tokens (1.48×). It reaches its first token there in 218.7 s against 270.5 s and finishes a 16-token answer 1.24× sooner ([bench](docs/bench.md)). [Part B](docs/WARP_PART_B.md) is the design for taking warp further on long documents, with a sense rail of its own. Parts of it are now built, and [the long-document board](docs/long-documents.md) times STRICT and every level from 16,272 to 121,808 tokens.
 
+**Saturation: how close lemur runs to the hardware.** [The saturation pages](docs/saturation/README.md) work out the fastest each machine could run a model with lemur's current kernels, from its measured memory, link and tensor-core rates. They show how much of that ceiling STRICT and each WARP level reach. On one RTX 3090, the 30B's STRICT decode reaches 49.5% of the card's read ceiling at 121,700 tokens and 38.5% after 240.
+
 ## Quick start
 
 ```sh
