@@ -13,11 +13,11 @@ run at the ceiling.
 | page | hardware | status |
 |---|---|---|
 | [One RTX 3090](rtx-3090.md) | RTX 3090 (24 GB), the card alone | card ceilings measured; achieved figures from the latest main builds |
-| RTX 3090 + Core i9-13900F | the card, with the CPU running the experts the card does not hold (128 GB RAM) | to follow |
-| Core i9-13900F | CPU only, 128 GB RAM | to follow |
-| RTX 3060 | RTX 3060 (12 GB), the card alone | to follow; the card's ceilings are to be measured |
-| RTX 3060 + Core i5-12600K | the card, with the CPU (64 GB RAM) | to follow |
-| 2× RTX 3090 | two cards | to follow: the arithmetic only, as lemur does not yet split a model across cards |
+| [RTX 3090 + Core i9-13900F](rtx-3090-and-cpu.md) | the card, with the CPU running the experts the card does not hold (128 GB RAM) | the RAM rate is SPEC |
+| [Core i9-13900F](cpu-only.md) | CPU only, 128 GB RAM | the RAM rate is SPEC; the multiply rate is to be measured |
+| [RTX 3060](rtx-3060.md) | RTX 3060 (12 GB), the card alone | every limit SPEC until the card is measured |
+| [RTX 3060 + Core i5-12600K](rtx-3060-and-cpu.md) | the card, with the CPU (64 GB RAM) | every limit SPEC; the achieved figure is from an older build |
+| [2× RTX 3090](2x-rtx-3090.md) | two cards | the arithmetic only, as lemur does not yet split a model across cards |
 
 ## How a ceiling is worked out
 
