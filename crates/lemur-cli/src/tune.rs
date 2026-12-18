@@ -145,7 +145,8 @@ pub struct Demand {
 }
 
 /// VRAM a card spends before any weight lands: the context, the kernels and the run's scratch.
-pub const CARD_OVERHEAD_MIB: f64 = 512.0;
+/// Measured on a 3090 as what the card held at a prompt's start beyond the weights on it.
+pub const CARD_OVERHEAD_MIB: f64 = 1688.0;
 
 /// The placement a run with no flags and no placement file uses on a card with `free_mib` free:
 /// as many layers in VRAM as fit with their KV cache for `positions` (reserved once, at its
@@ -174,6 +175,23 @@ pub fn fit_to_card(free_mib: f64, d: &Demand, positions: usize) -> Placement {
         }
     }
     Placement { vram, ssd: 0, experts_gib, threads: 0 }
+}
+
+/// The fewest GiB of experts a MoE run keeps on the card beside an f16 cache before warp's planar int8
+/// cache (WB04) is worth its cost: below it, the experts would all run on the CPU.
+pub const PLANAR_MIN_EXPERTS_GIB: u32 = 1;
+
+/// The prompt length from which a warp run (level 3 and up) rewrites its cache as planar int8, on a
+/// card with `free_mib` free, for a model asking `d` with an f16 cache (no planar room in it) and
+/// `positions` of context. Where every layer, the head and [`PLANAR_MIN_EXPERTS_GIB`] of experts fit
+/// beside the f16 cache ([`fit_to_card`]), never (`usize::MAX`): on the 3090 at 121,808 tokens the
+/// planar cache took L4 from 34.9 to 16.7 tok/s and L6 from 30.4 to 19.8. Where they do not, from the
+/// first token (0).
+pub fn planar_from(free_mib: f64, d: &Demand, positions: usize) -> usize {
+    let p = fit_to_card(free_mib, d, positions);
+    let all = p.vram == d.layer_mib.len();
+    let experts = d.experts_mib <= 0.0 || p.experts_gib >= PLANAR_MIN_EXPERTS_GIB;
+    if all && experts { usize::MAX } else { 0 }
 }
 
 /// The expert budget, in whole GiB, a placement of `vram` layers leaves room for on a card with
@@ -972,6 +990,8 @@ mod tests {
     #[test]
     fn a_plain_run_fills_the_card_it_finds_layers_first_then_experts() {
         let at = |vram, experts_gib| Placement { vram, ssd: 0, experts_gib, threads: 0 };
+        // The card sizes below were set against 512 MiB of overhead; o carries them to the one counted.
+        let o = CARD_OVERHEAD_MIB - 512.0;
         // The 30B's shape: 48 small layers, a head, 29400 MiB of experts, an f16 position 96 KiB.
         let f16 = kv_mib_per_position(48, 4, 128, 2);
         assert_eq!(f16, 0.09375);
@@ -979,29 +999,51 @@ mod tests {
         let moe = Demand { layer_mib: vec![25.0; 48], head_mib: 600.0, experts_mib: 29400.0, kv_mib_per_position: f16, prompt_mib: 82.5, decode_mib: 0.0 };
         // A 3090 with another program's 1548 MiB on it: 48 × 25 + 600 and the prompt's buffers
         // leave 19 GiB.
-        assert_eq!(fit_to_card(23000.0, &moe, 100), at(48, 19));
+        assert_eq!(fit_to_card(23000.0 + o, &moe, 100), at(48, 19));
         // A long context's KV cache is paid for out of the experts, once, at its arithmetic (the card
         // reserves it once: 2944 MiB held for 2895 of arithmetic at 32768): 3072 MiB → 16 GiB.
-        assert_eq!(fit_to_card(23000.0, &moe, 32768), at(48, 16));
+        assert_eq!(fit_to_card(23000.0 + o, &moe, 32768), at(48, 16));
         // --kv-f32 doubles it: 6144 MiB → 13 GiB.
         let f32 = Demand { kv_mib_per_position: kv_mib_per_position(48, 4, 128, 4), ..moe };
-        assert_eq!(fit_to_card(23000.0, &f32, 32768), at(48, 13));
+        assert_eq!(fit_to_card(23000.0 + o, &f32, 32768), at(48, 13));
         let moe = Demand { kv_mib_per_position: f16, ..f32 };
         // A card bigger than the model takes every expert and no more.
-        assert_eq!(fit_to_card(48000.0, &moe, 100), at(48, 29));
+        assert_eq!(fit_to_card(48000.0 + o, &moe, 100), at(48, 29));
         // A dense model too big for the card puts as many layers as fit there, and its head stays.
         // A short prompt's buffers are a few MiB: 2000 less 512 + 256 + 4 leaves twelve layers.
         let dense = Demand { layer_mib: vec![100.0; 28], head_mib: 300.0, experts_mib: 0.0, kv_mib_per_position: 0.0, prompt_mib: 4.0, decode_mib: 0.0 };
-        assert_eq!(fit_to_card(2000.0, &dense, 100), at(12, 0));
+        assert_eq!(fit_to_card(2000.0 + o, &dense, 100), at(12, 0));
         // The decode attention's partials are held beside the cache: 30 MiB of them leave eleven.
-        assert_eq!(fit_to_card(2000.0, &Demand { decode_mib: 30.0, layer_mib: dense.layer_mib.clone(), ..dense }, 100), at(11, 0));
+        assert_eq!(fit_to_card(2000.0 + o, &Demand { decode_mib: 30.0, layer_mib: dense.layer_mib.clone(), ..dense }, 100), at(11, 0));
         // Every layer fits but not the head, which goes with the last layer: one layer fewer.
-        assert_eq!(fit_to_card(768.0 + 4.0 + 2800.0 + 100.0, &dense, 100), at(27, 0));
+        assert_eq!(fit_to_card(CARD_OVERHEAD_MIB + FIT_MARGIN_MIB + 4.0 + 2800.0 + 100.0, &dense, 100), at(27, 0));
         // A long prompt's attention partials grow with its context, and take layers with them.
         let long = Demand { prompt_mib: 600.0, layer_mib: dense.layer_mib.clone(), ..dense };
-        assert_eq!(fit_to_card(2000.0, &long, 100), at(6, 0));
+        assert_eq!(fit_to_card(2000.0 + o, &long, 100), at(6, 0));
         // No room for one layer: the CPU.
-        assert_eq!(fit_to_card(500.0, &dense, 100), at(0, 0));
+        assert_eq!(fit_to_card(500.0 + o, &dense, 100), at(0, 0));
+    }
+
+    /// The 30B on a 3090 (24,575 MiB free) at lemur's long row, 121,808 tokens in a 122,880 context:
+    /// every layer, the head and 10 GiB of experts fit beside the f16 cache, so no planar cache. On a
+    /// 3060 (11,740 MiB free) the f16 cache alone (11.25 GiB) does not fit, so the planar cache stays,
+    /// from the first token. A short context on either card keeps the f16 cache.
+    #[test]
+    fn a_warp_run_takes_the_planar_cache_only_where_the_f16_cache_and_an_expert_gib_do_not_fit() {
+        let d = Demand { layer_mib: vec![52.0; 48], head_mib: 300.0, experts_mib: 29.0 * 1024.0, kv_mib_per_position: kv_mib_per_position(48, 4, 128, 2), prompt_mib: 40.0, decode_mib: 10.0 };
+        assert!(fit_to_card(24_575.0, &d, 122_880).experts_gib >= PLANAR_MIN_EXPERTS_GIB, "the 3090 holds the f16 cache and experts");
+        assert_eq!(planar_from(24_575.0, &d, 122_880), usize::MAX, "the 3090 at 121,808: the f16 cache fits, no planar cache");
+        assert_eq!(planar_from(24_575.0, &d, 65_754), usize::MAX, "the 3090 at 65k");
+        assert_eq!(planar_from(11_740.0, &d, 122_880), 0, "the 3060 at 121,808: the f16 cache does not fit, planar from the first token");
+        assert_eq!(planar_from(11_740.0, &d, 1_264), usize::MAX, "the 3060 at 1,008 tokens keeps the f16 cache");
+        // Every layer and the head fit beside the f16 cache with no GiB of experts left: planar.
+        let tight = card_need_mib(&d, 48, 0.0, 65_754) + FIT_MARGIN_MIB + 512.0;
+        assert_eq!(fit_to_card(tight, &d, 65_754).experts_gib, 0);
+        assert_eq!(planar_from(tight, &d, 65_754), 0, "all layers but no expert GiB: planar");
+        // A dense model fits its layers or it does not: no experts to keep.
+        let dense = Demand { experts_mib: 0.0, layer_mib: vec![52.0; 48], ..d };
+        assert_eq!(planar_from(24_575.0, &dense, 122_880), usize::MAX, "a dense model whose f16 cache fits");
+        assert_eq!(planar_from(6_000.0, &dense, 122_880), 0, "a dense model whose f16 cache does not fit");
     }
 
     #[test]
@@ -1022,6 +1064,18 @@ mod tests {
         assert_eq!(expert_room_gib(free, &d, 40, 1_300), 0);
         assert_eq!(expert_room_gib(free, &Demand { experts_mib: 0.0, layer_mib: d.layer_mib.clone(), ..d }, 48, 1_300), 0);
         assert_eq!(expert_room_gib(3_000.0, &d, 48, 1_300), 0);
+    }
+
+    #[test]
+    fn the_fit_counts_the_overhead_a_3090_measured_before_the_30b_read_a_65k_prompt() {
+        // Measured on a 3090 with 24,575 MiB free: at a 65,498-token prompt's start the card held the
+        // 30B's 48 layers (967 MiB) and its head (315), its cache not yet grown, and read 21,605 free.
+        let overhead = 24_575.0 - 21_605.0 - 967.0 - 315.0;
+        assert!(CARD_OVERHEAD_MIB >= overhead, "the fit counts {CARD_OVERHEAD_MIB} MiB of a measured {overhead}");
+        // The fit's own terms for that run: at 15 GiB of experts the prompt ran out of memory, at 14 it
+        // read its answer.
+        let d = Demand { layer_mib: vec![967.0 / 48.0; 48], head_mib: 315.0, experts_mib: 29.0 * 1024.0, kv_mib_per_position: kv_mib_per_position(48, 4, 128, 2), prompt_mib: 193.0, decode_mib: 16.0 };
+        assert_eq!(fit_to_card(24_575.0, &d, 65_515).experts_gib, 14);
     }
 
     #[test]

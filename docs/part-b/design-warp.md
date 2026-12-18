@@ -267,13 +267,15 @@ reach the answer (the WARP_EXAMPLES convention, D-197).
 | 4 | 12 | 6 | 93% | +2.5% | 0 |
 | 5 | 12 | 5 | 90% | +4% | 0 |
 | 6 | 11 | 5 | 88% | +6% | 0 |
-| 7 | 11 | 5 | 85% | +9% | 0 |
+| 7 | 11 | 5 | 85% | +13.5% | 0 |
 | 8 | 10 | 4 | 80% | +14% | 0 |
 | 9 | 10 | 4 | 75% | +20% | 0 |
 | 10 | 9 | 4 | 70% | +30% | 0 |
 
 These are design choices, as the gearbox's were. The first LONG run at level 1 calibrates them and
-they are frozen before level 3's long gears are built.
+they are frozen before level 3's long gears are built. Level 7's PPL bar is the user's ruling from its
+own measurement at a 15 GiB expert budget (judged +12.78% to +12.96%), the widest step between any two
+levels.
 
 **Attribution.** A decode gear is judged on a cache saved from a STRICT prefill (WB02), so a
 failure belongs to the decode gear and not to the prefill gears of the same level. A prefill gear

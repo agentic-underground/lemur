@@ -15,6 +15,7 @@ pub mod kv_pack;
 pub mod kv_region;
 pub mod layer_drop;
 pub mod lda;
+pub mod kscales;
 pub mod planar;
 pub mod planar_prefill;
 pub mod planar_read;
@@ -127,11 +128,6 @@ struct KvFile {
     /// Prompt tokens handed to the layers since the model opened, counted at each prompt path.
     read: std::sync::atomic::AtomicUsize,
 }
-
-/// The prompt length from which warp level 3 and up decode from the planar int8 cache (WB04).
-/// UNDECIDED: the design gates it on the length WB01 measures it to pay from; until that run, the
-/// native training context, past which every long-document row sits.
-pub const PLANAR_FROM: usize = 32_768;
 
 /// Positions the card reads a prompt at once: what the run was told, or else the larger of the
 /// default and the card's `floor`.
@@ -424,7 +420,7 @@ impl Model {
             pruned: 0,
             teal: None,
             draft: None,
-            planar_from: PLANAR_FROM,
+            planar_from: usize::MAX,
             prompt_len: None,
             planar_gears: planar::Gears::default(),
             planar_made: std::sync::Mutex::new(None),
@@ -873,7 +869,8 @@ impl Model {
     }
 
     /// The prompt length from which warp level 3 and up rewrite the cache as planar int8 once the
-    /// prompt is read (WB04); `PLANAR_FROM` unless set here.
+    /// prompt is read (WB04); never unless set here. The CLI sets it from the card's fit: 0 where the
+    /// f16 cache does not fit beside the experts, never where it does.
     pub fn set_warp_planar_from(&mut self, tokens: usize) {
         self.planar_from = tokens;
     }

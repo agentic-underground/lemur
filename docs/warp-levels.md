@@ -100,51 +100,58 @@ llama.cpp.
 
 ## Every level on lemur's main today
 
-> **In decode, llama.cpp leads lemur in one cell only: level 4 on the 121,808-token document.**
+> **On the card, every level decodes faster than llama.cpp at every length timed.**
 
-A sweep of lemur's main on 2026-12-17 timed STRICT and levels 1 to 7 on the 30B, on one RTX 3090
-at lemur's default fit. Every level decodes faster than llama.cpp after 240 and 1,008 tokens and on
-the 65,486-token document. On the 121,808-token document, level 4 writes 16.7 tokens a second against llama.cpp's 19.5 on
-121,700 tokens, level 5 ties, and levels 6 and 7 lead by 0.3.
+Two sweeps of lemur's main timed STRICT and levels 1 to 7 on the 30B, on one RTX 3090 at lemur's
+default fit. The 240, 1,008 and 16k columns are from 2026-12-17, and the two long documents from
+2026-12-18. On the 121,808-token document, level 1 writes 27.8 tokens a second and level 7 writes
+41.0, against llama.cpp's 19.5 on 121,700 tokens.
 
-On long documents, levels 4 to 7 decode slower than STRICT, though they read fewer bytes. Why is
-under investigation. Every level reaches its first token sooner than STRICT at 16k tokens and
-beyond.
+On the long documents, levels 4 to 7 decode faster than STRICT: 45.2 to 57.8 tokens a second
+against STRICT's 40.6 at 65,486 tokens, and 30.7 to 41.0 against 28.0 at 121,808. Levels 1 to 3
+decode at STRICT's pace there. Every level reaches its first token sooner than STRICT at 16k tokens
+and beyond.
+
+On this card the f16 cache fits beside every layer and the experts at both long documents, so lemur
+writes no planar int8 cache. Level 3 runs level 1's arithmetic there, and levels 4 to 7 decode
+without their planar decode: these figures do not include it.
 
 > [!NOTE]
-> Indicative, one run: one untraced run a cell, 256 tokens. The short prompts arrive already
-> formatted; lemur applies its chat template to the long documents. The second 1,008-token
-> column is the sweep's chat row, a second run at that length. Where levels 2 and 3 run level 1's arithmetic, lemur reports level 1: at every length
-> for level 2, and up to 16k for level 3. The long first-token times predate a faster prompt
-> reading that is not yet on main. llama.cpp's figures are the [README](../README.md)'s; it has none
-> recorded for the second 1,008-token run or at 16k. llama.cpp's run read a copy of this document 108 tokens shorter (121,700); lemur's figures are for the full 121,808.
+> Indicative, one run: one untraced run a cell, 256 tokens. Each column's STRICT and level figures
+> come from one sweep. The short prompts arrive already formatted; lemur applies its chat template
+> to the long documents. The second 1,008-token column is the sweep's chat row, a second run at that
+> length. Where levels 2 and 3 run level 1's arithmetic, lemur reports level 1, which it does at
+> every length here. Levels 4 to 7's figures of 2026-12-17 ran on a sidecar without the routing
+> calibration. llama.cpp's figures are the [README](../README.md)'s; it has none recorded for the
+> second 1,008-token run or at 16k. llama.cpp's run read a copy of this document 108 tokens shorter
+> (121,700); lemur's figures are for the full 121,808.
 
 Decode, tokens a second, higher is faster:
 
 | | 240 | 1,008 | 1,008, second run | 16k | 65,486 | 121,808 |
 |---|---:|---:|---:|---:|---:|---:|
-| STRICT | 104.2 | 97.7 | 97.9 | 88.8 | **42.0** | **28.8** |
-| level 1 | 104.5 | 90.7 | 84.3 | 87.4 | 41.6 | 28.2 |
-| level 2 | 103.5 | 90.8 | 84.2 | 87.5 | 41.6 | 28.2 |
-| level 3 | 104.3 | 90.7 | 84.1 | 87.5 | 37.8 | 25.5 |
-| level 4 | 112.6 | 92.1 | 89.7 | 90.6 | 25.3 | 16.7 |
-| level 5 | **131.9** | **120.8** | **121.8** | **95.0** | 28.9 | 19.5 |
-| level 6 | 120.4 | 113.2 | 113.1 | 91.9 | 23.4 | 19.8 |
-| level 7 | 113.3 | 106.2 | 109.1 | 90.3 | 27.9 | 19.8 |
+| STRICT | 104.2 | 97.7 | 97.9 | 88.8 | 40.6 | 28.0 |
+| level 1 | 104.5 | 90.7 | 84.3 | 87.4 | 40.5 | 27.8 |
+| level 2 | 103.5 | 90.8 | 84.2 | 87.5 | 40.5 | 27.8 |
+| level 3 | 104.3 | 90.7 | 84.1 | 87.5 | 40.5 | 27.9 |
+| level 4 | 112.6 | 92.1 | 89.7 | 90.6 | 45.2 | 30.7 |
+| level 5 | **131.9** | **120.8** | **121.8** | **95.0** | **57.8** | 40.4 |
+| level 6 | 120.4 | 113.2 | 113.1 | 91.9 | 57.3 | 39.3 |
+| level 7 | 113.3 | 106.2 | 109.1 | 90.3 | 55.4 | **41.0** |
 | llama.cpp | 29.8 | 29.6 | none recorded | none recorded | 22.2 | 19.5 (read 121,700) |
 
 Seconds to the first token from a ready model, lower is sooner:
 
 | | 240 | 1,008 | 1,008, second run | 16k | 65,486 | 121,808 |
 |---|---:|---:|---:|---:|---:|---:|
-| STRICT | 2.144 | 2.501 | 2.498 | 16.087 | 87.518 | 219.446 |
-| level 1 | 2.052 | 2.251 | 2.219 | 11.626 | 54.328 | 140.599 |
-| level 2 | 2.024 | 2.271 | 2.249 | 11.484 | 53.738 | 139.891 |
-| level 3 | 2.016 | 2.272 | 2.218 | 11.513 | 59.015 | 162.97 |
-| level 4 | 1.737 | 2.022 | 2.122 | 12.062 | 60.696 | 161.598 |
-| level 5 | 1.809 | 1.959 | 2.013 | 9.015 | **51.004** | **138.488** |
-| level 6 | 1.639 | 1.793 | 1.896 | 8.681 | 57.526 | 156.185 |
-| level 7 | 1.554 | **1.785** | **1.72** | **8.457** | 56.528 | 154.848 |
+| STRICT | 2.144 | 2.501 | 2.498 | 16.087 | 82.307 | 204.281 |
+| level 1 | 2.052 | 2.251 | 2.219 | 11.626 | 54.029 | 141.218 |
+| level 2 | 2.024 | 2.271 | 2.249 | 11.484 | 54.131 | 140.796 |
+| level 3 | 2.016 | 2.272 | 2.218 | 11.513 | 54.362 | 141.282 |
+| level 4 | 1.737 | 2.022 | 2.122 | 12.062 | 54.474 | 140.89 |
+| level 5 | 1.809 | 1.959 | 2.013 | 9.015 | 45.629 | 121.468 |
+| level 6 | 1.639 | 1.793 | 1.896 | 8.681 | 44.702 | 119.613 |
+| level 7 | 1.554 | **1.785** | **1.72** | **8.457** | **43.074** | **116.889** |
 | llama.cpp | **1.55** | 2.96 | none recorded | none recorded | 130.0 | 270.5 (read 121,700) |
 
 ## Long documents, every level against STRICT
@@ -197,7 +204,7 @@ tokens, where STRICT ends at 246.
 |---:|---|---|
 | 5 | beta | misses its no-loop bar: four answers of 65 repeat themselves, three of them repeating a right answer where STRICT goes on to new text |
 | 6 | beta | misses its no-loop bar: on this release, three answers of 65 repeat themselves or do not end, where STRICT on the same branch does not |
-| 7 | beta | misses its perplexity bar: +26.33% against a bar of +9% |
+| 7 | beta | misses its short-prompt perplexity bar: +26.33% against a bar of +9%. Its long-document bar is +13.5%, and it passes that one |
 | 8 | beta | misses the same two bars on this release: perplexity +37.371%, judged +48.762% against a bar of +14%, and three answers of 65 that repeat themselves |
 | 9 | beta | misses its perplexity bar, +37.66% against a bar of +20%, and its no-loop bar, on four answers that repeat themselves, none of them a new shape |
 | 10 | not yet checked | its own sense rail has not been run on the 30B |

@@ -513,6 +513,42 @@ the performance cores cost lemur 2.7% at its default 10 threads and 1.1% at 8, a
 tokens per second quiet, with identical texts. The rest of the 13% is not yet explained. This is
 lemur's to fix.
 
+## A sweep of main on long documents, STRICT and WARP levels 1 to 7 — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `9dc1439f`, 2026-12-18
+
+**STRICT's first token comes 6.6% sooner on both long documents than at `70284fa`, with the same
+text.** Both rows wrote the `70284fa` table's texts, `d13102c9e762` and `a6d2aa836f46`.
+
+The method is the `70284fa` table's, except for the 65k placement: lemur's default fit with
+`--experts-file none` and no `--vram` flag, so it fitted 14 GiB of experts where `--vram 48` fitted
+15. The 121,808 row adds `--ctx 122880` and fitted 9 GiB. Greedy, 256 tokens with the end of text
+ignored, decode timed without lemur's tracer, one hold, each run in a quiet window (other cores'
+mean under 1). Each cell is one run. The sidecar for the WARP levels is sha256 `8f33dca3…`.
+
+| row | prompt tokens | | STRICT | L1 | L2 | L3 | L4 | L5 | L6 | L7 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 65k | 65,498 | decode tok/s | 40.6 | 40.5 | 40.5 | 40.5 | 45.2 | **57.8** | 57.3 | 55.4 |
+| 65k | 65,498 | ready → first token | 82.307 s | 54.029 s | 54.131 s | 54.362 s | 54.474 s | 45.629 s | 44.702 s | **43.074 s** |
+| 121,808 | 121,820 | decode tok/s | 28.0 | 27.8 | 27.8 | 27.9 | 30.7 | 40.4 | 39.3 | **41.0** |
+| 121,808 | 121,820 | ready → first token | 204.281 s | 141.218 s | 140.796 s | 141.282 s | 140.89 s | 121.468 s | 119.613 s | **116.889 s** |
+
+On this card the f16 cache fits beside every layer and the experts at both lengths, and lemur says
+so on every level-3-to-7 run: it writes no planar int8 cache. Levels 2 and 3 report level 1 and run
+its arithmetic. Levels 4 to 7 decode from the f16 cache, without their planar decode. One traced run
+a row, as a witness for STRICT: 39.62 and 26.96 tok/s, first token 83.279 and 204.173 s.
+
+Against `70284fa`, STRICT's first token comes 5.79 s sooner at 65k and 14.43 s sooner at 121,808.
+Decode is 2.9% lower at both: 40.6 against 41.8 and 28.0 against 28.85 tok/s, one run against a
+median of 2.
+
+Against llama.cpp's server, whose figures are unchanged and not re-raced:
+
+- **65k document:** lemur's first token comes at 82.3 s against llama.cpp's 130.0 s, 1.58×. It
+  decodes 40.6 tok/s against 22.2, 1.83×. Its 16 tokens are done at about 82.7 s (first token plus
+  15 at its decode rate), against llama.cpp's 130.8 s, 1.58×.
+- **121,808-token document**, against llama.cpp on a copy 108 tokens shorter (121,700): lemur's
+  first token comes at 204.3 s against llama.cpp's 270.5 s, 1.32×. It decodes 28.0 tok/s against
+  19.5, 1.44×. Its 16 tokens are done at about 204.8 s against 271.2 s, 1.32×.
+
 ## STRICT's prompt attention launches a KV head's blocks together — Qwen3-30B-A3B on one RTX 3090 (24 GB), lemur at `70284fa`, 2026-12-17
 
 **The 30B reaches its first token 21.54 s sooner at 121,808 tokens, with the same text.** STRICT's

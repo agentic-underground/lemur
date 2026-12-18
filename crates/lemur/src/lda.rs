@@ -315,7 +315,7 @@ mod tests {
         use crate::gpu::Gpu;
         use crate::qwen3::tests::{rel_err, CHUNK_TOL_EXPERTS};
         use crate::qwen3::KvType;
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         let run = |fix: bool| -> Option<(Vec<f32>, Vec<f32>)> {
             let (mut net, file, lda, _) = calibrated();
             net.route_k(6).unwrap();

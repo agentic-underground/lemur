@@ -66,8 +66,19 @@ fn warp_on_line(level: u8, at: WarpAt) -> String {
                 Some(0) => ", and every prompt attends in int8 over an f16 cache".into(),
                 Some(n) => format!(", and a prompt of {n} tokens or more attends in int8 over an f16 cache"),
             };
-            let stored = stored_from.map_or(String::new(), |n| format!(", and a prompt of {n} tokens or more scores in int8 from keys stored once with its P·V in f16 at every level (WB10)"));
-            let sparse = sparse_from.map_or(String::new(), |n| format!(", and from level 6 a prompt of {n} tokens or more reads far blocks a page of 16 at a time where a sample of its rows puts little mass (WB11)"));
+            // usize::MAX is the planar length of a card whose f16 cache fits: no prompt is that long.
+            let stored = match stored_from {
+                None => String::new(),
+                Some(usize::MAX) => ", and int8 scoring from stored keys (WB10) is off, the f16 cache fitting this card".into(),
+                Some(0) => ", and every prompt scores in int8 from keys stored once with its P·V in f16 at every level (WB10)".into(),
+                Some(n) => format!(", and a prompt of {n} tokens or more scores in int8 from keys stored once with its P·V in f16 at every level (WB10)"),
+            };
+            let sparse = match sparse_from {
+                None => String::new(),
+                Some(usize::MAX) => ", and reading far blocks a page at a time (WB11) is off, the f16 cache fitting this card".into(),
+                Some(0) => ", and from level 6 every prompt reads far blocks a page of 16 at a time where a sample of its rows puts little mass (WB11)".into(),
+                Some(n) => format!(", and from level 6 a prompt of {n} tokens or more reads far blocks a page of 16 at a time where a sample of its rows puts little mass (WB11)"),
+            };
             format!("on the card, the prompt multiplies int8 per row and per token{attn}{stored}{sparse}, and prompt and decode take the card's fast exp, reciprocal root and divide in the norms, swiglu and attention")
         }
         WarpAt::Cpu { rows, int8_scores } => {
@@ -81,7 +92,11 @@ fn warp_on_line(level: u8, at: WarpAt) -> String {
 
 /// The run's line, from warp level 3, on the prompt length its long-document gears engage at.
 fn planar_from_line(from: usize) -> String {
-    format!("lemur: --warp-speed: a prompt of {from} tokens or more decodes from a planar int8 cache, written once after the prompt (--warp-planar-from)")
+    match from {
+        usize::MAX => "lemur: --warp-speed: the f16 cache fits this card beside every layer and the experts, so decode reads it and no planar int8 cache is written (--warp-planar-from N asks for one)".into(),
+        0 => "lemur: --warp-speed: the f16 cache and an expert GiB do not fit this card together, so the prompt's cache is rewritten as planar int8 once it is read (--warp-planar-from)".into(),
+        _ => format!("lemur: --warp-speed: a prompt of {from} tokens or more decodes from a planar int8 cache, written once after the prompt (--warp-planar-from)"),
+    }
 }
 
 /// The run's lines once a prompt's cache went planar: what it holds in place of what, and, when
@@ -322,6 +337,9 @@ enum Cmd {
     /// each page ranker finds it and what a page mean costs; and on stderr each kill line of
     /// docs/part-b/design-warp.md, fired or not, one a line.
     Census(CensusArgs),
+    /// Fit the model's K scales from a dump of the calibration text (`LEMUR_DUMP_ATTN`) and write
+    /// them beside the model as <model>.kscales, for warp's long prompts to round keys as they go.
+    FitKscales(FitKscalesArgs),
 }
 
 #[derive(clap::Args)]
@@ -366,6 +384,78 @@ fn census_cmd(a: &CensusArgs) -> ExitCode {
         eprintln!("lemur: census: {} {fired} — {} {}", k["item"].as_str().unwrap_or("?"), k["line"].as_str().unwrap_or("?"), k["value"]);
     }
     println!("{v}");
+    ExitCode::SUCCESS
+}
+
+#[derive(clap::Args)]
+struct FitKscalesArgs {
+    /// A .gguf path, or a name looked up in $LEMUR_MODELS (e.g. qwen3-0.6b).
+    #[arg(long)]
+    model: String,
+    /// The dump of the calibration text, as LEMUR_DUMP_ATTN wrote it.
+    #[arg(long)]
+    dump: PathBuf,
+    /// A dump of another document: each layer's clip rate under the fitted scales is reported.
+    #[arg(long)]
+    against: Option<PathBuf>,
+    /// Fit to Hadamard-rotated keys (the rotation sub-gear).
+    #[arg(long)]
+    rotate: bool,
+    /// Where to write the sidecar. Default: <model>.kscales beside the model.
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+fn fit_kscales_cmd(a: &FitKscalesArgs) -> ExitCode {
+    let path = match resolve(&a.model) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_NO_MODEL);
+        }
+    };
+    let model = match lemur::Model::open(&path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_BAD_MODEL);
+        }
+    };
+    let fp = model.fingerprint();
+    let name = format!("{}:{:016x}", fp.bytes, fp.hash);
+    let fitted = lemur::census::Dump::open(&a.dump).and_then(|d| lemur::kscales::fit_dump(&d, &name, a.rotate).map(|s| (d.positions, s)));
+    let (positions, (side, worst)) = match fitted {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("lemur: {e}");
+            return ExitCode::from(EXIT_RUN_FAILED);
+        }
+    };
+    let out = a.out.clone().unwrap_or_else(|| path.with_extension("kscales"));
+    if let Err(e) = side.write(&out) {
+        eprintln!("lemur: {e}");
+        return ExitCode::from(EXIT_RUN_FAILED);
+    }
+    eprintln!("lemur: k scales of {} layers fitted on {positions} positions, written to {}", side.layers.len(), out.display());
+    if let Some(w) = worst.iter().max_by(|a, b| a.spread.total_cmp(&b.spread)) {
+        eprintln!("lemur: k scales most drifting channel: layer {} kv head {} channel {}, its peak moving {:.2}x along the calibration text", w.layer, w.head, w.channel, w.spread);
+    }
+    if let Some(other) = &a.against {
+        let rates = match lemur::census::Dump::open(other).and_then(|d| side.clip_rates(&d).map(|r| (d.positions, r))) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("lemur: --against: {e}");
+                return ExitCode::from(EXIT_RUN_FAILED);
+            }
+        };
+        let (n, rates) = rates;
+        for (li, r) in rates.iter().enumerate() {
+            eprintln!("lemur: k scales layer {li}: clip rate {r:.2e} on {n} positions");
+        }
+        let (worst, r) = rates.iter().enumerate().fold((0, 0.0f64), |w, (li, &r)| if r > w.1 { (li, r) } else { w });
+        let bar = if r <= 1e-4 { "within" } else { "OVER" };
+        eprintln!("lemur: k scales worst clip rate {r:.2e} at layer {worst}, {bar} WB04's 1e-4");
+    }
     ExitCode::SUCCESS
 }
 
@@ -570,7 +660,9 @@ struct RunArgs {
     warp_int8_attn: bool,
     /// From --warp-speed=3: the prompt length, in tokens, from which the attention cache is
     /// rewritten once after the prompt as planar int8 (half the bytes) and decode reads that.
-    /// Default 32768. A shorter prompt, and any run without --warp-speed, is unchanged.
+    /// Default: only where the f16 cache does not fit the card beside every layer and a GiB of
+    /// experts, and then from the first token. A shorter prompt, and any run without --warp-speed,
+    /// is unchanged.
     #[arg(long = "warp-planar-from", value_name = "TOKENS")]
     warp_planar_from: Option<usize>,
     /// From --warp-speed=3 on a card: the most card memory, in MiB, a long prompt's stored int8
@@ -656,6 +748,7 @@ fn main() -> ExitCode {
         Cmd::WarpPack(args) => warp_pack_cmd(&args),
         Cmd::Chat(args) => chat_cmd(&args),
         Cmd::Census(args) => census_cmd(&args),
+        Cmd::FitKscales(args) => fit_kscales_cmd(&args),
     }
 }
 
@@ -936,7 +1029,7 @@ fn room_for_experts(a: &RunArgs, m: &lemur::Model, place: tune::Placement) -> tu
     let Some((device, free_mib)) = tune::card_free_mib() else { return place };
     let prompt = prompt_ids(m, a).len();
     let positions = reachable(m, a);
-    let gib = tune::expert_room_gib(free_mib, &demand(m, prompt, positions, a.kv_f32, warp_of(a)), place.vram, positions);
+    let gib = tune::expert_room_gib(free_mib, &demand(m, prompt, positions, a.kv_f32, warp_of(a, m)), place.vram, positions);
     if gib == 0 {
         return place;
     }
@@ -993,7 +1086,7 @@ fn fitted(a: &RunArgs, m: &lemur::Model) -> Option<tune::Placement> {
     let prompt = prompt_ids(m, a).len();
     let positions = reachable(m, a);
     let c = &m.net.cfg;
-    let p = tune::fit_to_card(free_mib, &demand(m, prompt, positions, a.kv_f32, warp_of(a)), positions);
+    let p = tune::fit_to_card(free_mib, &demand(m, prompt, positions, a.kv_f32, warp_of(a, m)), positions);
     eprintln!(
         "lemur: fitted {} of {} layers + {} GiB experts to {free_mib:.0} MiB free on card {device}, for {positions} positions of context — no placement file; `lemur tune` measures the fastest",
         p.vram, c.n_layer, p.experts_gib
@@ -1029,9 +1122,22 @@ fn stored_mib(c: &lemur::qwen3::Config, level: u8, kv_f32: bool, prompt: usize, 
 }
 
 /// The warp level the run asks for (0 = off) and the prompt length its planar cache and stored keys
-/// engage at: what the card's fit reserves for them.
-fn warp_of(a: &RunArgs) -> (u8, usize) {
-    (a.warp_speed.map_or(0, |w| w.0), a.warp_planar_from.unwrap_or(lemur::PLANAR_FROM))
+/// engage at ([`planar_from`]): what the card's fit reserves for them.
+fn warp_of(a: &RunArgs, m: &lemur::Model) -> (u8, usize) {
+    (a.warp_speed.map_or(0, |w| w.0), planar_from(a, m))
+}
+
+/// The prompt length from which the run's cache goes planar int8 (WB04): `--warp-planar-from`, else
+/// what the card's free memory says ([`tune::planar_from`]): never where the f16 cache fits beside
+/// every layer and an expert GiB, from the first token where it does not. Never with no card.
+fn planar_from(a: &RunArgs, m: &lemur::Model) -> usize {
+    if let Some(n) = a.warp_planar_from {
+        return n;
+    }
+    let Some((_, free_mib)) = tune::card_free_mib() else { return usize::MAX };
+    let level = a.warp_speed.map_or(0, |w| w.0);
+    let positions = reachable(m, a);
+    tune::planar_from(free_mib, &demand(m, prompt_ids(m, a).len(), positions, a.kv_f32, (level, usize::MAX)), positions)
 }
 
 /// Free MiB a refusal's advice leaves unused beyond the check's own margin: 5% of the card's free
@@ -1583,9 +1689,8 @@ fn placed(a: &RunArgs, place: tune::Placement) -> Result<lemur::Model, ExitCode>
                     model.set_warp_int8_attn(true);
                 }
                 // Set before the line is written, so it names the length the stored keys engage at.
-                if let Some(n) = a.warp_planar_from {
-                    model.set_warp_planar_from(n);
-                }
+                let from = planar_from(a, &model);
+                model.set_warp_planar_from(from);
                 model.set_warp_stored_keys_cap(a.warp_stored_keys_mib);
                 let at = if model.warp_on_card() {
                     WarpAt::Card { int8_attn_from: model.warp_int8_attn_from(), stored_from: model.warp_stored_keys_from(), sparse_from: model.warp_sparse_prompt_from() }
@@ -1945,7 +2050,8 @@ mod tests {
     #[test]
     fn the_fit_reserves_the_stored_keys_a_long_warp_prompt_allocates_before_its_experts() {
         let c = qwen3_30b();
-        let mib = |level, kv_f32, prompt| stored_mib(&c, level, kv_f32, prompt, lemur::PLANAR_FROM);
+        const FROM: usize = 32_768;
+        let mib = |level, kv_f32, prompt| stored_mib(&c, level, kv_f32, prompt, FROM);
         for level in [3, 4, 5] {
             assert_eq!(mib(level, false, 121_820).floor(), 2947.0, "level {level}");
         }
@@ -1953,8 +2059,8 @@ mod tests {
         for level in [0, 1, 2] {
             assert_eq!(mib(level, false, 121_820), 0.0, "level {level} stores no keys");
         }
-        assert_eq!(mib(5, false, lemur::PLANAR_FROM - 1), 0.0, "short of the planar length");
-        assert!(mib(5, false, lemur::PLANAR_FROM) > 0.0, "from the planar length");
+        assert_eq!(mib(5, false, FROM - 1), 0.0, "short of the planar length");
+        assert!(mib(5, false, FROM) > 0.0, "from the planar length");
         assert_eq!(mib(5, true, 121_820), 0.0, "an f32 cache stores none");
     }
 
@@ -2038,6 +2144,19 @@ mod tests {
         assert!(!cpu.contains("int8") && !cpu.contains("card"), "a CPU run with neither int8 gear names none: {cpu}");
         let cpu8 = warp_on_line(3, WarpAt::Cpu { rows: true, int8_scores: true });
         assert!(cpu8.contains("int8 rows") && cpu8.contains("int8 attention scores"), "{cpu8}");
+    }
+
+    #[test]
+    fn the_warp_banner_says_a_long_prompt_gear_is_off_where_no_prompt_length_engages_it() {
+        // At level 3 and up, a card whose f16 cache fits takes no planar length: usize::MAX stands for
+        // "no prompt is long enough", and the banner said "a prompt of 18446744073709551615 tokens".
+        let off = warp_on_line(9, WarpAt::Card { int8_attn_from: None, stored_from: Some(usize::MAX), sparse_from: Some(usize::MAX) });
+        assert!(!off.contains(&usize::MAX.to_string()), "the sentinel is not a length: {off}");
+        assert!(off.contains("int8 scoring from stored keys (WB10) is off"), "{off}");
+        assert!(off.contains("reading far blocks a page at a time (WB11) is off"), "{off}");
+        let every = warp_on_line(9, WarpAt::Card { int8_attn_from: None, stored_from: Some(0), sparse_from: Some(0) });
+        assert!(!every.contains("a prompt of 0 tokens"), "{every}");
+        assert!(every.contains("every prompt scores in int8 from keys stored once") && every.contains("from level 6 every prompt reads far blocks"), "{every}");
     }
 
     #[test]

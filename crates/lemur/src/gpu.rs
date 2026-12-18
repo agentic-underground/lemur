@@ -3130,7 +3130,9 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool on) 
 // the tile's V while its scores are taken, the next tile's K while its P V is.
 // KM: a KV head's row groups are consecutive blocks (blockIdx.x the group, blockIdx.y the KV head),
 // so the blocks on the card at once read fewer heads' keys. LM: K's fragments by ldmatrix.
-template <int W, bool AS, bool KM, bool LM>
+// PROBE (tests only): 1 streams K and V as the kernel does and computes nothing, a checksum of what
+// it read written to att; 2 reads one tile of K and V and computes every tile from it.
+template <int W, bool AS, bool KM, bool LM, int PROBE = 0>
 __device__ __forceinline__ void attn_hh_body(float* att, const float* q, const unsigned short* kc, const unsigned short* vc,
                                              int nh, int nkv, const int* posp, float scale, int B) {
     __shared__ __align__(16) unsigned short Ks[64 * AM_P];
@@ -3163,6 +3165,7 @@ __device__ __forceinline__ void attn_hh_body(float* att, const float* q, const u
     float ma = -3.0e38f, mb = -3.0e38f, la = 0.0f, lb = 0.0f, o[16][4];
 #pragma unroll
     for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    unsigned ck = 0u;
     // A tile's 64 rows of 128 halves are 1024 pieces of 16 bytes, NT threads a pass.
 #define HH_LOAD(S, SRC, T0) _Pragma("unroll") for (int u = 0; u < 1024 / NT; u++) { \
         int i = threadIdx.x + NT * u, row = i >> 4, col = (i & 15) * 8, t = (T0) + row; \
@@ -3178,8 +3181,20 @@ __device__ __forceinline__ void attn_hh_body(float* att, const float* q, const u
         if (AS) {
             asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
-            HH_LOAD(Vs, vc, t0)
+            if (PROBE != 2 || ti == 0) {
+                HH_LOAD(Vs, vc, t0)
+            }
             asm volatile("cp.async.commit_group;" ::: "memory");
+            if (PROBE == 1) {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                __syncthreads();
+                ck += (unsigned)Ks[threadIdx.x] + (unsigned)Vs[threadIdx.x];
+                if (ti + 1 < tiles) {
+                    HH_LOAD(Ks, kc, t0 + 64)
+                }
+                asm volatile("cp.async.commit_group;" ::: "memory");
+                continue;
+            }
         } else {
             __syncthreads();
             HH_LOAD(Ks, kc, t0)
@@ -3266,7 +3281,7 @@ __device__ __forceinline__ void attn_hh_body(float* att, const float* q, const u
         if (AS) {
             asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
-            if (ti + 1 < tiles) {
+            if (ti + 1 < tiles && PROBE != 2) {
                 HH_LOAD(Ks, kc, t0 + 64)
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
@@ -3295,6 +3310,10 @@ __device__ __forceinline__ void attn_hh_body(float* att, const float* q, const u
         }
     }
 #undef HH_LOAD
+    if (PROBE == 1) {
+        att[((size_t)blockIdx.y * gridDim.x + blockIdx.x) * NT + threadIdx.x] = (float)ck;
+        return;
+    }
     la += __shfl_xor_sync(0xffffffffu, la, 1);
     la += __shfl_xor_sync(0xffffffffu, la, 2);
     lb += __shfl_xor_sync(0xffffffffu, lb, 1);
@@ -3697,6 +3716,14 @@ fn dev_alloc(stream: &Arc<CudaStream>, m: Mat) -> Result<DevMat, String> {
     Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: m.dtype == DType::F32, q4: false, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false })
 }
 
+/// Room on the card for a 4-bit matrix of `m`'s shape whose Q4_0 blocks take `bytes`, as
+/// [`dev_mat_q4`] makes it, for a staged copy ([`Ring::fill_q4`]) to fill.
+fn dev_alloc_q4(stream: &Arc<CudaStream>, bytes: usize, m: &Mat) -> Result<DevMat, String> {
+    // SAFETY: filled by a staged copy before any kernel reads it.
+    let w = unsafe { stream.alloc::<u8>(bytes) }.map_err(e("copy weights"))?;
+    Ok(DevMat { w, rows: m.rows as i32, cols: m.cols as i32, f32: false, q4: true, fast: None, q4h: None, only_q4h: false, q4h_decode_only: false })
+}
+
 fn dev_mat(stream: &Arc<CudaStream>, file: &[u8], m: Mat) -> Result<DevMat, String> {
     if m.dtype != DType::Q8_0 && m.dtype != DType::F32 {
         return Err(format!("GPU: only Q8_0 and F32 matrices go to VRAM yet; this one is {:?}", m.dtype));
@@ -3734,14 +3761,19 @@ fn split_q8_0(raw: &[u8], cols: usize) -> Vec<u8> {
 /// row-major, then all the scales in the same order. Same size; every row's nibbles start 16-byte
 /// aligned, since a row is a whole number of 16-byte blocks.
 fn split_q4_0(raw: &[u8]) -> Vec<u8> {
-    let blocks = raw.len() / 18;
     let mut out = vec![0u8; raw.len()];
-    let (nib, sc) = out.split_at_mut(16 * blocks);
+    split_q4_0_into(raw, &mut out);
+    out
+}
+
+/// [`split_q4_0`] into `out`, of `raw`'s size.
+fn split_q4_0_into(raw: &[u8], out: &mut [u8]) {
+    assert_eq!(out.len(), raw.len(), "a split keeps the size");
+    let (nib, sc) = out.split_at_mut(16 * (raw.len() / 18));
     for ((blk, n), s) in raw.chunks_exact(18).zip(nib.chunks_exact_mut(16)).zip(sc.chunks_exact_mut(2)) {
         s.copy_from_slice(&blk[..2]);
         n.copy_from_slice(&blk[2..]);
     }
-    out
 }
 
 /// Page-locked slots each copy of a prompt's experts passes through, so the copy runs on its own
@@ -3883,6 +3915,30 @@ impl Ring {
         }
         self.copy.record_event(None).map_err(e("staging event"))
     }
+
+    /// [`Ring::fill`] for a 4-bit expert: its three matrices' Q4_0 blocks, `ranges` of `rec`, laid out
+    /// as [`split_q4_0`] lays them and copied into `dst`, which [`dev_alloc_q4`] sized for them.
+    fn fill_q4(&mut self, rec: &[u8], ranges: [std::ops::Range<usize>; 3], dst: &mut [DevMat; 3]) -> Result<CudaEvent, String> {
+        for (r, dm) in ranges.into_iter().zip(dst.iter_mut()) {
+            let raw = rec.get(r).ok_or("GPU: a 4-bit expert's range is past its record")?;
+            let n = raw.len();
+            if n > self.slot_bytes || n > dm.w.len() || !n.is_multiple_of(18) {
+                return Err(format!("GPU: a 4-bit expert matrix of {n} bytes is larger than its staging slot or its place on the card, or not whole Q4_0 blocks"));
+            }
+            self.mats_copied += 1;
+            let (_, ptr, done) = &self.slots[self.next];
+            self.next = (self.next + 1) % self.slots.len();
+            done.synchronize().map_err(e("staging slot"))?;
+            // SAFETY: the slot holds slot_bytes ≥ n, and its last copy has run.
+            let slot = unsafe { std::slice::from_raw_parts_mut(*ptr, n) };
+            split_q4_0_into(raw, slot);
+            let (dptr, _sync) = dm.w.device_ptr_mut(&self.copy);
+            // SAFETY: dptr holds at least n bytes; the slot stays untouched until `done` fires.
+            unsafe { cudarc::driver::result::memcpy_htod_async(dptr, &*slot, self.copy.cu_stream()) }.map_err(e("copy weights"))?;
+            done.record(&self.copy).map_err(e("staging event"))?;
+        }
+        self.copy.record_event(None).map_err(e("staging event"))
+    }
 }
 
 impl Drop for Ring {
@@ -3922,9 +3978,16 @@ struct CopyWorker {
 /// One expert for the copy worker: its matrices in the file, its room on the card, and the event
 /// the compute stream recorded once that room was allocated.
 struct WarmJob {
-    mats: [Mat; 3],
+    src: WarmSrc,
     dst: [DevMat; 3],
     after: CudaEvent,
+}
+
+/// Where a warm copy's expert comes from: its Q8_0 matrices in the model file, or its 4-bit record
+/// (expert `.2` of layer `.1`) in the sidecar's records.
+enum WarmSrc {
+    Q8([Mat; 3]),
+    Q4(Arc<dyn Q4Source>, usize, usize),
 }
 
 /// A copy the worker queued: the room it fills, and the event that fires once it has landed.
@@ -3966,7 +4029,13 @@ impl CopyWorker {
                         .copy
                         .wait(&job.after)
                         .map_err(e("warm wait"))
-                        .and_then(|_| ring.fill(file, job.mats, &mut job.dst, arena.as_deref()))
+                        .and_then(|_| match &job.src {
+                            WarmSrc::Q8(mats) => ring.fill(file, *mats, &mut job.dst, arena.as_deref()),
+                            WarmSrc::Q4(src, li, ex) => match src.expert_q4(*li, *ex) {
+                                Some((rec, ranges)) => ring.fill_q4(rec, ranges, &mut job.dst),
+                                None => Err(format!("GPU: the 4-bit experts have no record of expert {ex} of layer {li}")),
+                            },
+                        })
                         .map(|landed| WarmDone { dst: job.dst, landed });
                     cop.store(ring.mats_copied, std::sync::atomic::Ordering::Release);
                     fin.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -4963,6 +5032,9 @@ struct ExpertCache {
     prompt_rows: Option<usize>,
     /// The prompt begun has not made its room yet ([`Gpu::prompt_room`]).
     room_due: bool,
+    /// While a prompt reads as a wavefront (BS-07): the arena the other chunk in flight allocates
+    /// beside this one's ([`Self::keep_floor`]); 0 outside a wavefront.
+    wave_arena: u64,
     /// Where `upload` repacks an expert's matrices for their copy to the card.
     staging: Staging,
     /// Every expert already split in pinned RAM, when the load built it ([`Gpu::pin_experts`]).
@@ -5077,6 +5149,13 @@ fn decode_gate_up(m: &crate::qwen3::Moe, file: &[u8], hv: &[f32], ex: usize) -> 
         || crate::quant::matmul_card_order(mat(um), um.rows, um.cols, hv, 1, &mut u),
     );
     Some((g, u))
+}
+
+/// What a prompt allocates beside the experts ([`Gpu::prompt_room`]): the KV it maps, `arena`, the
+/// scratch of one chunk, and the stored keys. `wave`: the chunks read as a wavefront (BS-07).
+fn prompt_need(kv: u64, arena: u64, keys: u64, wave: bool) -> u64 {
+    // A wavefront holds two chunks' scratch at once (`prefill_chunks`).
+    kv + if wave { 2 * arena } else { arena } + keys
 }
 
 /// Which of a layer's experts a prompt of `prompt_rows` rows runs on the CPU, given how many of a
@@ -5361,7 +5440,7 @@ impl ExpertCache {
     /// copied in now, as without a loan.
     fn only_the_loan_fits(&self, bytes: u64) -> bool {
         let loan = self.kv_loan();
-        loan > 0 && warm_per_token() > 0 && self.held + bytes > self.budget.saturating_sub(loan)
+        loan > 0 && self.warms() && self.held + bytes > self.budget.saturating_sub(loan)
     }
 
     /// WB05: bytes of 4-bit experts the run asked for that the card does not hold; None without the
@@ -5377,13 +5456,13 @@ impl ExpertCache {
     }
 
     /// O-41: `unmapped` bytes of the reachable context's KV are not mapped yet, and are lent to the
-    /// budget; the coldest residents go until what is held fits it. A budget running out of room
-    /// cut is never raised by the loan. The experts freed.
+    /// budget; the coldest residents go until what is held fits it. A budget the card or a prompt
+    /// cut ([`Self::budget_was_cut`]) is never raised by the loan. The experts freed.
     fn kv_give_back(&mut self, unmapped: u64) -> usize {
         let before = self.budget;
         self.kv_unmapped = unmapped;
         self.limit();
-        if self.stats.ran_out_at.is_some() {
+        if self.budget_was_cut() {
             self.budget = self.budget.min(before);
         }
         let heat = |(l, x): (usize, usize)| self.heat(l * self.per_layer + x);
@@ -5472,10 +5551,17 @@ impl ExpertCache {
         self.q4.is_some() && self.budget >= self.q4_total
     }
 
+    /// Whether decode's warm fill brings this cache's misses in: Q8_0, and the 4-bit gear short of
+    /// room for every record. Not the gear that streams every expert at its first choice anyway, and
+    /// not rotated rows (level 10), which the copier cannot lay out.
+    fn warms(&self) -> bool {
+        warm_per_token() > 0 && self.q4h.is_none() && !self.streams_all()
+    }
+
     /// Decode's warm fill, at the start of each decode token. Copies queued [`WARM_DELAY`] tokens
     /// ago join the residents (the compute stream waits for each copy first), and at the first token
-    /// the queue is built from the prompt's counts. Not with the 4-bit gears, which stream every
-    /// expert anyway. [`ExpertCache::warm_issue`] queues the copies.
+    /// the queue is built from the prompt's counts, where [`ExpertCache::warms`].
+    /// [`ExpertCache::warm_issue`] queues the copies.
     fn warm_land(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
         self.warm_this_token = 0;
         self.warm_token += 1;
@@ -5489,7 +5575,7 @@ impl ExpertCache {
             self.resident_in(k, (done.dst, bytes));
             self.changed.insert(k.0);
         }
-        if std::mem::take(&mut self.warm_due) && self.q4.is_none() && self.q4h.is_none() && self.budget > 0 {
+        if std::mem::take(&mut self.warm_due) && self.warms() && self.budget > 0 {
             let mut order: Vec<usize> = (0..self.uses.len()).filter(|&i| self.uses[i] > 0).collect();
             order.sort_by_key(|&i| (std::cmp::Reverse(self.uses[i]), i));
             let pl = self.per_layer;
@@ -5521,10 +5607,7 @@ impl ExpertCache {
     /// A decode miss the CPU runs is queued for the warm fill ahead of the prompt's counts, while
     /// the budget has room for it, so a later token finds it on the card.
     fn warm_wants(&mut self, k: (usize, usize), bytes: u64) {
-        if warm_per_token() == 0 {
-            return;
-        }
-        if self.q4.is_some() || self.q4h.is_some() || self.held + bytes > self.budget {
+        if !self.warms() || self.held + bytes > self.budget {
             return;
         }
         if self.warming.iter().any(|w| w.0 == k) || self.warm.contains(&k) {
@@ -5562,9 +5645,21 @@ impl ExpertCache {
                 self.warm.clear();
                 break;
             }
+            // The 4-bit gear copies an expert's record, sized by its ranges; Q8_0 its matrices.
+            let q4 = match &self.q4 {
+                Some(s) => {
+                    let (_, ranges) = s.expert_q4(li, ex).ok_or_else(|| format!("GPU: the 4-bit experts have no record of expert {ex} of layer {li}"))?;
+                    Some((s.clone(), ranges.map(|r| r.len())))
+                }
+                None => None,
+            };
             let mut mats = Vec::with_capacity(3);
-            for x in m.expert(ex) {
-                match dev_alloc(stream, x) {
+            for (j, x) in m.expert(ex).into_iter().enumerate() {
+                let d = match &q4 {
+                    Some((_, lens)) => dev_alloc_q4(stream, lens[j], &x),
+                    None => dev_alloc(stream, x),
+                };
+                match d {
                     Ok(d) => mats.push(d),
                     Err(err) if err.contains("CUDA_ERROR_OUT_OF_MEMORY") => break,
                     Err(err) => return Err(err),
@@ -5587,7 +5682,11 @@ impl ExpertCache {
             // The copy may not write the matrices before the compute stream has allocated them.
             let after = stream.record_event(None).map_err(e("warm event"))?;
             let w = self.warm_worker.as_mut().expect("started above");
-            let sent = w.jobs.as_ref().map(|j| j.send(WarmJob { mats: m.expert(ex), dst, after }).is_ok()).unwrap_or(false);
+            let src = match q4 {
+                Some((s, _)) => WarmSrc::Q4(s, li, ex),
+                None => WarmSrc::Q8(m.expert(ex)),
+            };
+            let sent = w.jobs.as_ref().map(|j| j.send(WarmJob { src, dst, after }).is_ok()).unwrap_or(false);
             if !sent {
                 return Err("GPU: the warm copier stopped".into());
             }
@@ -5879,13 +5978,13 @@ impl ExpertCache {
     /// A prompt about to allocate `need` bytes beside its experts, with `free` bytes free on the card:
     /// the experts' budget is cut to what is left once the prompt and [`ROOM_LEFT_FREE`] are set
     /// aside, the coldest residents going until what is held fits it. A budget with that room
-    /// already is untouched. A cut is recorded as running out of room, so a loan given back keeps it.
+    /// already is untouched. The cut is recorded as the prompt's own (`prompt_room_cut`), never as
+    /// the card running out of room, and a loan given back keeps it ([`Self::budget_was_cut`]).
     fn room_for_prompt(&mut self, free: u64, need: u64) {
         let room = (self.held + free).saturating_sub(need + ROOM_LEFT_FREE);
         if room >= self.budget {
             return;
         }
-        self.stats.ran_out_at.get_or_insert(self.held);
         self.stats.prompt_room_cut = self.budget - room;
         self.budget = room;
         while self.held > self.budget {
@@ -5893,6 +5992,12 @@ impl ExpertCache {
             self.evict(k);
             self.stats.prompt_room_evicted += 1;
         }
+    }
+
+    /// Whether the card ran out of room ([`ExpertStats::ran_out_at`]) or a prompt cut the budget for
+    /// its room: either is a ceiling the KV's loan may not lift.
+    fn budget_was_cut(&self) -> bool {
+        self.stats.ran_out_at.is_some() || self.stats.prompt_room_cut > 0
     }
 
     fn out_of_room(&mut self, stream: &Arc<CudaStream>) -> Result<(), String> {
@@ -5940,13 +6045,13 @@ impl ExpertCache {
     /// run, so memory freed but still queued is not paid twice.
     fn keep_room(&mut self, stream: &Arc<CudaStream>, copy: u64) -> Result<(), String> {
         let free = || cudarc::driver::result::mem_get_info().map(|(f, _)| f as u64).map_err(e("free memory on the card"));
-        if free()? >= copy + ROOM_LEFT_FREE / 2 {
+        if free()? >= self.keep_floor(copy) {
             return Ok(());
         }
         stream.context().synchronize().map_err(e("sync before counting free memory"))?;
         let mut short = match free()? {
-            f if f >= copy + ROOM_LEFT_FREE / 2 => return Ok(()),
-            f => copy + ROOM_LEFT_FREE - f,
+            f if f >= self.keep_floor(copy) => return Ok(()),
+            f => self.keep_short(f, copy),
         };
         self.stats.ran_out_at.get_or_insert(self.held);
         while short > 0 {
@@ -5957,6 +6062,17 @@ impl ExpertCache {
         }
         self.budget = self.budget.min(self.held + copy);
         stream.context().synchronize().map_err(e("sync after freeing expert room"))
+    }
+
+    /// The free bytes [`Self::keep_room`] wants on the card once `copy` bytes land: under a
+    /// wavefront, the other chunk's arena besides ([`Self::wave_arena`]).
+    fn keep_floor(&self, copy: u64) -> u64 {
+        copy + ROOM_LEFT_FREE / 2 + self.wave_arena
+    }
+
+    /// The bytes [`Self::keep_room`] frees when the card has `free` bytes free and `copy` must land.
+    fn keep_short(&self, free: u64, copy: u64) -> u64 {
+        (copy + ROOM_LEFT_FREE + self.wave_arena).saturating_sub(free)
     }
 
     /// Free the coldest resident, for a copy that must reach the card; false with none held.
@@ -6075,7 +6191,7 @@ impl ExpertCache {
             match self.earns_over(i, room, self.coldest_resident()) {
                 Earned::No => {}
                 // Decode with the warm fill on: the CPU runs it now and the copier brings it in.
-                Earned::Room if left.is_some() && warm_per_token() > 0 => {}
+                Earned::Room if left.is_some() && self.warms() => {}
                 Earned::Room => {
                     if self.copy_in(stream, file, li, ex, m)? {
                         return Ok(());
@@ -7562,6 +7678,7 @@ impl Gpu {
     pub fn prompt_done(&self, prompt_tokens: usize, planar_next: bool) {
         let mut c = self.cache.lock().unwrap();
         c.prompt_rows = None;
+        c.wave_arena = 0;
         c.rebase(prompt_tokens);
         // The prompt's staging ring is the prompt's alone: a ring kept alive under decode (copy
         // stream, pinned slots, spare experts) slows decode's own copies through `Staging`. Its
@@ -8629,7 +8746,8 @@ impl Gpu {
         if pos0 + b > st.cap {
             return Err(format!("GPU: context full at {} tokens", st.cap));
         }
-        self.prompt_room(st, pos0, b, net.moe_layers().first().map_or(0, |m| m.used), every)?;
+        // `lap` is a wavefront's chunk (`prefill_chunks`), which runs beside another.
+        self.prompt_room(st, pos0, b, net.moe_layers().first().map_or(0, |m| m.used), every, lap.is_some())?;
         // BS-14: a prompt (and a verify) reads and writes f16 only.
         self.ensure_f16(st, pos0)?;
         self.kv_grow(st, pos0 + b)?;
@@ -9905,9 +10023,11 @@ impl Gpu {
     }
 
     /// Once a prompt, at its first chunk of `b` rows at `pos0`: the KV its whole length maps and a
-    /// chunk's scratch are counted against what the card has free, and the experts' budget is cut to
-    /// the rest, the coldest going if they hold more. A card with room for both changes nothing.
-    fn prompt_room(&self, st: &State, pos0: usize, b: usize, used: usize, every: bool) -> Result<(), String> {
+    /// chunk's scratch (two, with `wave`: a wavefront's chunks run two at once) are counted against
+    /// what the card has free, and the experts' budget is cut to the rest, the coldest going if they
+    /// hold more. A card with room for both changes nothing. Under a wavefront the other chunk's
+    /// arena is also what a spare copy leaves free ([`ExpertCache::keep_floor`]).
+    fn prompt_room(&self, st: &State, pos0: usize, b: usize, used: usize, every: bool, wave: bool) -> Result<(), String> {
         let mut c = self.cache.lock().unwrap();
         let Some(rows) = c.prompt_rows.filter(|_| c.room_due) else { return Ok(()) };
         c.room_due = false;
@@ -9927,7 +10047,8 @@ impl Gpu {
         } else {
             0
         };
-        c.prompt_room(&self.stream, (kv + arena) as u64 + keys)
+        c.wave_arena = if wave { arena as u64 } else { 0 };
+        c.prompt_room(&self.stream, prompt_need(kv as u64, arena as u64, keys, wave))
     }
 
     /// O-41: a lazily mapped cache holds positions `0..end`: the segments under them not mapped yet
@@ -9990,6 +10111,7 @@ impl Gpu {
             // one launch for every kernel of every layer. Any per-token host decision in the captured
             // decode loop freezes at its first value: per-token state lives on the card.
             if st.graph.is_none() {
+                may_capture()?;
                 let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
                 self.stream.begin_capture(mode).map_err(e("begin capture"))?;
                 let body = self.layers_on(st, net, file);
@@ -10072,6 +10194,7 @@ impl Gpu {
         for s in 0.. {
             let stop = if capture {
                 if st.spans.len() == s {
+                    may_capture()?;
                     let mode = sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL;
                     self.stream.begin_capture(mode).map_err(e("begin capture"))?;
                     let body = self.span_on(st, net, after);
@@ -10442,8 +10565,45 @@ pub(crate) fn card_shared() -> std::sync::RwLockReadGuard<'static, ()> {
     CARD.read().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 #[cfg(test)]
-pub(crate) fn card_alone() -> std::sync::RwLockWriteGuard<'static, ()> {
-    CARD.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+pub(crate) fn card_alone() -> CardAlone {
+    let guard = CARD.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    ALONE.with(|a| a.set(true));
+    CardAlone { _guard: guard }
+}
+/// A test's placement: None where no card is visible, so the test skips; the placed card otherwise.
+/// On a visible card, `place`'s Err fails the test with its reason rather than reading as a skip.
+#[cfg(test)]
+pub(crate) fn place_or_skip(file: &[u8], net: &Qwen3, n: usize, head: bool) -> Option<Gpu> {
+    if !Gpu::card_visible() {
+        return None;
+    }
+    Some(Gpu::place(file, net, n, head).unwrap_or_else(|why| panic!("Gpu::place on a visible card: {why}")))
+}
+/// The card held alone by this thread, until dropped.
+#[cfg(test)]
+pub(crate) struct CardAlone {
+    _guard: std::sync::RwLockWriteGuard<'static, ()>,
+}
+#[cfg(test)]
+impl Drop for CardAlone {
+    fn drop(&mut self) {
+        ALONE.with(|a| a.set(false));
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread may begin a graph capture. In a test, only one that holds the card alone
+/// (`card_alone`) may: a test sharing it races every other test's context-wide sync, which fails one
+/// test or the other only when the two overlap. Refused here, the race fails every run instead.
+fn may_capture() -> Result<(), String> {
+    #[cfg(test)]
+    if !ALONE.with(std::cell::Cell::get) {
+        return Err("GPU: a test captured a graph without holding the card alone (gpu::card_alone)".into());
+    }
+    Ok(())
 }
 
 #[path = "gpu_planar.rs"]
@@ -11386,7 +11546,7 @@ mod tests {
         };
         let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false], 1, 256, 384);
         let said = |level: u8, int8: bool| -> Option<u8> {
-            let mut gpu = super::Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(level).unwrap() {
                 return None;
             }
@@ -11424,7 +11584,7 @@ mod tests {
         let side = Sidecar::open(&path, fp).unwrap();
         let p = crate::q4h::ProjQ4H::read(&side).unwrap().expect("the section is there");
         let place = |a16: bool| -> Option<super::Gpu> {
-            let mut gpu = super::Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() || gpu.rotated_from(&p).unwrap() == 0 {
                 return None;
             }
@@ -13773,6 +13933,70 @@ extern "C" __global__ void mma_peak(float* out, int iters, int k8) {
                 secs * 1e3, limit * 1e3, 100.0 * share);
     }
 
+    /// attn_hh_body's floors, each a kernel of 8 warps as attn_mma_hh is.
+    const HH_LIMITS: &str = r#"
+#define HH_K(NAME, ...) extern "C" __global__ void __launch_bounds__(256) NAME(float* att, const float* q, const unsigned short* kc, \
+        const unsigned short* vc, int nh, int nkv, const int* posp, float scale, int B) { \
+    attn_hh_body<8, true, true, true, __VA_ARGS__>(att, q, kc, vc, nh, nkv, posp, scale, B); }
+HH_K(hh_load, 1)
+HH_K(hh_mma, 2)
+"#;
+
+    /// What holds attn_mma_hh under the tensor cores' rate on the last chunk of a 121,700-token prompt:
+    /// beside it, its memory floor (hh_load: K and V streamed as it streams them, nothing computed, a
+    /// checksum written), the floor with no global loads (hh_mma: one tile of K and V read, every tile
+    /// computed, softmax and barriers kept), each with its busy share by prefill_attn_busy's arithmetic,
+    /// twice round.  just remote quiet gpu-test prefill_attn_limits
+    #[test]
+    #[ignore]
+    fn prefill_attn_limits() {
+        use cudarc::driver::PushKernelArg;
+        let _card = super::card_shared();
+        let Ok(ctx) = super::Gpu::open_card() else { return println!("SKIPPED — no GPU") };
+        let opts = cudarc::nvrtc::CompileOptions { arch: Some("compute_80"), ..Default::default() };
+        let m = ctx.load_module(cudarc::nvrtc::compile_ptx_with_opts(format!("{}{HH_LIMITS}", super::KERNELS_MMA), opts).unwrap()).unwrap();
+        let names = ["attn_mma_hh", "hh_load", "hh_mma"];
+        for name in names {
+            let f = m.load_function(name).unwrap();
+            println!("prefill_limits {name}: {} registers, {} B spilled a thread", f.num_regs().unwrap(), f.local_size_bytes().unwrap());
+        }
+        let stream = ctx.new_stream().unwrap();
+        let bar = mma_bar(&ctx, &stream);
+        let (nh, nkv, hd, prompt) = (32usize, 4usize, 128usize, 121_700usize);
+        let b = super::moe_prompt_chunk(crate::MOE_PROMPT_CHUNK, prompt, super::sm_count(), nh, nkv);
+        let (nhi, nkvi, scale, bi) = (nh as i32, nkv as i32, 1.0f32 / (hd as f32).sqrt(), b as i32);
+        let bits = |c: &[f32]| -> Vec<u16> { c.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect() };
+        let p0 = prompt - b;
+        let (q, kc, vc) = flash_inputs(11, nh, nkv, p0, b);
+        let qs = stream.clone_htod(&q).unwrap();
+        let k16 = stream.clone_htod(&bits(&kc)).unwrap();
+        let v16 = stream.clone_htod(&bits(&vc)).unwrap();
+        drop((q, kc, vc));
+        let pos = stream.clone_htod(&[p0 as i32]).unwrap();
+        let useful = prompt_attn_flops(nh, hd, p0, b);
+        let att = std::cell::RefCell::new(stream.alloc_zeros::<f32>(b * nh * hd).unwrap());
+        // Twice round, so a time that moves between runs of one kernel shows.
+        for name in names.into_iter().chain(names) {
+            let f = m.load_function(name).unwrap();
+            let cfg = super::hh_launch(&f, nkv, b * nh / nkv).unwrap();
+            let go = || {
+                let mut a = att.borrow_mut();
+                let mut l = stream.launch_builder(&f);
+                l.arg(&mut *a).arg(&qs).arg(&k16).arg(&v16).arg(&nhi).arg(&nkvi).arg(&pos).arg(&scale).arg(&bi);
+                // SAFETY: q and att hold b*nh*hd floats; the caches (p0 + b)*nkv*hd halves; hd == 128.
+                unsafe { l.launch(cfg) }.unwrap();
+            };
+            // Zeroed first, so a probe that writes nothing sums to zero.
+            stream.memset_zeros(&mut *att.borrow_mut()).unwrap();
+            let secs = time_on(&stream, 5, &go);
+            let got = stream.clone_dtoh(&*att.borrow()).unwrap();
+            let sum: f64 = got.iter().map(|&x| x as f64).sum();
+            assert!(sum != 0.0, "{name} wrote nothing: its work may have been optimised away");
+            println!("prefill_limits p0 {p0} b {b} {name}: {:.2} ms, tensor cores {:.0}% busy, output sum {sum:.6e}",
+                     secs * 1e3, 100.0 * 2.0 * useful / secs / (bar[0] * 1e12));
+        }
+    }
+
     /// Shapes of attn_mma_hh's arithmetic, each timed at 16k and on the last chunk of a 121,700-token
     /// prompt and compared bit for bit with hh_old (4 warps, plain loads): attn_mma_hh (8 warps,
     /// cp.async) and hh_w4_kmlmcp (4 warps, cp.async).  just remote quiet gpu-test prefill_attn_shapes
@@ -14927,7 +15151,28 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
     }
 
     #[test]
-    fn a_prompt_that_does_not_fit_beside_the_experts_cuts_their_budget_by_the_shortfall_and_keeps_the_cut() {
+    fn a_wavefront_keeps_room_on_the_card_for_the_other_chunks_arena() {
+        const M: u64 = 1 << 20;
+        // A wavefront runs two chunks at once: chunk i+1 allocates its arena (204 MiB at b 1312 on the
+        // 30B) while chunk i copies spare experts in. Unless the prompt's room counts both arenas and a
+        // copy keeps the other chunk's arena free beside it, whichever thread reaches the card first
+        // decides whether the arena fits: STRICT LONG on a 3090 at --vram-experts 15 then dies on
+        // "alloc chunk: out of memory" on some runs and passes on others.
+        let (arena, copy, kv, keys) = (204 * M, 5 * M, 3_000 * M, 400 * M);
+        assert_eq!(super::prompt_need(kv, arena, keys, true), kv + 2 * arena + keys, "a wavefront's prompt room counts one chunk's arena, not both in flight");
+        let mut c = ExpertCache { wave_arena: arena, ..Default::default() };
+        let free = copy + 150 * M;
+        assert!(free < c.keep_floor(copy), "a copy left {} MiB free while the other chunk's {} MiB arena is still to come", (free - copy) / M, arena / M);
+        assert!(c.keep_short(free, copy) >= arena, "keep_room frees {} MiB, under the other chunk's {} MiB arena", c.keep_short(free, copy) / M, arena / M);
+
+        // Control: outside a wavefront one chunk's arena, and the floor a copy kept before.
+        assert_eq!(super::prompt_need(kv, arena, keys, false), kv + arena + keys);
+        c.wave_arena = 0;
+        assert!(free >= c.keep_floor(copy), "outside a wavefront 150 MiB beside a copy is room enough");
+    }
+
+    #[test]
+    fn a_prompt_that_does_not_fit_beside_the_experts_cuts_their_budget_by_the_shortfall_and_keeps_the_cut_without_calling_it_running_out() {
         const M: u64 = 1 << 20;
         // 6,000 MiB held + 4,000 free, and the prompt's KV, arena and stored keys need 1,000: the
         // experts may hold 10,000 - 1,000 - ROOM_LEFT_FREE, so a 10,000 MiB budget is cut by the rest.
@@ -14935,9 +15180,22 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         let mut c = ExpertCache { asked: 10_000 * M, budget: 10_000 * M, held: 6_000 * M, kv_lends: true, kv_open: true, ..Default::default() };
         c.room_for_prompt(4_000 * M, 1_000 * M);
         assert_eq!(c.budget, room, "a prompt short of room left the experts' budget where it was");
-        assert!(c.stats.ran_out_at.is_some(), "a cut for the prompt was not recorded as running out of room");
+        assert_eq!(c.stats.prompt_room_cut, 10_000 * M - room, "the prompt's cut was not recorded as its own");
+        // The cut is planned room for the prompt, not the card running out: "the card ran out of
+        // room" is said only where a copy or a buffer found the card full.
+        assert!(c.stats.ran_out_at.is_none(), "a cut for the prompt was reported as the card running out of room at {:?}", c.stats.ran_out_at);
         c.kv_give_back(2_000 * M);
         assert_eq!(c.budget, room, "the KV's loan raised a budget the prompt had cut");
+
+        // The 3090 at 121,808 tokens and --vram-experts 21: the cut came before any expert was held,
+        // and was reported as "the card ran out of room at 0 MiB of the 21504".
+        let mut empty = ExpertCache { asked: 21_504 * M, budget: 21_504 * M, kv_lends: true, kv_open: true, ..Default::default() };
+        empty.room_for_prompt(12_000 * M, 1_000 * M);
+        assert!(empty.budget < 21_504 * M && empty.stats.prompt_room_cut > 0, "the empty cache's budget was not cut for the prompt");
+        assert!(empty.stats.ran_out_at.is_none(), "a cut with nothing held was reported as running out of room at {:?}", empty.stats.ran_out_at);
+        let cut = empty.budget;
+        empty.kv_give_back(2_000 * M);
+        assert_eq!(empty.budget, cut, "the KV's loan raised a budget the prompt had cut, with nothing held");
 
         // STRICT's case: the same card with an 8,000 MiB budget already has the prompt's room.
         let mut fits = ExpertCache { asked: 8_000 * M, budget: 8_000 * M, held: 6_000 * M, ..Default::default() };
@@ -15228,6 +15486,64 @@ extern "C" __global__ void s4k64(int* out, int n, int seed) {
         assert!(c.stats.evicted > evicted, "the earned newcomer evicted no resident: evicted {} → {}", evicted, c.stats.evicted);
         assert_eq!(c.stats.copied_in, copied + 1, "the earned newcomer was not copied in: copied in {} → {}", copied, c.stats.copied_in);
         assert!(c.mats.contains_key(&(0, 62)), "the earned newcomer is not held");
+    }
+
+    #[test]
+    fn a_4_bit_cache_a_little_short_of_room_for_every_record_copies_a_decode_miss_into_its_free_room() {
+        // L6 on the 3090 at 65k: the fit asked 15,360 MiB, the prompt cut 332, and the 4-bit records
+        // are 15.2 GiB, so the gear is "short of room" by 2%. Decode then copied in 0 and evicted 0
+        // with 8 GiB of the budget free, and ran 5,467 of 73,440 choices on the CPU: the warm fill
+        // skips the 4-bit gear, and Earned::Room defers to it. A decode miss with room in the budget
+        // must reach the card, as its 4-bit record, within the tokens the warm fill takes to land it.
+        // Control: with room for every record the gear streams it at once, as before.
+        let _card = super::card_alone();
+        let Ok(ctx) = cudarc::driver::CudaContext::new(0) else { return println!("SKIPPED — no GPU") };
+        let stream = ctx.new_stream().unwrap();
+        let mut rnd = {
+            let mut seed = 0x0a4b_17f1_11ed_0007u64;
+            move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            }
+        };
+        let experts = 64usize;
+        let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[true], experts, 128, 128);
+        let (src, _) = crate::qwen3::tests::q4_records(&net, &file, &mut rnd);
+        let Some(crate::qwen3::Ffn::Moe(m)) = net.layers.first().map(|l| &l.ffn) else { panic!("the layer is a MoE layer") };
+        let one = src.expert_q4(0, 0).map(|(b, _)| b.len() as u64).expect("a record");
+        let total = one * experts as u64;
+        for (budget, streams) in [(total - one / 2, false), (total, true)] {
+            let mut c = ExpertCache { uses: vec![0; experts], per_layer: experts, used: 2, budget, q4_total: total, q4: Some(src.clone()), ..Default::default() };
+            assert_eq!(c.streams_all(), streams, "budget {budget} of {total}");
+            // The prompt kept 20 experts; decode then misses expert 40, chosen COPY_PRICE more often
+            // than the coldest resident (a place earned, with room), 256 positions left (no fill
+            // paid as Q8_0 prices it).
+            for ex in 0..20 {
+                c.uses[ex] = 30;
+                assert!(c.admit(&stream, &file, 0, ex, m).unwrap(), "expert {ex} is held");
+            }
+            c.uses[40] = 30 + super::COPY_PRICE;
+            let held = c.held;
+            // Decode's turn, as the token loop takes it: the choice, the warm copies the token starts,
+            // and the tokens after it, each landing what is due.
+            c.chosen(&stream, &file, 0, 40, m, Some(256)).unwrap();
+            for _ in 0..=super::WARM_DELAY {
+                c.warm_issue(&stream, &file, &net, super::warm_per_token()).unwrap();
+                c.warm_land(&stream).unwrap();
+            }
+            ctx.synchronize().unwrap();
+            c.warm_stop();
+            assert!(c.mats.contains_key(&(0, 40)), "budget {budget} of {total}: the miss never reached the card (on the CPU {}, warm {})", c.stats.on_cpu, c.stats.warm);
+            assert_eq!(c.held, held + one, "budget {budget} of {total}: held {held} → {}", c.held);
+            let (rec, ranges) = src.expert_q4(0, 40).expect("a record");
+            for (j, (d, r)) in c.mats[&(0, 40)].0.iter().zip(ranges).enumerate() {
+                assert!(d.q4, "budget {budget} of {total}: matrix {j} of the miss reached the card as Q8_0, not its 4-bit record");
+                assert_eq!(stream.clone_dtoh(&d.w).unwrap(), super::split_q4_0(&rec[r]), "budget {budget} of {total}: matrix {j} of the miss is not its 4-bit record as the kernels read it");
+            }
+            assert_eq!(c.stats.evicted, 0, "budget {budget} of {total}: a copy into free room evicted a resident");
+        }
     }
 
     #[test]

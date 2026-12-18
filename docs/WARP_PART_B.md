@@ -5,13 +5,13 @@
 Part A, [the WARP_SPEED gearbox](../README.md#warp_speed-the-gearbox), built ten opt-in warp
 levels. Part B is about long documents, 16k to 121,808 tokens.
 
-On lemur's main, STRICT now leads llama.cpp on both long rows, timed on 2026-12-17
-([bench](bench.md#stricts-prompt-attention-launches-a-kv-heads-blocks-together--qwen3-30b-a3b-on-one-rtx-3090-24-gb-lemur-at-70284fa-2026-12-17)):
+On lemur's main, STRICT leads llama.cpp on both long rows, one run each in a sweep of 2026-12-18
+([bench](bench.md#a-sweep-of-main-on-long-documents-strict-and-warp-levels-1-to-7--qwen3-30b-a3b-on-one-rtx-3090-24-gb-lemur-at-9dc1439f-2026-12-18)):
 
 | document | first token, STRICT | first token, llama.cpp | decode, STRICT | decode, llama.cpp |
 |---|---:|---:|---:|---:|
-| 65,486 tokens | 88.09 s | 130.0 s | 41.8 tok/s | 22.2 tok/s |
-| 121,808 tokens | 218.71 s | 270.5 s (read 121,700) | 28.85 tok/s | 19.5 tok/s (read 121,700) |
+| 65,486 tokens | 82.31 s | 130.0 s | 40.6 tok/s | 22.2 tok/s |
+| 121,808 tokens | 204.28 s | 270.5 s (read 121,700) | 28.0 tok/s | 19.5 tok/s (read 121,700) |
 
 llama.cpp's run read a copy of this document 108 tokens shorter (121,700); lemur's figures are for the full 121,808.
 

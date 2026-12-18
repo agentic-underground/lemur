@@ -267,7 +267,7 @@ mod tests {
         let moe: Vec<usize> = (0..net.layers.len()).filter(|&li| matches!(net.layers[li].ffn, Ffn::Moe(_))).collect();
         // Each MoE layer's dropped experts' use counts, in the card's order of its layers.
         let dropped_uses = |net: &Qwen3| -> Option<(u32, u32)> {
-            let g = crate::gpu::Gpu::place(&file, net, net.cfg.n_layer, true).ok()?;
+            let g = crate::gpu::place_or_skip(&file, net, net.cfg.n_layer, true)?;
             g.cache_experts(0, None).unwrap();
             g.begin(64).unwrap();
             let mut s = net.session(64, crate::qwen3::KvType::F32);
@@ -313,7 +313,7 @@ mod tests {
         let (mut moe, mfile, tokens) = silent_and_loud(&mut rnd);
         let keep = keep_of(&moe, &mfile, &tokens, 77);
         let said = |net: &Qwen3, file: &[u8], level: u8| -> Option<u8> {
-            let mut g = crate::gpu::Gpu::place(file, net, net.cfg.n_layer, true).ok()?;
+            let mut g = crate::gpu::place_or_skip(file, net, net.cfg.n_layer, true)?;
             g.warp(level).unwrap().then(|| g.warp_level())
         };
         let Some(five) = said(&dense, &dfile, 5) else {

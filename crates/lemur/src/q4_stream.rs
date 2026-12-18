@@ -194,9 +194,9 @@ mod tests {
         let mut runs = Vec::new();
         for q4 in [false, true] {
             let f = if q4 { &file } else { &widened };
-            let gpu = match Gpu::place(f, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(f, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             if q4 {
@@ -229,7 +229,7 @@ mod tests {
         // 4-bit rows from the sidecar's expert.q4h, and decode multiplies them there, down int8; a
         // prompt chunk under GEMM_MIN multiplies as decode does, to its bits.
         use crate::gpu::Q4hSource;
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0023_e4e4_0000_0010);
         let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, true, true], 4, 128, 128);
         let dir = std::env::temp_dir().join(format!("lemur-q4h-experts-{}", std::process::id()));
@@ -248,9 +248,9 @@ mod tests {
         // Each level reads the 16 tokens two ways: decoded one at a time, and as one prompt chunk of
         // 16, under GEMM_MIN, which multiplies as decode does (as a speculation's verify must).
         for (ten, chunk) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 std::fs::remove_dir_all(&dir).ok();
@@ -318,9 +318,9 @@ mod tests {
         let prompt: Vec<u32> = (0..128).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let mut runs = Vec::new();
         for ten in [false, true] {
-            let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 std::fs::remove_dir_all(&dir).ok();
@@ -355,7 +355,7 @@ mod tests {
         // Decode multiplies the rotated rows; a chunk under GEMM_MIN gives decode's bits, as G05's
         // does alone; a chunk past it multiplies them by the int4 GEMM. Gate and up hold no Q4_0.
         use crate::gpu::Q4hSource;
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0023_e4e4_0005_0010);
         let (net, file) = crate::qwen3::tests::tiny_qwen3_shaped(&mut rnd, &[false, true, true], 4, 128, 128);
         let dir = std::env::temp_dir().join(format!("lemur-q4h-g05-{}", std::process::id()));
@@ -371,7 +371,7 @@ mod tests {
         let prompt: Vec<u32> = (0..96).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let then: Vec<u32> = (0..16).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let open = |ten: bool| -> Option<Gpu> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 return None;
             }

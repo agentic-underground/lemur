@@ -26,11 +26,10 @@ L1_30B = "WARP L1 (beta, opt-in) · n04 loops"
 # WARP bars beside an untraced STRICT bar were timed traced, on an older build; they say so until
 # WARP gets its own untraced board. The legend says WARP (beta, opt-in); a longer L9 label overflows.
 L9_OLD = "L9 · misses 2 bars · traced, older build"
-L1_30B_OLD = "WARP L1 (beta, opt-in) · n04 loops · traced, older build"
 # The 30B's STRICT rows from one hold a row at the README's own command: lemur fits its experts to the card.
 FIT = "lemur 8d10745 · STRICT own fit, --vram 48"
-# The long-document STRICT rows are a later hold, median of 2, at the same own fit.
-LONG_FIT = "lemur 70284fa · STRICT own fit"
+# The long-document rows are a sweep of main, one run each, at lemur's default fit; STRICT and WARP L1 share it.
+LONG_FIT = "lemur 9dc1439f · own fit"
 # llama.cpp's long run read a copy of the document 332 bytes shorter: its bars name its own length.
 LLAMA_SHORT = "read 121,700 tokens"
 SHORTER = ("llama.cpp's run read a copy of this document 108 tokens shorter (121,700); "
@@ -51,8 +50,8 @@ DECODE = [
      [("lemur", 98.40, "STRICT (default)"), ("warp", 132.7, L9_OLD), ("llama", 29.6, "")]),
     (f"Qwen3-30B-A3B · {CARD} · after 3,840 tokens", "lemur f62fa45 · board placement, 10 GB on the card", True,
      [("lemur", 31.9, "STRICT (default)"), ("warp", 123.3, L9), ("llama", 29.4, "")]),
-    (f"Qwen3-30B-A3B · {CARD} · after 121,808 tokens", LONG_FIT + " · median of 2 · L1 at a9fb321, 1 run", True,
-     [("lemur", 28.85, "STRICT (default)"), ("warp", 10.2, L1_30B_OLD), ("llama", 19.5, LLAMA_SHORT)]),
+    (f"Qwen3-30B-A3B · {CARD} · after 121,808 tokens", LONG_FIT + " · one run", True,
+     [("lemur", 28.0, "STRICT (default)"), ("warp", 27.8, L1_30B), ("llama", 19.5, LLAMA_SHORT)]),
     ("Qwen3-30B-A3B (31 GB) · RTX 3060 12 GB", "lemur 3e9d9f6", True,
      [("lemur", 50.9, "STRICT (default)"), ("llama", 26.7, "")]),
 ]
@@ -76,14 +75,14 @@ FIRST = [
     ("from a ready model · 3,840-token prompt", "lemur d74cdae", False, [("lemur", 7.69, ""), ("llama", 8.01, "")]),
 ]
 # lemur's long-document times are its first token plus 15 tokens at its decode rate; llama.cpp's is
-# its own timing of the whole 16-token answer, one run. STRICT is the median of 2: at 65,486 tokens
-# 88.093 s plus 15 at 41.8 tok/s, and at 121,808 tokens 218.712 s plus 15 at 28.85 tok/s, decode
-# timed untraced. WARP L1 is one run.
+# its own timing of the whole 16-token answer, one run. lemur is one run of main's sweep, decode timed
+# untraced: STRICT at 65,486 tokens 82.307 s plus 15 at 40.6 tok/s, and at 121,808 tokens 204.281 s
+# plus 15 at 28.0 tok/s; WARP L1 54.029 s plus 15 at 40.5, and 141.218 s plus 15 at 27.8.
 LONG = [
-    ("65,486-token document", f"{LONG_FIT} · L1 at a9fb321 · first token + 15 at its decode rate", False,
-     [("lemur", 88.5, "STRICT (default) · median of 2"), ("warp", 53.6, L1_30B_OLD), ("llama", 130.8, "")]),
-    ("121,808-token document", f"{LONG_FIT} · L1 at a9fb321 · first token + 15 at its decode rate", False,
-     [("lemur", 219.2, "STRICT (default) · median of 2"), ("warp", 137.1, L1_30B_OLD), ("llama", 271.2, LLAMA_SHORT)]),
+    ("65,486-token document", f"{LONG_FIT} · first token + 15 at its decode rate", False,
+     [("lemur", 82.7, "STRICT (default) · one run"), ("warp", 54.4, L1_30B), ("llama", 130.8, "")]),
+    ("121,808-token document", f"{LONG_FIT} · first token + 15 at its decode rate", False,
+     [("lemur", 204.8, "STRICT (default) · one run"), ("warp", 141.8, L1_30B), ("llama", 271.2, LLAMA_SHORT)]),
 ]
 SECTIONS = [
     ("Writing the answer — tokens per second, higher is better", DECODE, "tps"),

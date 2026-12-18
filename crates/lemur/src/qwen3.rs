@@ -3745,9 +3745,9 @@ pub(crate) mod tests {
         let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x5eed_9a11_c0de_f00d);
         let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         assert!(gpu.can_prefill(), "a dense Q8_0 model wholly in VRAM");
         let tokens: Vec<u32> = (0..1100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
@@ -3788,14 +3788,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_model_with_experts_reads_a_prompt_on_the_card_without_rounding_it_to_int8() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // Rounding the 30B's activations to int8 moved its text at ~4k tokens where main's f32 chunks
         // did not, so a model with experts keeps the f32 GEMM: chunks of 64 within CHUNK_TOL_EXPERTS.
         let mut rnd = xorshift(0x0e9e_47a5_c0de_beef);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         assert!(gpu.can_prefill(), "a Q8_0 model with experts wholly in VRAM");
         let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
@@ -3821,7 +3821,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_model_with_experts_reads_a_prompt_in_small_chunks_to_the_bits_of_one_token_at_a_time() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // Below GEMM_MIN rows every matrix runs column by column, as decode's do: a chunked prompt and
         // one read a token at a time (decode's path) then differ only if a row's experts are summed in
         // another order. Each sums its experts in the router's order. Decode here runs every expert
@@ -3830,9 +3830,9 @@ pub(crate) mod tests {
         // wide: at 64 and 96 the CPU's own arithmetic differs from the card's by ~3e-7.
         let mut rnd = xorshift(0x5107_0de5_c0de_cafe);
         let (net, file) = tiny_qwen3_shaped(&mut rnd, &[true, false, true], 4, 128, 256);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         assert!(gpu.can_prefill(), "a Q8_0 model whose prompt runs on the card");
         let tokens: Vec<u32> = (0..40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
@@ -3859,7 +3859,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_prompt_read_a_token_at_a_time_leaves_its_experts_on_the_card_as_a_chunked_one_does() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // `--prompt-chunk 1`: Model reads the prompt through decode's step, a token at a time. Its
         // misses are still a prompt's, so they go to the card as a chunked prompt's do; were they
         // priced as decode's (FILL_PRICE over the positions left), a short run would copy none, and
@@ -3871,7 +3871,7 @@ pub(crate) mod tests {
         // (experts held after the prompt, decode's choices of a held expert) after the prompt read
         // `chunked` or a token at a time, then 16 tokens decoded.
         let run = |chunked: bool| {
-            let gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             gpu.begin(96).unwrap();
             let mut s = net.session(96, KvType::F32);
@@ -3905,7 +3905,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_decode_layer_whose_experts_run_on_the_cpu_waits_for_the_card_twice_and_uploads_twice_and_keeps_its_bits() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // BS-03: at 121k on the 30B a decode token spends ~13 ms with the card idle between layers,
         // the host waiting on readbacks and making small uploads. A MoE layer whose experts the CPU
         // runs needs two waits — the choices with h, and swiglu's activations — and two uploads —
@@ -3917,7 +3917,7 @@ pub(crate) mod tests {
         let tokens: Vec<u32> = (0..40).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         const DECODED: usize = 16;
         let run = |vram: u64| {
-            let gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             gpu.cache_experts(vram, None).unwrap();
             gpu.begin(96).unwrap();
             let mut s = net.session(96, KvType::F32);
@@ -3955,9 +3955,9 @@ pub(crate) mod tests {
         let tokens: Vec<u32> = (0..128).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let mut runs = Vec::new();
         for cpu in [false, true] {
-            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(0, None).unwrap();
             gpu.begin(256).unwrap();
@@ -3994,9 +3994,9 @@ pub(crate) mod tests {
         let tokens: Vec<u32> = (0..256).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let mut runs = Vec::new();
         for wave in [false, true] {
-            let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.set_wavefront(wave);
             gpu.cache_experts(0, None).unwrap();
@@ -4032,9 +4032,9 @@ pub(crate) mod tests {
         let tokens: Vec<u32> = (0..128).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let mut runs = Vec::new();
         for told in [false, true] {
-            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(0, None).unwrap();
             gpu.begin(256).unwrap();
@@ -4065,9 +4065,9 @@ pub(crate) mod tests {
         for chunk in [64, 256] {
         let mut runs = Vec::new();
         for budget in [0, u64::MAX / 2, 3 * expert_bytes] {
-            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(budget, None).unwrap();
             gpu.begin(384).unwrap();
@@ -4108,9 +4108,9 @@ pub(crate) mod tests {
             for chunk in [64, 256] {
                 let mut runs = Vec::new();
                 for budget in [0, u64::MAX / 2, 3 * expert_bytes] {
-                    let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                        Ok(g) => g,
-                        Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                    let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                        Some(g) => g,
+                        None => return println!("SKIPPED — no GPU"),
                     };
                     gpu.cache_experts(budget, None).unwrap();
                     if told {
@@ -4156,9 +4156,9 @@ pub(crate) mod tests {
         let mut rnd = xorshift(0x57a6_ed0c_0de0_0d1d);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
         let tokens: Vec<u32> = (0..300).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         gpu.cache_experts(u64::MAX / 2, None).unwrap();
         gpu.prompt_begins(tokens.len());
@@ -4184,9 +4184,9 @@ pub(crate) mod tests {
         // not to the first prompt's time to its first token.
         let mut rnd = xorshift(0x5ade_a4ea_d0f0_0001);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         assert!(gpu.staging_ring_made(), "the staging ring is pinned at the first prompt, after READY");
     }
@@ -4199,9 +4199,9 @@ pub(crate) mod tests {
         // Run on a thread of its own, so a deadlock fails here instead of hanging the suite.
         let mut rnd = xorshift(0x5ade_a4ea_d0f0_0003);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         let expert_bytes: u64 = net.moe_layers().iter().map(|m| m.experts as u64 * m.expert(0).iter().map(|w| w.bytes() as u64).sum::<u64>()).sum();
         gpu.cache_experts(expert_bytes, None).unwrap();
@@ -4228,9 +4228,9 @@ pub(crate) mod tests {
         // once, with the staging ring, and every prompt reuses it.
         let mut rnd = xorshift(0x5ade_a4ea_d0f0_0002);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, true, true]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         let at_load = gpu.guess_pinned();
         assert_eq!(at_load.len(), 2, "the routing guess is pinned inside the first prompt, after READY, not once a chunk in flight while loading");
@@ -4265,9 +4265,9 @@ pub(crate) mod tests {
             for budget in [0, 3 * expert_bytes] {
                 let mut runs = Vec::new();
                 for pinned in [false, true] {
-                    let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                        Ok(g) => g,
-                        Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                    let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                        Some(g) => g,
+                        None => return println!("SKIPPED — no GPU"),
                     };
                     if pinned {
                         let want: usize = net.moe_layers().iter().map(|m| m.gate.bytes() + m.up.bytes() + m.down.bytes()).sum();
@@ -4322,7 +4322,7 @@ pub(crate) mod tests {
 
     /// Random Q4_0 records for every expert of `net`'s MoE layers, and a copy of `file` holding the
     /// same weights widened to Q8_0 (q - 8, the same scale) where the GGUF keeps its experts.
-    fn q4_records(net: &Qwen3, file: &[u8], rnd: &mut impl FnMut() -> u64) -> (std::sync::Arc<dyn crate::gpu::Q4Source>, Vec<u8>) {
+    pub(crate) fn q4_records(net: &Qwen3, file: &[u8], rnd: &mut impl FnMut() -> u64) -> (std::sync::Arc<dyn crate::gpu::Q4Source>, Vec<u8>) {
         let mut q4_blocks = |n: usize| -> Vec<u8> {
             (0..n)
                 .flat_map(|_| {
@@ -4379,9 +4379,9 @@ pub(crate) mod tests {
                 let mut runs = Vec::new();
                 for q4 in [false, true] {
                     let f = if q4 { &file } else { &widened };
-                    let mut gpu = match Gpu::place(f, &net, net.cfg.n_layer, true) {
-                        Ok(g) => g,
-                        Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                    let mut gpu = match crate::gpu::place_or_skip(f, &net, net.cfg.n_layer, true) {
+                        Some(g) => g,
+                        None => return println!("SKIPPED — no GPU"),
                     };
                     if warp && !gpu.warp(1).unwrap() {
                         println!("warp SKIPPED — the card has no int8 prompt");
@@ -4440,9 +4440,9 @@ pub(crate) mod tests {
         let budget = 12 * q8_expert as u64;
         let mut runs = Vec::new();
         for q4 in [false, true] {
-            let gpu = match Gpu::place(&widened, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&widened, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(budget, None).unwrap();
             if q4 {
@@ -4485,9 +4485,9 @@ pub(crate) mod tests {
         let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         let mut runs = Vec::new();
         for (budget, prefetch) in [(0, false), (u64::MAX / 2, true), (3 * expert_bytes, true)] {
-            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(budget, None).unwrap();
             for (li, l) in net.layers.iter().enumerate().filter(|_| prefetch) {
@@ -4528,9 +4528,9 @@ pub(crate) mod tests {
         let tokens: Vec<u32> = (0..12).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let mut runs = Vec::new();
         for budget in [0, u64::MAX / 2] {
-            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(budget, None).unwrap();
             // A long run, so a copy repays itself (fill_pays) and every chosen expert is copied in.
@@ -4568,9 +4568,9 @@ pub(crate) mod tests {
             let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
             let mut runs = Vec::new();
             for lookup in [false, true] {
-                let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                    Ok(g) => g,
-                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                    Some(g) => g,
+                    None => return println!("SKIPPED — no GPU"),
                 };
                 if moe {
                     gpu.cache_experts(budget, None).unwrap();
@@ -4613,9 +4613,9 @@ pub(crate) mod tests {
         let mut runs = Vec::new();
         for who in ["alone", "itself", "a dense model"] {
             let place = |f: &[u8], n: &Qwen3| Gpu::place(f, n, n.cfg.n_layer, true);
-            let gpu = match place(&file, &net) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(u64::MAX / 2, None).unwrap();
             if !gpu.can_prefill() {
@@ -4659,9 +4659,9 @@ pub(crate) mod tests {
         // every layer's K and V. The tokens and the last logits are the f16 cache's bits.
         let mut rnd = xorshift(0x0b51_4000_0000_0f11);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -4706,9 +4706,9 @@ pub(crate) mod tests {
         // same as those of the same run with the cache left f16.
         let mut rnd = xorshift(0x0b51_4000_0000_0a02);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -4750,9 +4750,9 @@ pub(crate) mod tests {
         // the tokens are those of the same run with the cache left f16.
         let mut rnd = xorshift(0x0b51_4000_0000_0b04);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -4795,9 +4795,9 @@ pub(crate) mod tests {
         // prompt asked for all 6 GiB of it at its first token, on a card the planes and experts had filled.
         let mut rnd = xorshift(0x0b51_4000_0000_0041);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -4833,9 +4833,9 @@ pub(crate) mod tests {
         // are those of the same run on a card that never packs, which the same room holds.
         let mut rnd = xorshift(0x0b51_4000_0000_00e1);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -4883,9 +4883,9 @@ pub(crate) mod tests {
         // those of the same run on a card that never packs, which the same 6 MiB holds.
         let mut rnd = xorshift(0x0b51_4000_0000_00e2);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -4936,9 +4936,9 @@ pub(crate) mod tests {
         // fill.
         let mut rnd = xorshift(0x0b51_4000_0000_00e3);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = 4 * segment;
@@ -4969,9 +4969,9 @@ pub(crate) mod tests {
         // On a card with the tensor-core decode kernels (sm_80 up).
         let mut rnd = xorshift(0x0b51_4000_0000_0d48);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -5008,9 +5008,9 @@ pub(crate) mod tests {
         // packs.
         let mut rnd = xorshift(0x0b51_4000_0000_00e4);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment - 96).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -5064,9 +5064,9 @@ pub(crate) mod tests {
         // are those of the same run on a card that never packs.
         let mut rnd = xorshift(0x0b51_4000_0000_0b05);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let prompt: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let cap = (segment + 512).next_multiple_of(64);
@@ -5111,9 +5111,9 @@ pub(crate) mod tests {
         // and prompt two's keys and values on the card are the same bits.
         let mut rnd = xorshift(0x0b51_4000_0000_0014);
         let (mut net, file) = tiny_qwen3_heads(&mut rnd, &[true, false, true], 4, 128, 256, 128);
-        let segment = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g.kv_segment_positions().unwrap(),
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let segment = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g.kv_segment_positions().unwrap(),
+            None => return println!("SKIPPED — no GPU"),
         };
         let first: Vec<u32> = (0..segment + 104).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let second: Vec<u32> = (0..100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
@@ -5122,9 +5122,9 @@ pub(crate) mod tests {
         net.cfg.ctx_max = cap;
         let mut runs = Vec::new();
         for pack in [false, true] {
-            let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.set_kv_pack(pack);
             gpu.set_stream_attn(false); // packing is read through attn_partial_hp only
@@ -5194,9 +5194,9 @@ pub(crate) mod tests {
             let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
             let mut runs = Vec::new();
             for lookup in [false, true] {
-                let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                    Ok(g) => g,
-                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                    Some(g) => g,
+                    None => return println!("SKIPPED — no GPU"),
                 };
                 gpu.cache_experts(budget, None).unwrap();
                 if !gpu.can_prefill() {
@@ -5244,9 +5244,9 @@ pub(crate) mod tests {
             let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
             let mut runs = Vec::new();
             for (lookup, stream) in [(false, true), (true, true), (false, false)] {
-                let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                    Ok(g) => g,
-                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                    Some(g) => g,
+                    None => return println!("SKIPPED — no GPU"),
                 };
                 if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                     return println!("SKIPPED — {shape}: warp does not take on this card");
@@ -5302,9 +5302,9 @@ pub(crate) mod tests {
         let prompt: Vec<u32> = motif.iter().cycle().take(40).copied().collect();
         let mut runs = Vec::new();
         for lookup in [false, true] {
-            let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                Ok(g) => g,
-                Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+            let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                Some(g) => g,
+                None => return println!("SKIPPED — no GPU"),
             };
             gpu.cache_experts(0, None).unwrap();
             if !gpu.can_prefill() {
@@ -5348,9 +5348,9 @@ pub(crate) mod tests {
         for budget in [0, u64::MAX / 2] {
             let mut runs = Vec::new();
             for graphs in [false, true] {
-                let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                    Ok(g) => g,
-                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                    Some(g) => g,
+                    None => return println!("SKIPPED — no GPU"),
                 };
                 gpu.moe_graph(graphs);
                 gpu.cache_experts(budget, None).unwrap();
@@ -5385,9 +5385,9 @@ pub(crate) mod tests {
         for level in [0u8, 1] {
             let mut runs = Vec::new();
             for graphs in [false, true] {
-                let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-                    Ok(g) => g,
-                    Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+                let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+                    Some(g) => g,
+                    None => return println!("SKIPPED — no GPU"),
                 };
                 if level > 0 && !gpu.warp(level).unwrap() {
                     return println!("SKIPPED — warp {level} does not take on this card");
@@ -5418,15 +5418,15 @@ pub(crate) mod tests {
 
     #[test]
     fn under_warp_a_model_with_experts_reads_its_prompt_in_int8_as_near_a_token_at_a_time_as_a_dense_one() {
-        let _card = crate::gpu::card_shared();
+        let _card = crate::gpu::card_alone();
         // Warp waives text identity for every model: the experts and the attention multiply in int8
         // too. What it may not waive is sense: chunks of 64 stay within the dense int8 tolerance of a
         // token at a time at the last logits and at nearly every position of the cache.
         let mut rnd = xorshift(0x0a7b_5eed_0030_0b0b);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
-        let mut gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let mut gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         if !gpu.has_int8_mma() {
             return println!("SKIPPED — the card has no mma over s8");
@@ -5489,7 +5489,7 @@ pub(crate) mod tests {
         let mut s = net.session(64, KvType::F32);
         let mut steps = Vec::new();
         let gpu = if card {
-            let g = Gpu::place(file, net, net.cfg.n_layer, true).ok()?;
+            let g = crate::gpu::place_or_skip(file, net, net.cfg.n_layer, true)?;
             g.cache_experts(u64::MAX / 2, None).unwrap();
             g.begin(64).unwrap();
             Some(g)
@@ -5575,7 +5575,7 @@ pub(crate) mod tests {
             let gpu = match budget {
                 None => None,
                 Some(b) => {
-                    let g = Gpu::place(&file, n, n.cfg.n_layer, true).ok()?;
+                    let g = crate::gpu::place_or_skip(&file, n, n.cfg.n_layer, true)?;
                     g.cache_experts(b, None).unwrap();
                     g.begin(64).unwrap();
                     Some(g)
@@ -5617,7 +5617,7 @@ pub(crate) mod tests {
         let (net, file) = tiny_qwen3_heads(&mut rnd, &[false, false], 1, 128, 128, 128);
         let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let run = |level: u8, int8: bool| -> Option<Vec<f32>> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(level).unwrap() {
                 return None;
             }
@@ -5660,7 +5660,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         let run = |clips: bool| -> Option<(Vec<f32>, usize)> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(4).unwrap() {
                 return None;
             }
@@ -5703,7 +5703,7 @@ pub(crate) mod tests {
         .unwrap();
         let k_rows: Vec<Vec<u8>> = net.layers.iter().map(|l| rotate_and_round(&l.k, &file)).collect();
         let run = |four_k: bool| -> Option<Vec<f32>> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(4).unwrap() {
                 return None;
             }
@@ -5760,7 +5760,7 @@ pub(crate) mod tests {
             .collect();
         // (rotated rows, chunk): chunk 1 is one token at a time; the cache's keys and the logits.
         let run = |four: bool, chunk: usize| -> Option<(Vec<f32>, Vec<Vec<f32>>)> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 return None;
             }
@@ -5826,7 +5826,7 @@ pub(crate) mod tests {
         // (level 10: the whole body; else level 8's six), then decode one token at a time (chunk 1)
         // or read the prompt in chunks: the last logits.
         let run = |ten: bool, chunk: usize| -> Option<Vec<f32>> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 return None;
             }
@@ -5890,7 +5890,7 @@ pub(crate) mod tests {
             .collect();
         // 0: level 1 alone; 1: the sidecar's rows; 2: rotate_and_round's, handed over by name.
         let run = |how: u8| -> Option<(Vec<f32>, usize)> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 return None;
             }
@@ -5942,7 +5942,7 @@ pub(crate) mod tests {
         let rot: Vec<Vec<Vec<u8>>> = (0..net.cfg.n_layer).map(|li| mats(li).iter().map(|m| rotate_and_round(m, &file)).collect()).collect();
         // Which matrices get rotated rows: None, none; Some(""), all of them; Some(name), that one.
         let run = |four: Option<&str>| -> Option<(Vec<f32>, usize)> {
-            let mut gpu = Gpu::place(&file, &net, net.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() || !gpu.warp(1).unwrap() {
                 return None;
             }
@@ -6005,7 +6005,7 @@ pub(crate) mod tests {
         (dense.embed, dense.out_norm, dense.lm_head) = (net.embed, net.out_norm, net.lm_head);
         let tokens: Vec<u32> = (0..200).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let run = |n: &Qwen3, budget: Option<u64>| -> Option<Vec<u32>> {
-            let mut gpu = Gpu::place(&file, n, n.cfg.n_layer, true).ok()?;
+            let mut gpu = crate::gpu::place_or_skip(&file, n, n.cfg.n_layer, true)?;
             if !gpu.has_int8_mma() {
                 return None;
             }
@@ -6037,9 +6037,9 @@ pub(crate) mod tests {
         let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0984_1024_c0de_0030);
         let (net, file) = tiny_qwen3(&mut rnd, &[true, false, true]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         assert!(gpu.can_prefill(), "a Q8_0 model with experts wholly in VRAM");
         assert!(!gpu.int8_prompt(), "a model with experts reads its prompt in f32");
@@ -6077,9 +6077,9 @@ pub(crate) mod tests {
         let _card = crate::gpu::card_alone();
         let mut rnd = xorshift(0x0f16_ca5e_d00d_b10b);
         let (net, file) = tiny_qwen3(&mut rnd, &[false, false, false]);
-        let gpu = match Gpu::place(&file, &net, net.cfg.n_layer, true) {
-            Ok(g) => g,
-            Err(why) => return println!("SKIPPED — no GPU to place the model on: {why}"),
+        let gpu = match crate::gpu::place_or_skip(&file, &net, net.cfg.n_layer, true) {
+            Some(g) => g,
+            None => return println!("SKIPPED — no GPU"),
         };
         let tokens: Vec<u32> = (0..1100).map(|_| (rnd() % net.cfg.vocab as u64) as u32).collect();
         let bits = |a: &[f32]| a.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();

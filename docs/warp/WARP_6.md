@@ -46,9 +46,9 @@ zero degenerate outputs. [gearbox · level 6][level]
 
 ![WARP level 6 against STRICT and the rivals](WARP_6-speed.svg)
 
-These bars are one run each on lemur's main of 2026-12-17, so they are indicative. At 240 and 1,064 prompt tokens level 6 decodes 120.4 and 113.2 tok/s against STRICT's 104.2 and 97.7, its first token 1.64 against 2.14 s and 1.79 against 2.50 s. At 65,486 tokens its first token comes 57.5 s after ready against STRICT's 87.5 s, and it decodes 23.4 against 42.0 tok/s. On the 121,808-token document its first token comes 156.2 s after ready against 219.4 s, and it decodes 19.8 against 28.8 tok/s.
+These bars are one run each, so they are indicative: the 240- and 1,064-token rows on lemur's main of 2026-12-17, the two long documents on main of 2026-12-18. At 240 and 1,064 prompt tokens level 6 decodes 120.4 and 113.2 tok/s against STRICT's 104.2 and 97.7, its first token 1.64 against 2.14 s and 1.79 against 2.50 s. At 65,486 tokens its first token comes 44.7 s after ready against STRICT's 82.3 s, and it decodes 57.3 against 40.6 tok/s. On the 121,808-token document its first token comes 119.6 s after ready against 204.3 s, and it decodes 39.3 against 28.0 tok/s.
 
-Levels 4 to 7 decode slower than STRICT on long documents, though they read fewer bytes; why is under investigation. These bars ran on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the routing the examples below ran with. They are interim until level 6 is timed and captured again on one sidecar.
+On this card the f16 cache fits beside every layer and the experts at both long documents, so lemur writes no planar int8 cache and decodes from the f16 cache: level 6's planar decode is not in these bars. Its 240- and 1,064-token bars ran on a sidecar without the routing calibration (sha256 `8a49baa4…`), so they do not show the routing the examples below ran with; they are interim until level 6 is timed again on one sidecar.
 
 ## Sense rail
 
